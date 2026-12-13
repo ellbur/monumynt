@@ -50,12 +50,16 @@ select { flex: 1 1 160px; min-width: 0; max-width: 100%; background: var(--bg); 
 .seg button { flex: 1 1 auto; min-width: 0; background: none; border: 0; padding: 7px 8px; cursor: pointer; overflow-wrap: anywhere; }
 .seg button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .status { font-size: 13px; color: var(--muted); }
+.toggle { margin-left: auto; background: none; border: 1px solid var(--line); border-radius: 99px; padding: 3px 12px; font-size: 13px; cursor: pointer; color: var(--accent); white-space: nowrap; }
+header.bar.collapsed .wrap { gap: 6px; padding-block: 6px; }
+header.bar.collapsed h1, header.bar.collapsed .controls, header.bar.collapsed .c-more, header.bar.collapsed .status { display: none; }
+header.bar.warn .toggle::before { content: "⚠ "; color: var(--note); }
 .status.warn { color: var(--note); }
 
 main .wrap { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; padding-block: 16px 48px; }
-h2.sec { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 18px 0 0; font-weight: 600; scroll-margin-top: 190px; }
+h2.sec { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 18px 0 0; font-weight: 600; scroll-margin-top: calc(var(--hdr, 120px) + 12px); }
 
-.card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 14px 12px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; scroll-margin-top: 190px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 14px 14px 12px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; scroll-margin-top: calc(var(--hdr, 120px) + 12px); }
 .card.has-comment { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
 .card.ok { border-color: color-mix(in srgb, var(--done) 45%, var(--line)); }
 .card-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
@@ -98,9 +102,9 @@ textarea:focus, select:focus, button:focus-visible { outline: 2px solid var(--ac
 
 <header class="bar">
   <div class="wrap">
-    <div class="toprow"><h1>__TITLE__</h1><span class="count" id="count">0 of 0 commented</span></div>
+    <div class="toprow"><h1>__TITLE__</h1><span class="count" id="count">0 of 0 commented</span><button class="toggle" id="toggle" type="button" aria-expanded="true" aria-controls="controls">Hide menu</button></div>
     <div class="meter"><i id="meter"></i></div>
-    <div class="controls">
+    <div class="controls" id="controls">
       <select id="jump" aria-label="Jump to section"></select>
       <div class="seg" role="group" aria-label="Show">
         <button id="f-all" aria-pressed="true">All</button>
@@ -263,9 +267,24 @@ textarea:focus, select:focus, button:focus-visible { outline: 2px solid var(--ac
   function refreshCount() {
     const n = entries.filter(e => isDone(e.id)).length;
     const c = entries.filter(e => (state[e.id]?.text || "").trim()).length;
-    document.getElementById("count").textContent = `${n}/${entries.length} reviewed · ${c} commented`;
+    document.getElementById("count").innerHTML = `<span>${n}/${entries.length} reviewed</span><span class="c-more"> · ${c} commented</span>`;
     document.getElementById("meter").style.width = (100 * n / entries.length) + "%";
   }
+
+  // collapsible header; the choice is remembered on this device
+  const bar = document.querySelector("header.bar");
+  const toggle = document.getElementById("toggle");
+  function setCollapsed(c) {
+    bar.classList.toggle("collapsed", c);
+    toggle.setAttribute("aria-expanded", c ? "false" : "true");
+    toggle.textContent = c ? "Menu ▾" : "Hide menu";
+    ls.set("cs-review-collapsed", c);
+  }
+  setCollapsed(ls.get("cs-review-collapsed") ?? true);
+  toggle.addEventListener("click", () => setCollapsed(!bar.classList.contains("collapsed")));
+  const setHdr = () => document.documentElement.style.setProperty("--hdr", bar.offsetHeight + "px");
+  setHdr();
+  try { new ResizeObserver(setHdr).observe(bar); } catch {}
 
   for (const [k, b] of [["all", "f-all"], ["todo", "f-todo"], ["done", "f-done"]]) {
     document.getElementById(b).addEventListener("click", () => {
@@ -320,18 +339,18 @@ textarea:focus, select:focus, button:focus-visible { outline: 2px solid var(--ac
   Object.keys(cards).forEach(refreshCard); refreshCount();
 
   (async () => {
-    const timer = setTimeout(() => { status.textContent = "Can't reach saved comments yet. What you type is kept on this device."; status.className = "status warn"; status.hidden = false; }, 10000);
+    const timer = setTimeout(() => { status.textContent = "Can't reach saved comments yet. What you type is kept on this device."; status.className = "status warn"; document.querySelector("header.bar").classList.add("warn"); status.hidden = false; }, 10000);
     db = window.claude?.use ? await window.claude.use("db") : null;
     if (!db) {
       clearTimeout(timer);
       status.textContent = "Saved comments aren't available here. What you type is kept on this device; use “Copy all comments”.";
-      status.className = "status warn"; status.hidden = false;
+      status.className = "status warn"; document.querySelector("header.bar").classList.add("warn"); status.hidden = false;
       return;
     }
     coll = db.collection("comments");
     let first = true;
     coll.onSnapshot(snap => {
-      if (!snap.metadata.fromCache) { clearTimeout(timer); status.textContent = ""; status.className = "status"; status.hidden = true; }
+      if (!snap.metadata.fromCache) { clearTimeout(timer); status.textContent = ""; status.className = "status"; status.hidden = true; document.querySelector("header.bar").classList.remove("warn"); }
       for (const d of snap.docs) {
         const v = d.data(); if (!v || !byId[d.id]) continue;
         const remote = { text: v.text || "", ok: !!v.ok };
@@ -351,7 +370,7 @@ textarea:focus, select:focus, button:focus-visible { outline: 2px solid var(--ac
     }, err => {
       clearTimeout(timer);
       status.textContent = "Lost the connection to saved comments. Reload to reconnect; typing is kept on this device.";
-      status.className = "status warn"; status.hidden = false;
+      status.className = "status warn"; document.querySelector("header.bar").classList.add("warn"); status.hidden = false;
     });
   })();
 
