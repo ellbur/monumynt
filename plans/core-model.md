@@ -180,5 +180,5 @@ A few overarching principles tie the model together:
 
 ## Where to go next
 
-- `flows.md` *(planned)* — flow operations (`join`, filtering as cross-kind `join`, sequencing `commute`), I/O as a flow, time-travel vs. no-time-travel programs, flow hierarchy and other relationships between flows, the election rule, and stream compilation / GC.
-- `open-design.md` *(planned)* — the core areas still being designed: threads (state and recursion), non-natural flow operations (early termination, backtracking search), reusable sub-diagrams, and facets.
+- [flows.md](flows.md) — flow operations (`join`, filtering as cross-kind `join`, sequencing `commute`), I/O as a flow, time-travel vs. no-time-travel programs, flow relationships, and stream compilation / GC.
+- [open-design.md](open-design.md) — the core areas still being designed: threads (state and recursion), non-natural flow operations (early termination, backtracking search), reusable sub-diagrams, and facets.

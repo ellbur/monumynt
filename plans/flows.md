@@ -51,6 +51,10 @@ Notice the contrast with join on the exact same pair of flows (`list` with a nes
 - `join(list, option)` **filters** the list, keeping only the defined elements (result: a list).
 - `commute(list, option)` **sequences** the option out of the list, stopping on the first undefined element (result: an option of a list).
 
+### No dangling flow operations
+
+Flow operations are pure, just like value operations in a functional language: an unused output has no effect. You cannot leave a `join` or `commute` dangling as a side-effecting "assertion" — its output flow wire must actually feed downstream into a `collect` (or into the top-level I/O flow) to take effect.
+
 ---
 
 ## The election rule
@@ -65,7 +69,7 @@ Because stacking two shortening commutes like that almost never means what a pro
 
 > Once a flow has been shortened by a sequencing commute, you cannot shorten it with another sequencing commute without being explicit about how the two stop conditions combine.
 
-The normal, safe way to handle multiple stop conditions is to combine them into a single error flow *inside* the loop first (for example, joining the nested error flows into one), commute that combined flow out of the list once, and split the two error cases outside. That way, whichever stop condition triggers first in iteration order is the one that stops the loop.
+One way to combine them would be to merge both errors into a single error flow inside the loop, commute it out once, and split them again outside — but forcing you to merge and split creates a bottleneck. The non-bottleneck solution is a **barrier commute** that commutes both error flows out of the list *in parallel* in one step, preserving each error wire's separate identity while stopping at whichever triggers first in iteration order. Better still, if a user writes a time-travel program that simply handles both errors at the end without drawing explicit commutes, the editor can infer the barrier commute automatically so the user does not even have to think about the election rule.
 
 ---
 
@@ -73,7 +77,7 @@ The normal, safe way to handle multiple stop conditions is to combine them into 
 
 Side effects — reading files, writing to a database, logging — do not use a special handle or token mechanism. **I/O is simply a flow kind.**
 
-- Each I/O operation creates an I/O flow.
+- Each I/O operation outputs an I/O flow wire.
 - Joining two I/O flows sequences them. Because `join` is asymmetric (it has a first branch and a second branch), the order in which two I/O operations run is completely determined by the join.
 - Commuting an I/O flow out of a list flow sequences each iteration's I/O operations in list order. Like other sequencing commutes, this can be drawn explicitly or inferred.
 - There is **no `collect` for I/O**. Every I/O flow in a program must ultimately join into one top-level I/O flow.
@@ -92,19 +96,18 @@ We call a program like this a **time-travel program**. Imagine compiling the dia
 
 ### The ground-truth rule
 
-To pin down what a program actually does, we always define semantics in terms of **no-time-travel programs**:
+The defining feature of a **no-time-travel program** is that every flow's nesting is explicit before its values are combined. A diagram is allowed to violate this — that is what makes it a **time-travel program** — but to define what a program actually does, we always translate it into a no-time-travel program.
 
-- Every flow's nesting is explicit before its values are combined.
-- **No dangling flow operations.** Like a pure functional language where an unused value has no effect, a flow operation (`join`, `commute`, etc.) cannot be left dangling as a side-effecting "assertion." Its output flow wire must actually feed downstream into a `collect` (or into the top-level I/O flow) to take effect.
+### Authoring with time travel
 
-### Authoring: time travel and unfinished diagrams
-
-Even though no-time-travel programs define execution, users **should** be able to write time-travel programs — and often will prefer to, because it is much more natural to uncollect two inputs first and combine them later. Users also need to be able to save and work on **unfinished diagrams** (with missing connections or dangling wires) rather than writing a complete program from top to bottom in one go.
+Even though no-time-travel programs define execution, users **should** be able to write time-travel programs — and often will prefer to, because it is much more natural to uncollect two inputs first and combine them later.
 
 The contract between the two:
 
-1. Any completed time-travel program must be convertible into a no-time-travel program. (When more than one valid conversion exists — for instance, nesting vs. inserting a sequencing commute — the editor picks the simplest one.)
-2. Whatever structure the editor infers (nesting, sequencing commutes, etc.) is displayed **faintly** on the diagram so you can see what will actually happen and draw it solid if you want something different.
+1. Any completed time-travel program must be convertible into a no-time-travel program. When more than one valid conversion exists (for instance, nesting vs. inserting a sequencing commute), the editor picks one — though deciding which conversion is the simplest will sometimes involve judgment calls.
+2. Whatever structure the editor infers (nesting, sequencing commutes, barrier commutes, etc.) is displayed **faintly** on the diagram so you can see what will actually happen and draw it solid if you want something different.
+
+Of course, while you are mid-edit, a diagram will often be unfinished (missing connections or dangling wires). Supporting unfinished diagrams is a broader editing requirement, and its interaction with time travel is straightforward: a program being unfinished is one reason the editor may not yet be able to infer a complete no-time-travel form.
 
 ---
 
@@ -163,4 +166,4 @@ This implementation trick connects directly back to the language model above: wh
 ## Where to go next
 
 - [core-model.md](core-model.md) — wires (value, flow, case), barriers, avoiding first-class functions, and guiding principles.
-- `open-design.md` *(planned)* — the areas that still need real design work: threads (state and recursion), non-natural operations on flows (early termination, backtracking search), reusable sub-diagrams, and facets.
+- [open-design.md](open-design.md) — the areas that still need real design work: threads (state and recursion), non-natural operations on flows (early termination, backtracking search), reusable sub-diagrams, and facets.
