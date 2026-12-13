@@ -1,350 +1,184 @@
-# The core model
+# Core Model
 
-This is the place to start learning the language. It walks through the
-core ideas with small programs, simplest first; everything else in the
-design record builds on what's here. The seven principles behind the
-design are in `language-design-philosophy.md`, and the notation the
-code samples use is defined in `textual-representation-design.md` —
-but you don't need either to read this page. Each piece of notation is
-explained the first time it appears.
+Monumynt is a visual, dataflow-based programming language designed around a single guiding problem: avoiding what we call **the functional bottleneck**.
 
-## Your first program
+This document introduces the core visual model for someone new to the language. It assumes familiarity with functional programming concepts (monads, `map`/`fold`, product and sum types, referential transparency), while keeping language-specific terminology to a minimum.
 
-Here is a complete program. It doubles every number in a list:
+---
 
-```
-double = js "x => x * 2"
-[1, 2, 3] -> open list -> double -~> collect => out    -- out = [2, 4, 6]
-```
+## The problem: the functional bottleneck
 
-Read it left to right. The first line defines `double` by borrowing a
-JavaScript function (`js "…"` is the escape hatch for that). The
-second line is the interesting one:
+Functional programming has clean abstractions for control flow — `map`, `filter`, `fold`, `Promise.all`, `Promise.race`, monadic combinators — but two recurring annoyances show up as soon as programs get slightly more complex.
 
-- `[1, 2, 3]` is a list.
-- `-> open list` opens the list up, so that what flows onward is
-  *each element in turn* rather than the list as a whole.
-- `-> double` applies to each element as it comes through.
-- `-~> collect` closes the iteration back up, gathering the doubled
-  elements into a list again.
-- `=> out` names the result.
+The first is **packing and unpacking data just to get past a control construct**:
 
-So a "loop" in this language is a stretch of wire between an **open**
-and a **collect**. Between those two points, the wire carries one
-element at a time; before and after, it carries an ordinary value.
-Opening is also called **uncollect** — it is collect's inverse, and
-the pair uncollect/collect are the two fundamental operations.
-Everything iterative in the language is built from them. (In the
-implementation they are the `Open` and `Close` node kinds, and some
-older notes use the informal glyphs `$` for uncollect and `@` for
-collect.)
+- **The product bottleneck (tuples).** Suppose you want to walk a list while tracking two or three running values (say, a sum, a count, and a maximum). With `fold`, you have to pack them into a tuple on the way in, unpack the tuple inside the step function, and re-pack a new tuple on the way out. The same thing happens with `Promise.all`: several independent async results get packed into a tuple or array only to be immediately destructured on the next line. Each value loses its individual identity just to cross a combining point.
+- **The sum bottleneck (tagged unions).** The mirror image happens with `Promise.race` or branching choices. To keep track of which contender won, you wrap each branch in a tagged union (`Either`, or a custom ADT) and immediately pattern-match on the tag on the other side. The direct connection between each contender and the code that handles it is broken into tag names.
 
-## Blocks turned inside out
+The second annoyance is **cliffs between simple and slightly harder code**. Conventional `map` and `filter` do not grow gracefully: the moment a `map` needs to see the previous element or track a running value, you cannot just add that to the `map` — you have to throw it away and rewrite the loop as a `fold` (and step straight into the tuple bottleneck).
 
-If you're used to conventional languages, notice what the program
-above *doesn't* have: a loop body. There is no block, no `{ ... }`,
-no region of code that is "inside the loop" while the rest is
-outside.
+Monumynt is an attempt to solve both problems visually.
 
-Traditional languages contain control flow in scoped blocks. The body
-of a loop or an `if` lives *inside* a construct, and what is visible
-inside differs from what is visible outside. This language inverts
-that. The interior of what would be a block becomes explicit values
-and flows, wired through the diagram. Control flow is not implicit
-containment; it is explicit wiring. No construct makes an
-expression's interior scope differ from its exterior.
+---
 
-The whole static graph is the program. Wires are structural, not
-runtime data flowing through boxes: the graph has meaning when
-complete, and the intermediate wires are symbolic — a wire stands for
-"the element here," not a particular value at a particular moment.
+## Visual first: nodes and wires
 
-## Two sorts of wire
+A Monumynt program is a static diagram of **nodes** connected by **wires**. Wires run top to bottom, and — importantly — **left-to-right order carries meaning**.
 
-Look again at the arrows in the first program: most are `->`, but the
-one into `collect` is `-~>`. That squiggle marks the language's most
-load-bearing distinction. Every place iteration happens produces two
-distinct sorts of wire:
+The visual diagram is the real language. We may eventually use a textual encoding to store, diff, or edit diagrams, but any text format must be a faithful encoding of the visual diagram. It should never grow operations or shortcuts that do not have a clear visual counterpart.
 
-- A **value wire** (`->`) carries data — an element, a branch's
-  payload, a result. Values are computed on, transformed, wired
-  onward.
-- A **flow wire** (`~>`) carries the execution context itself —
-  *when, and how often, does this happen*. It is used only by flow
-  operations (collect, join, commute — you'll meet the last two
-  below) and cannot be read as a value.
+---
 
-The `-~>` arrow means a value crossing *together with its flow* —
-that's what collect consumes: it needs both the per-element values
-and the "once per element" context that tells it when they happen.
+## Three kinds of wires: values, flows, and cases
 
-Why keep the two sorts separate? Two reasons. It is what lets
-combining constructs pass values through as themselves (see
-"Barriers, not bottlenecks" below), and it makes misuse impossible to
-write down: you cannot apply a function to a flow wire, because a
-flow wire is not a value.
+Every wire in a diagram is either a **value wire** (carrying ordinary data) or a **control wire** (representing control structure).
 
-## One loop, several results
+Control wires come in two complementary kinds, placed on **opposite sides** of the values they govern:
 
-Now, a first extension of the doubling program. Suppose you want the
-doubled *and* the tripled elements. You might expect to need two
-loops — but the language lets one open feed any number of collects.
-The `|` symbol is a **tap**: a junction on a wire, so the same value
-can continue down more than one chain:
+- **Flow wires** sit to the **left** of their value wires.
+- **Case wires** sit to the **right** of their value wires.
+
+### Flow wires (on the left)
+
+A flow wire represents the enclosing control context that a value belongs to — much like a value living inside a monad in Haskell:
 
 ```
-xs -> open list -> | double -~> collect => doubled
-| -> triple -~> collect => tripled
+  error flow   value              list flow   value
+      │          │                    │         │
 ```
 
-Both collects close the same list flow; each element reaches both
-chains through the tap. This is called **multi-close**: each collect
-is an independent consumer of the same one logical iteration — one
-loop with multiple outputs, not multiple loops. (The current compiler
-realises each collect as its own self-contained thunk; see
-`lazy-compile-design.md`.)
+Two examples show the range of what a flow wire can represent:
 
-## Using values from outside the loop
+- **An error flow.** A computation that might fail produces a value wire on the right and an error flow wire on the left. Here the two wires are *complementary*: the value exists whenever there is no error, and the flow wire represents the possible error state.
+- **A list flow.** Opening a list produces a list flow wire on the left and an element value wire on the right. Here the two wires are *not* complementary — the flow wire simply represents the iteration that each element belongs to.
 
-A value from outside a flow — a constant, or a value from an
-enclosing context — does not need any transport machinery. You just
-use it:
+Other control contexts — such as async computations, lazy streams, or I/O — are also flow wires.
 
-```
-ten = 10
-[[1, 2], [3]] -> open list -> open list -> add(ten) -~> join -~> collect
-=> out                                                 -- [11, 12, 13]
-```
+### Case wires (on the right)
 
-`add(ten)` sits inside two nested opens, and `ten` comes from
-entirely outside them — and it just works. (The rule that makes this
-sound is the "prefix rule" of provenance tracking,
-`bundle-provenance-design.md`: a value from an enclosing context is
-always admissible in a nested one.)
+When you branch on a sum type (a case split), each branch produces a value wire and a **case wire**. Case wires are complementary to flow wires, and they sit on the **right** of their value wire instead of the left.
 
-Where you want to name the bringing-in step explicitly, there is a
-construct for it: **Incorporate** brings a value into a flow context,
-and is a primitive in its own right. One caution: Incorporate must
-*not* be used to nest two *sibling* opens (two independently opened
-lists) inside one another — that would erase their mutual
-independence. When two sibling iterations need combining, the right
-node is **Cross** (`product-flows-design.md`), and that is what the
-editor's completion inserts.
+Why put cases on the right instead of treating them as another flow wire on the left? Two reasons:
 
-## Nested lists, and join
-
-The example above also sneaked in something new: two `open list`
-stages in a row, and a `-~> join` before the collect. Opening a list
-of lists twice gives you a flow *within* a flow — the inner list's
-elements, once per outer element. If you want one flat result list,
-you have two nested iterations but want to collect only once.
-
-**Join** is the operation for that. It is a binary flow operation
-with asymmetric operands, an outer and an inner: it absorbs the inner
-flow's firings into the outer flow. Flattening a nested list is
-`join(list, list)` — in the example, the two levels of list collapse
-to one, so the single collect gathers `[11, 12, 13]`.
-
-### Filtering is a join too
-
-You might expect the language to have a built-in `filter`. It
-doesn't — and the reason is that filtering turns out to *be* a join,
-once you have case splits. Keeping only the even elements looks like
-this:
+1. **Polarity.** With an error flow on the left (`error flow | value`), the flow wire represents the *absence* of the value (error happened, so the value is undefined). With a case branch `A`, the case represents when `A`'s value *is* defined. If you forced case `A` to behave like a left-side flow wire, that wire would actually have to mean "not `A`" (i.e., "`B` or `C`") — the complement of `A`.
+2. **Geometry.** Suppose you are iterating over a list, you split each element into cases `A`, `B`, and `C`, and you want to terminate the list early when case `A` occurs. A terminating node needs to connect the list flow wire and the `A` case wire. Look at what happens to the `A` value wire depending on which side the case wire sits on:
 
 ```
-xs -> open list -> split parity of Even, Odd
-  Even: -~> join -~> collect => evens        -- the even elements, as a list
-  Odd:  -~> join -~> collect => odds
+Case on the left (broken):           Case on the right (works):
+
+list flow   A case   A value         list flow   A value   A case
+    │          │        │                │          │        │
+    └──────────┘        │                └──────────┼────────┘
+                 (dangles off!)                 (caught between them)
 ```
 
-`split parity` sends each element down its case — `Even` or `Odd` —
-and each case is itself a flow, one that fires only when its case
-happens. Joining the list flow with the `Even` flow keeps exactly the
-elements for which `Even` fired, dropping the rest. Filtering is
-`join(list, case flow)`; there is no separate filter primitive.
+With the case wire on the right, the `A` value is **sandwiched** between the list flow and the `A` case wire. When those two control wires meet, the `A` value is naturally caught between them and moved out of the list — instead of dangling off to the side as if the list had never stopped.
 
-End-when — adopted 2026-07-23, revised 2026-08-04 into the fused
-**collect-until** (`end-when-design.md`, "Revision notes") —
-reuses this exact condition wiring with a different verb: where
-`join(subject, alt flow)` keeps the firings at which the alt
-fires, collect-until consumes the same (subject, alt flow) pair
-and folds the firings *before* the alt first fires, with the alt's
-payload arriving at the node's terminal output on its own value
-wire (terminators carry only the reason a flow ended, never data).
-Same condition wiring, two everyday consumers.
+### Multiple values per flow or case
 
-(The implemented code still spells join as a per-collect annotation,
-`Joined(flowRef)`, which lost the second operand; that spelling is
-superseded at the design level by `lazy-stream-join-design.md`.)
+Flow wires and case wires act like left and right brackets. Any number of value wires can sit to the right of a flow wire (all belonging to that flow) or to the left of a case wire (all belonging to that case).
 
-## Case splits and bundles
+---
 
-The `split` in the filtering example deserves its own introduction.
-Opening a case-typed value produces a **bundle**: the parent flow's
-firings are partitioned into sibling case flows, exactly one of which
-fires per firing of the parent. The siblings are mutually exclusive —
-a given firing is `Even` or `Odd`, never both.
+## Barriers: combining flows without packing values
 
-Here is a split used for computation rather than filtering — replace
-the missing values in a list of options:
+Sometimes an operation has to coordinate several flows at once — like `Promise.all` or `Promise.race` over three async computations. Because all three flows participate simultaneously, this has to be a single node.
+
+To avoid the functional bottleneck, Monumynt uses a **barrier**: a single node stretched horizontally across multiple columns of wires. Each value wire passes straight through the barrier in its own column, keeping its separate identity — never packed into a tuple or wrapped in a tagged union.
+
+There are two kinds of barriers:
+
+### Product barrier (like `Promise.all`)
+
+Three async `(flow, value)` pairs enter the barrier. Coming out, the three flow wires have merged into **one** async flow wire on the left, while the three value wires continue straight down as themselves:
 
 ```
-maybes -> open list -> split isJust of Just, Nothing
-  Just:    -> double
-  Nothing: 0
--~> collect                    -- the case close: one value per alt, exhaustive
--~> collect                    -- closes the list flow
-=> out                         -- e.g. [2, 0, 10]
+  f1  v1     f2  v2     f3  v3
+  │   │      │   │      │   │
+  ├───┼──────┴───┼──────┴───┼──  product barrier (all)
+  │   │          │          │
+  f   v1         v2         v3
 ```
 
-The first collect is a *case* collect: it supplies one value per case
-(doubled payload, or the constant `0`) and produces a single value
-whichever case fired. The second closes the surrounding list flow as
-usual.
+All three values now sit to the right of the single combined flow `f` — meaning all three have arrived together, with no tuple created or unpacked.
 
-Because sibling case flows are mutually exclusive, they may meet
-again only at collecting nodes, never at ordinary combining nodes.
-Trying to add `Even`'s value to `Odd`'s value is meaningless (they
-never coexist), and the check that catches it is bundle provenance
-(`bundle-provenance-design.md`).
+### Alternative barrier (like `Promise.race`)
 
-You do not need a special construct to use only *some* branches of a
-bundle — terminations of a partially-used bundle are handled by the
-**partial collect** (`partial-collect-design.md`), of which the
-exhaustive case collect above is the fully-covering instance.
-
-(A standing pointer, 2026-08-15/16: what a case alt's per-alt output
-*is* — an ordinary flow wire, or a **cell** `(payload, %A)` whose
-option/complement flows are derived projections — is the Tier-1
-case-cell problem, `case-commute-polarity-design.md`. That round also
-works commuting a case cell out of an enclosing flow as **scope
-lifting** (`List (A + B) -> A + List B`), which this chapter's
-commute section predates. Nothing adopted; this chapter's vocabulary
-is unchanged until it is.)
-
-Positional filtering falls out of this. Collecting only some
-positions of a partitioned list flow yields a shorter list —
-differentiation, for instance, computes `current − previous` and
-collects only the positions that *have* a previous.
-
-Now, you might wonder whether that first-position case could double
-as the seed of a running accumulator — "on the first element, start
-from zero; afterwards, add to the previous total." It turns out this
-is not part of the model: the initial value of a loop-carried
-accumulator belongs outside the flow, not in a first-position branch.
-Loop-carried state is its own design — the register
-(`iteration-with-state-design.md`, which also records the rejected
-`stateful(...)` / `prev(x)` shapes and why they must not return).
-
-## No time travel
-
-Flow ordering and nesting are fixed at construction time. They are
-never determined retroactively by an operation added later. This is
-the rule that makes the drawn structure trustworthy: what you see
-nested *is* nested.
-
-The refined form of the rule governs **readings, not gestures**
-(`time-travel-programs-design.md`). You may draw an under-committed
-program — sibling opens with no stated order, a termination left
-deferred — and the editor completes it by published rules, shown
-faint. But every *reading* of a program satisfies no-time-travel
-unconditionally.
-
-## Barriers, not bottlenecks
-
-You might wonder: when several wires pass through a combining
-construct together — a join of two concurrent flows, say — why
-doesn't the language just pack them into a tuple on the way in and
-unpack on the way out, the way a fold in a functional language packs
-its accumulators? It turns out this packing is exactly what the
-design forbids, because it severs the visual thread between each wire
-and what it carries — you can no longer follow a value through the
-construct, only a bundle-of-everything.
-
-Instead, combining constructs are **barriers with corresponding
-inputs and outputs**. Wires pass through as themselves — nothing is
-packed into an intermediate structure just to get across.
-
-- **Product side.** Joining two concurrent flows merges the *flow*
-  wires; the value wires pass through separately. No tuple is packed
-  to cross the join.
-- **Sum side.** Racing two async flows keeps a separate output per
-  contender; no tagged union is packed to cross the race
-  (`async-flow-design.md`, "Racing is a barrier, not a value").
-
-Tuples and tagged unions remain perfectly good as genuine data. The
-anti-pattern is constructing one *merely* to pass a structural point
-and tearing it apart immediately after.
-
-## Commute: reordering nested flows
-
-With nested flows in the picture, one more operation completes the
-core set. Sometimes two layers of nesting are in the wrong order for
-what you want to do next — you want to close the inner loop but keep
-the outer layer open. **Commute** swaps the two innermost layers:
+The same three async `(flow, value)` pairs enter an alternative barrier. Coming out, there is **one** async flow wire on the left (representing that the race has settled), and each value wire continues straight down paired with its own **case wire** on the right:
 
 ```
-xs -> open list -> mayFail -> open option -~> commute -~> collect
-=> perElem                    -- loop closed; option (error) layer still open
-perElem -> summarize -~> collect => report
+  f1  v1     f2  v2     f3  v3
+  │   │      │   │      │   │
+  ├───┼──────┴───┼──────┴───┼──  alternative barrier (race)
+  │   │  │       │  │       │  │
+  f   v1 c1      v2 c2      v3 c3
 ```
 
-Here each element's `mayFail` result opens into an option layer
-*inside* the list layer. Commuting swaps them, so the first collect
-closes the list while the option (error) layer stays open for a later
-collect.
+Each contender's value wire still lines up directly with the wire that entered, and its case wire says when that contender won — no tagged union required.
 
-Reordering nested flows is always this explicit operation — flows
-never cross implicitly. Commute is defined per flow-kind pair
-(`lazy-stream-commute-design.md` maps the taxonomy); effect-handle
-flows commute freely by nature (`custom-flows.md`), and over a Cross
-product, commute is transpose and is always defined
-(`product-flows-design.md`).
+---
 
-## Flow kinds
+## No first-class functions
 
-Everything above used lists and cases, but the open/collect shape is
-one shape instantiated by *kind* — the same drawing works for values
-that arrive on demand, later in time, or repeatedly over time. Lists
-and case/option are implemented; the rest are designed:
+Monumynt does **not** have first-class functions (lambdas or function values passed around as data). In a visual dataflow language, a "function waiting to be called" has no honest visual form — and most places where functional languages use lambdas are really about control flow anyway.
 
-| Kind | Opens into | Collect yields | Where |
-|---|---|---|---|
-| list | each element, in order | a list | implemented; `lazy-compile-design.md` |
-| case / option | the matching alt / fires iff Some | exhaustive value / option | implemented |
-| stream | each element, on demand (pull) | a stream | `lazy-stream-*.md` |
-| async | the value, later | an async value | `async-flow-design.md` |
-| incremental (var) | the current value, over time | a var | `incremental-flow-design.md` |
+Three ideas take over the jobs that first-class functions normally do:
 
-Failability is a uniform dimension across all kinds — a terminator
-that can carry a payload — not a per-kind bolt-on
-(`async-flow-design.md`).
+### 1. Uncollect and collect for iteration
+
+Instead of passing a callback to `map`, you **uncollect** a list into a list flow wire and an element value wire, wire ordinary operations directly onto the element, and **collect** the result back up:
+
+```
+         list
+          │
+     ┌────┴────┐
+     │uncollect│
+     └─┬─────┬─┘
+  list │     │ element
+  flow │     ▼
+       │  ┌─────┐
+       │  │ × 2 │
+       │  └──┬──┘
+       │     │
+     ┌─┴─────┴─┐
+     │ collect │
+     └────┬────┘
+          │
+      doubled list
+```
+
+There is no loop body block and no lambda parameter. Between `uncollect` and `collect`, the value wire simply stands for "each element of this list flow."
+
+`uncollect` and `collect` are families of operations, not just two single nodes: different kinds of `uncollect` create different kinds of flows (lists, streams, options, etc.), and different kinds of `collect` finish a flow in different ways (collecting a list flow back into a list vs. collecting just the final value reached, as in a sum).
+
+### 2. Inside-out higher-order operations
+
+In a conventional language, a function like `sort` takes a comparator function as an argument. Monumynt flips that inside out: `sort` exposes an **incomplete computation as a flow**.
+
+Specifically, `sort` uncollects a flow that hands you pairs of elements to compare. You wire your comparison directly in the open diagram, and then collect the comparison result back into `sort` to get the sorted list. No function object is ever constructed or passed.
+
+### 3. Threads (dotted lines) — *still in design*
+
+Some tasks — like accumulating a running sum over a list, or writing a recursive algorithm — need to connect a wire in one iteration or call to the *same* wire in another.
+
+The idea under development for this is a **thread**: a dotted line connecting two wires to say they represent the same wire across stages, iterations, or recursive calls (for example, linking a running sum back to its value from the previous iteration). This avoids `fold` and its tuple bottleneck altogether, though the exact rules for threads still need significant design work.
+
+*(Note: ordinary code reuse — naming a piece of a diagram and calling it in multiple places — is a separate mechanism, envisioned as cutting out a reusable sub-diagram rather than creating a first-class function value. See `open-design.md`.)*
+
+---
+
+## Guiding principles
+
+A few overarching principles tie the model together:
+
+- **Avoid the functional bottleneck.** Whenever multiple wires pass through a combining construct, they should keep their separate identities — never packed into an intermediate tuple or tagged union just to cross a structural boundary.
+- **Building blocks must build.** Growing a simple program into a more complex one should mean *adding* structure to the existing diagram, not throwing it away and rewriting in a different construct. Starting with a plain list iteration and later adding a second output, a filter, or a thread to the previous element should all build directly on the original drawing.
+- **Referential transparency and multi-collect.** Diagrams are pure dataflow. Collecting a flow does not consume it, so you can collect the same flow more than once independently where that makes sense (for example, computing both a doubled list and a tripled list from one list uncollect).
+- **Visual correctness over a formal type system.** Monumynt is not aiming for a heavy formal type system. The editor will still need enough inference to make wiring smooth (such as knowing that a list takes a list uncollect), while important structural properties — like verifying that all I/O operations happen in a single sequence — should be directly visible in the wiring itself.
+
+---
 
 ## Where to go next
 
-- How the notation works in full — taps, marks, lanes, ports:
-  `textual-representation-design.md`.
-- Validity without types: `types-design.md`,
-  `bundle-provenance-design.md`.
-- Loop-carried state (running sums, accumulators): 
-  `iteration-with-state-design.md` — the biggest open area.
-- Ports as first-class, and the program as a node set: now basic,
-  assumed aspects rather than a topic — every wire names a
-  `(node, port)` pair, each node kind carries its port inventory
-  (a case split has per-alt value and flow ports, no satellite
-  Branch node), and a program is a **node set with distinguished
-  outputs**, not a root expression. Authoring never spells a port
-  string ("strings below, typed handles above" —
-  `src/Build.res`). The representation is `src/Program.res`;
-  `src/ARCHITECTURE.md` records the decisions. (The staging doc,
-  `first-class-ports-design.md`, was retired 2026-08-12 with its
-  migration complete, per its own retirement plan.)
-- Editing and history as computation:
-  `transformation-levels-design.md`.
-- Real-system pressure testing: `tough-use-cases-design.md`.
-
-Rejected and dissolved ideas are recorded in place, in the doc that
-owns the topic, each with the reason it must not be pursued again —
-in these docs they usually appear in the form "now, you might
-wonder why the language doesn't…"
+- `flows.md` *(planned)* — flow operations (`join`, filtering as cross-kind `join`, sequencing `commute`), I/O as a flow, time-travel vs. no-time-travel programs, flow hierarchy and other relationships between flows, the election rule, and stream compilation / GC.
+- `open-design.md` *(planned)* — the core areas still being designed: threads (state and recursion), non-natural flow operations (early termination, backtracking search), reusable sub-diagrams, and facets.
