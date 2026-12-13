@@ -6,3 +6,4 @@ lib/
 *.res.js
 .bsb.lock
 __pycache__/
+plans/.obsidian/

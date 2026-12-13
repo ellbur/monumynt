@@ -75,6 +75,8 @@ And once oriented, keep this one at hand — it spans everything below:
   spellings). A derived quick-reference, not part of the record — it
   decides nothing, and each construct's own doc is authoritative;
   status tags say what is implemented, adopted, or exploration.
+  Reviewed by the owner 2026-12-13: the `OH Comment` bullets are that
+  review's feedback, not yet acted on.
 
 ## Two fundamentals-in-waiting
 

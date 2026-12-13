@@ -19,6 +19,12 @@ which. Tags:
   spelling is a strawman owed to the textual round; read the example
   as a sketch of the drawn structure.
 
+*Review, 2026-12-13.* The owner reviewed every entry (on the phone
+review page, `tools/review-app/`). The `- **OH Comment**:` bullets under
+an entry are that review's feedback, recorded and **not yet acted on** —
+the entry text above each one is unchanged. 65 entries have comments;
+the other 33 were marked "looks fine".
+
 The notation itself is `textual-representation-design.md`; the model
 is `core-model.md`. Comments run from `--` to end of line. One glyph
 caveat: `@` currently serves three different rounds (the thread's
@@ -40,6 +46,7 @@ ten = 10
 
 - **OH Comment**: We should have a way to use JS inline without having to define a name for it.
 - **OH Comment**: We should get rid of all uses of `double` from examples. It's just a sign that the language doesn't handle non-unary operators well.
+- **OH Comment**: Note that js "..." puts the psuedo-operator js before its input.
 
 **Chain — forward application.** Write the value first, then what
 happens to it. `a -> double` means `double(a)`. *(implemented)*
@@ -49,6 +56,7 @@ happens to it. `a -> double` means `double(a)`. *(implemented)*
 ```
 
 - **OH Comment**: Same comment on the use of `double`. It should be removed from examples because it just suggests the language doesn't handle unary operators cleanly.
+- **OH Comment**: Same comment.
 
 **Naming a result.** `=> name` is the last stage of a chain, not a
 statement wrapped around it. A binder can name several output ports
@@ -73,6 +81,8 @@ xs -> open list -> add(ten) -~> collect => bumped
 ten, x -> sub                    -- sub(ten, x)
 ```
 
+- **OH Comment**: Note that this puts the argument before the function. I'm thinking we emphasize flow-order syntax (argument first) for everything.
+
 **Grouping.** A source-list item may be a short parenthesized chain.
 Parentheses are grouping, not scope — they bind nothing.
 *(implemented)*
@@ -95,6 +105,8 @@ a2 + b2 -> sqrt => c
 prefix `f(x, y)`, name-first `b = double(a)`, infix — but the printer
 is canonical and forward: chains, right-hand naming, producers before
 consumers, token order is time. *(implemented)*
+
+- **OH Comment**: To the extent the parser has trouble handling both without ambiguity, we choose flow order (arguments precede functions)
 
 ## Names, sharing, and pronouns
 
@@ -144,6 +156,8 @@ and no value to derive it from, bare `~` is the innermost live flow,
 `~^` the one outside it. Desugars at parse, like every pronoun.
 *(implemented)*
 
+- **OH Comment**: Note the dual meaning of ^
+
 **Ports and projections.** A binder names the node; the bare name is
 its principal value port, `~name` its principal flow port. Projection
 reaches named ports: `cs.Just` is a value port, `~cs.Just` the flow
@@ -156,6 +170,8 @@ m -> split isJust of Just, Nothing => cs
 cs.Just -> double => x
 ```
 
+- **OH Comment**: Something seems off with the example. There's no "m" defined.
+
 ## The loop: open and collect
 
 **Open / collect — the fundamental pair.** A "loop" is a stretch of
@@ -166,6 +182,10 @@ the interior is explicit values and flows. *(implemented)*
 ```
 [1, 2, 3] -> open list -> double -~> collect => out    -- [2, 4, 6]
 ```
+
+- **OH Comment**: Should use order "list open" because "list" is the kind of "open" it is. 
+
+  I would also prefer to use "uncollect" everywhere instead of open to avoid confusion with other means of open.
 
 **Three arrows, two wire sorts.** `->` carries a value; `~>` a flow
 (the execution context — when, and how often); `-~>` a value together
@@ -181,6 +201,8 @@ xs -> open list -> | double -~> collect => doubled
 | -> triple -~> collect => tripled
 ```
 
+- **OH Comment**: We could consider changing it to ~-> to reflect the convention that a flow wire is to the left of a value wire in the flow.
+
 **Values from outside — just use them.** A value from an enclosing
 context needs no transport; the prefix rule admits it anywhere
 deeper. The explicit bringing-in step is **incorporate**, spelled
@@ -193,11 +215,15 @@ ten = 10
 => out                                                 -- [11, 12, 13]
 ```
 
+- **OH Comment**: Should include an example of "in"
+
 **Nesting and join — flatten.** Opening twice gives a flow within a
 flow; **join** is the binary flow operation (outer, inner) that
 absorbs the inner flow's firings into the outer. In a chain, bare
 `-~> join` merges the two innermost layers of the value's context —
 no operand needed. *(implemented)*
+
+- **OH Comment**: Should include an example with `-~> join`. Also I'm wondering if it should be `~~> join` to reflect it's two flows and no values.
 
 **Filter is a join.** There is no filter primitive: joining a flow
 with one of its case-alt flows keeps exactly the firings where that
@@ -209,10 +235,42 @@ xs -> open list -> split parity of Even, Odd
   Odd:  -~> join -~> collect => odds
 ```
 
+- **OH Comment**: Hmm I'm wondering about the punning of Even with the value that is even.
+
+  A more explicit full form would be:
+
+  xs -> list uncollect => ~L, x -> parity -> split of Even, Odd => ~s
+  (~L, ~s.Even ~~> join), x ~-> collect evens
+  (~L, ~s.Odd ~~> join), x ~-> collect odds
+
+  Now we can think if there are ways we could sugar that.
+
+  I would like to do something like this:
+
+  xs -> list uncollect => | -> parity -> split of Even, Odd => ~s
+  (~|, ~s.Even ~~> join), | ~-> collect evens
+  (~|, ~s.Odd ~~> join), | ~-> collect odds
+
+  But I don't think that's valid because it uses `|` twice in each line, but it's only defined once.
+
+  Then there's:
+
+  xs -> list uncollect => | -> parity -> split of Even, Odd => ~s
+  (~s.Even ~~> join), | ~-> collect evens
+  (~s.Odd ~~> join), | ~-> collect odds
+
+  This would work if `~S.Even ~~> join` implicitly means `~|, ~s.Even` on the theory that `~~>` implicitly grabs the parent flow when no second flow is specified.
+
+  Now back to the punning of parity.
+
+  Identifying a value with a property of that value (a sort of metonymy) would be not just a textual feature; it would be part of the visual language. But it's something that would need more work to get right.
+
 **Explicit flow operands.** When the chain value is context-free
 (e.g. a constant), the collect names its flow: `5 -~> collect ~L`
 builds a list of fives. Standalone flow statements exist too:
 `~c.Even ~> join into ~L => ~keep`. *(implemented)*
+
+- **OH Comment**: I think that should be `~L, 5 ~-> collect`.
 
 **Commute — reorder nested layers.** Swaps the two innermost layers
 so you can close the inner loop while the outer stays open. Bare in a
@@ -226,12 +284,26 @@ xs -> open list -> mayFail -> open option -~> commute -~> collect
 perElem -> summarize -~> collect => report
 ```
 
+- **OH Comment**: So `-~> commute` doesn't look right here because commute operates on flows, not values.
+
+  A full explicit form would be:
+
+  xs -> list uncollect => ~L, x
+  x -> mayFail -> option uncollect => ~O, o
+  ~L, O ~~> commute ~O2, ~L2
+  ~L2, o ~-> collect => perElem
+  ~O2, (perElem -> summarize) ~-> collect => report
+
+  Then we have to think if there's a logical way to sugar that.
+
 **Open option.** The one-or-zero flow: fires iff the value is Some.
 *(implemented)*
 
 ```
 m -> open option => v, ~O
 ```
+
+- **OH Comment**: m -> option uncollect => ~O, v
 
 ## Case splits
 
@@ -249,6 +321,10 @@ maybes -> open list -> split isJust of Just, Nothing
 => out                         -- [2, 0, 10]
 ```
 
+- **OH Comment**: Arguably the first should be -%> if we go with case branches as distinct from flow wires. 
+
+  Perhaps even -%-%>
+
 **Lanes spread across the program.** Lanes are sugar for the named
 form; nothing requires a split's branches to sit together —
 membership is dataflow, not adjacency. *(implemented)*
@@ -261,6 +337,8 @@ cs.Just -> double => x
 ~cs.Nothing: 0
 -~> collect => out
 ```
+
+- **OH Comment**: Again that would be %cs.Just
 
 **Implicit branch `value~`.** A branch value that carries context
 supplies its flow implicitly; the suffix `~` is the noun form of
@@ -322,6 +400,8 @@ rest designed)*
 chars -> open stream => c, ~S      -- pull-based, on demand
 ```
 
+- **OH Comment**: Note that the plan is to make cases dual of flows.
+
 ## Loop-carried state: the register
 
 **The thread — current surface.** Loop-carried state (a running sum:
@@ -338,6 +418,10 @@ xs -> open list => a, ~L
 0 @s, a -> add => nextSum @s       -- read anchor (init 0), write anchor
 ```
 
+- **OH Comment**: I'll note this example seems to be incomplete because there's no `collect`. 
+
+  There's also a lot more thinking we have to do about how threads work. For example it's not obvious in this example how the program knows that the thread bridges from one list iteration to the next list iteration. That is, the thread is clearly bridging across something but it's not obvious that it specifies what it's bridging across.
+
 **The register pair — the stored form.** The thread stores as a
 read-half/write-half pair, and the record's worked examples are
 written in that two-statement spelling: mint the read, wire the step
@@ -350,6 +434,8 @@ xs -> open list => a, ~L
 ~L ~> delay init 0 => sum               -- read half; bare `sum` = prev
 sum, a -> add -> step of sum => total   -- write half; binder = final
 ```
+
+- **OH Comment**: This looks like it's probably archaic and obsolete. I think we are coalescing on threads as opposed to this delay construct and the register pair. I think we want to pursue threads as the unifying construct for iteration, recursion, and all other situations where you have the same code repeated for a different situation and you want to identify corresponding parts of it. There's still more work to be done on figuring out exactly what the thread will be and how it will work.
 
 **Cross-referencing registers — Fibonacci.** Registers are ordinary
 wires to each other; every cycle passes through a register (the
@@ -364,11 +450,15 @@ fb -> step of fa => lastA
 fa, fb -> add -> step of fb => lastB
 ```
 
+- **OH Comment**: Same comment about how this needs to be done using threads.
+
 **The exit is a scoop of the read port.** The final value is read at
 whichever closer the author wires, under the same
 write-at-n−1-else-init law — so the empty walk yields the init for
 free, and a walk cut early scoops state-at-the-cut.
 *(adopted 2026-08-04; spelling owed)*
+
+- **OH Comment**: This description is not very helpful without an example.
 
 **Explicit frames — `in ~flow`.** Where the derived frame is
 ambiguous (nested loops: carry across the outer?) or absent (pure
@@ -376,12 +466,16 @@ state loops on self-driven flows), the thread says its frame with the
 existing `in` clause: `@s in ~L`. Mandatory only where nothing can be
 derived. *(adopted 2026-08-04)*
 
+- **OH Comment**: I think this may be another obsolete artifact. There's one place where we do need to be able to put something into a flow and that's the Incorporate node. But I'm not sure that all uses of this in Construct are an appropriate form of Incorporate. Maybe see if something needs to be cleaned up here.
+
 **Which flows allow a register — the owned-order criterion.** A flow
 supplies a "next iteration" exactly when its firings carry a total
 order the flow's *meaning* owns (list walk, stream, self-driven flow,
 event stream — yes; concurrent bodies, sibling instances, the
 incremental var flow — no; a product is the surplus-order residue).
 *(adopted 2026-07-23)*
+
+- **OH Comment**: Yes even with threads, I think it's fair to say that different flows may have different frames available that threads can identify elements across.
 
 **Hold — sample a register onto a wider flow.** A register whose
 update flow is nested strictly inside its read flow is total (last
@@ -397,6 +491,8 @@ nSeen, 1 -> add -> step of nSeen => count
 count -> hold init 0 over ~L => held
 held -~> collect => progress       -- progress[i] = #valids at or before row i
 ```
+
+- **OH Comment**: This is something we want to be able to do with threads and I think we need to work out how it works with threads.
 
 ## Ending and segmenting walks
 
@@ -443,6 +539,8 @@ back to the minted node: the register's `step of`, split-when's
 boundary, a collect's running view. Token order stays time because
 the back half is always a later statement. *(the register's form
 adopted; the general family is the textual round's finding)*
+
+- **OH Comment**: This looks potentially obsolete.
 
 ## Sources: flows with no input list
 
@@ -514,6 +612,16 @@ x, y -> add => s
 s -~> collect -~> collect => table
 ```
 
+- **OH Comment**: Something seems off here. x and y feed into a common add node, forcing one to be inside the other, but not resolving which. There also happens to be a cross in existence. But neither the cross nor the add descends from the other. Actually, nothing descends from the cross. Because the language is generally referentially transparent, a cross that nothing descends from ought to be meaningless.
+
+  I think the way it should work is either:
+
+  1. A cross produces two flow outputs, representing the original flows but in cross for.
+  2. A cross produces one flow output representing the second cross dimension (here y), and it is inferred via time travel that y is initially inner (but crossable) to x at the time it is uncollected.
+  3. the y uncollected inherits from ~x in such a way that the flows start out in crossed relation.
+
+  In some sense these are all equivalent, though they may suggest different abilities to create a cross out of existing flows.
+
 **Commute over a product is transpose.** Always defined (crossed
 pairs are never ragged); derived where the consumer's order doesn't
 matter, authored where it does. *(exploration)*
@@ -521,6 +629,10 @@ matter, authored where it does. *(exploration)*
 ```
 ~yx ~> commute => ~xy
 ```
+
+- **OH Comment**: I think for clarity we should refer to this as transpose, not commute, because you could also do an outer product monadic commute.
+
+  Also once cross is fixed, there will need to be two flow wire input and two flow wire outputs here.
 
 **Join on a product — orientation as drawn data.** A join chain
 consumes a product axis-by-axis; the operand order *is* the read
@@ -534,6 +646,8 @@ r -> format => txt
 txt -~> collect => report              -- flat, in the committed order
 ```
 
+- **OH Comment**: I'm not understanding this description at all. Maybe the example needs to show where these flows come from.
+
 **Zip — the aligned product.** Same-extent pairing by position: one
 flow out, widened by the second lane's value wire, no new firings.
 Same-provenance zip is free and drawn as nothing (two opens of one
@@ -541,17 +655,23 @@ walk are already aligned); distinct-provenance zip asserts co-extent
 once at the start. An index is an aligned lane, not a loop mode.
 *(exploration; no spelling yet)*
 
+- **OH Comment**: Not following.
+
 **The multi-wire collect — the table.** k value wires of one flow
 collected at one barrier: k columns, one row per firing; its
 uncollect gives the wires back already aligned. "A table is k lists
 that remember they were collected from the same walk." *(exploration;
 no spelling yet)*
 
+- **OH Comment**: Interesting. Could use an example. I vaguely remember this was needed for implementing certain things but I forget what.
+
 **Orientation pinning.** On any path from a Cross to an
 order-observing consumer (a non-commutative register, a spanning
 effect), the orientation is semantics and must be authored — or the
 completion's pick surfaced loud. Discharged by commutativity: `sum`
 over a table pays nothing. *(exploration)*
+
+- **OH Comment**: Not following.
 
 ## The collect family
 
@@ -590,6 +710,8 @@ k, v -~> collect keyed => groups           -- bare: map of lane-lists
 k, v -~> collect keyed from seedMap by add => table
 ```
 
+- **OH Comment**: Remember that every input to the collect is a wire of some kind.
+
 ## Async and reactive
 
 **Open async — the value that arrives later.** Opens into the
@@ -614,6 +736,14 @@ urlB -> open async => b, ~B
 a, b -> combine -~> collect => out
 ```
 
+- **OH Comment**: The idea of having a concurrent join is good, but the example doesn't make sense. 
+
+  Where does the flow ~ab go? It's dangling.
+
+  Need to draw a diagram that makes sense as a diagram. 
+
+  This likely requires a barrier---that is, a collect across multiple flows and values in parallel, with an identification between input values and output values.
+
 **Race — first to settle wins.** N contenders in, a bundle of N cells
 out: cell i fires iff contender i won, carrying its value — no tagged
 union crosses the barrier. Losers are abandoned, not cancelled; ties
@@ -628,6 +758,8 @@ timeout: after(30)
 ~r.timeout: none
 -~> collect => out
 ```
+
+- **OH Comment**: This likely also needs a barrier but its control outputs are one output flow and several output cases.
 
 **Timeout is not a construct.** It is where the timer cell is minted:
 `race(subject, timer(d))` one-shot; interrupt with the timer outside
@@ -649,6 +781,8 @@ handle(req) in ~S => body          -- async, per firing
 ~C: res -> deliver
 ```
 
+- **OH Comment**: I cannot follow this explanation.
+
 **Open var — the incremental (reactive) flow.** Opens a var into its
 current value and a tracking context; the collect is a derived var
 kept consistent as inputs change — at most one recomputation per
@@ -661,6 +795,8 @@ qty   -> open var => q, ~Q
 ~P, ~Q ~> join all => ~PQ
 p, q -> mul -~> collect => total   -- recomputes when price OR qty changes
 ```
+
+- **OH Comment**: The idea is right but the diagram does not make sense and has dangling flows.
 
 **Hold and changes — the mutation and observation boundaries.**
 `hold init` turns an event stream into a var (a register over the
@@ -678,6 +814,8 @@ c, 2 -> mul -~> collect => label       -- derived var
 label -> changes -> drain => log       -- observe
 ```
 
+- **OH Comment**: The idea is right but I'm having trouble following the diagram.
+
 ## Effects and IO
 
 **Per-firing effect — do something once per element.** An effect op
@@ -693,6 +831,8 @@ in ~io                              -- the console handle, from outside
 ~io ~> print(line) in ~L => ~io'    -- one print per line, in order
 ```
 
+- **OH Comment**: I think this must have been a leftover from an earlier idea because it doesn't really make sense with the current understanding. IO is a flow and the way you sequence IO events within another flow is just to commute.
+
 **IO is a flow, not a handle.** The core reading: an op *uncollects*,
 minting a baby IO flow that must join into one global IO flow;
 `join(outer, inner)` means outer's operations happen before inner's —
@@ -707,6 +847,8 @@ into one segment — one handle out, never a list. It is mandatory and
 unique, so it is never authored and never absent: inferred by
 published rule, shown faint. Consuming the handle after the loop does
 the job. *(exploration)*
+
+- **OH Comment**: I don't think it needs to be "never authored" or "never drawn." I think it's like other inferable commutes. It uses the same mechanism. You can draw it or you can infer it.
 
 **Conditional effect — the case collect selects flow wires.** "If
 the line is abc print yes, otherwise nothing": the collect's flow is
@@ -724,6 +866,8 @@ print("yes") => ~p                   -- born in the Abc cell
 ~r, ~c ~> join => ~io                -- join order is the sequence
 out ~io
 ```
+
+- **OH Comment**: The idea is right but I'm not sure the diagram makes sense.
 
 **`in` is the incorporate.** The `in ~flow` clause on an op is the
 incorporate operation — subordinating a wire to a deeper flow
@@ -752,12 +896,16 @@ handle threaded through the segment flow. The forgotten-final-flush
 bug is unwritable. Whether a boundary is meaning or optimisation is a
 catalog row ("this sink's write coalesces"). *(exploration)*
 
+- **OH Comment**: I'm not really following this explanation.
+
 **Cancellation — nothing to author.** A program never cancels
 anything; it stops demanding (a race settles, an interrupt cuts, an
 end-when ends), and the runtime delivers the ceased demand as a
 `Cancelled` terminator to the stranded work, at yield points, over
 the necessity frontier. There is no cancel token in the vocabulary.
 *(exploration)*
+
+- **OH Comment**: This sounds like a good design principle although there's no example here.
 
 **Bracket — the release half on the acquire.** Acquire, use, release,
 with the release late-wired at the acquire and guaranteed to run on
@@ -771,6 +919,8 @@ path -> openFile => ~f                 -- acquire: top vertex, failable
 ~f ~> write(line) in ~W => ~f'         -- use: ops along the thread
 release of ~f: close                   -- release half, late-wired
 ```
+
+- **OH Comment**: Not really following this explanation.
 
 **Custom flow kinds — the lifecycle segment.** A flow wire can carry
 the open lifetime of a resource: creation at the top vertex,
@@ -817,6 +967,8 @@ annotation anywhere. What failure data can arrive at a wire is
 **alt-reach**: the set of minting splits whose error alts reach it,
 propagated by existing case-alt rules. *(worked, not adopted)*
 
+- **OH Comment**: The explanation is a little confusing but I think the idea is basically right.
+
 **The JS edge.** A declared throw or rejection enters by catalog row
 as an Ok/Err case bundle — the row is the minting split. Undeclared
 throws are quarantined on the **background super flow**: one
@@ -832,11 +984,17 @@ terminal, the short-circuit commute's first error. Inference may
 route a drawn wire through a scoop, never invent a selection.
 *(adopted 2026-08-04)*
 
+- **OH Comment**: I think the idea is basically right, though maybe mixing different things. As I understand it a scoop is a way of ending a flow early based on a case.
+
+  You have a case wire and then a value in the case wire. Because case wires are dual to flow wires, the value in the case wire is drawn to the left of the case wire. You and the containing flow, the value in the case wire, come together in something called a scoop, which pulls the case and the value out. This represents ending the flow early when that case comes true.
+
 **The tunnel — stow / unstow.** The sanctioned packed transport:
 deliberately pack a (case flow, value) pair into one wire, ship it
 through any number of nesting levels, unstow at the distant handler.
 For payloads the author deliberately does not want to look at — never
 the default the language teaches. *(exploration)*
+
+- **OH Comment**: This is basically right except we've discovered that values actually have to sit to the left of case flow wires. The reason is that where you have, say, an error flow and an errorable value, the flow wire represents the case where the errorable value does not exist (whereas for a case the wire represents the situation where the value does exist). In general draw value wires to the left of case wires and to the right of flow wires to indicate this opposite handling.
 
 **Speculation — try in order, first success wins.** Ordered
 alternatives, each failable, all reading the same input wire — which
@@ -854,12 +1012,22 @@ p -> | parseLet     -- the shared input, fanned to each contender
 -~> collect => expr          -- one AST; whichever alternative won
 ```
 
+- **OH Comment**: I would think this would be an example of an alternation barrier, where you have flows coming in and cases going out. There are two kinds.
+
+  In general a barrier is something that matches multiple inputs to multiple outputs and there's a correspondence between them. This is a solution to the bottleneck for situations that require coordination across multiple control flow constructs.
+
+  There are two general kinds of barriers:
+  - Conjunctive barriers, where all the inputs have to be valid. Those would have multiple flow inputs and one flow output with multiple values. That'd be an example of `Promise.all`. That's a conjunctive barrier.
+  - Disjunctive or alternative barriers, where only one of the inputs is going to succeed. For that one you have cases as the output.
+
 **The election rule.** A flow shortened by a commute cannot be
 shortened again by a commute without an explicit election — the
 series-priority trap ("first A, else first B" silently reversing
 time) is impossible to draw by accident. The safe program is the
 barrier: **join, then commute, then split** — merge your channels,
 then shorten once, time-ordered, unmarked. *(adopted 2026-08-16)*
+
+- **OH Comment**: Yes as annoying as this is, I do think we need this rule because otherwise it's too easy to accidentally create programs that you probably didn't want to make.
 
 ## Reuse and abstraction
 
@@ -883,6 +1051,8 @@ price, shipping -> doubledTotal => totalA
 fee,   shipping -> doubledTotal => totalB
 ```
 
+- **OH Comment**: I think that accurately describes a function. We also need to connect it to the idea of threads, which is going to be the unified mechanism for creating corresponding parts of diagrams. But yes the basic idea is that a function is some kind of cut from a larger diagram.
+
 **Membership is derived — the prefix rule.** A node is per-call iff
 it is downstream of an in-port; everything else the cone reads is one
 shared value every call reads. Closure capture dissolves — there is
@@ -896,6 +1066,8 @@ diagram circumference
   out result = c
 end
 ```
+
+- **OH Comment**: I think that's right.
 
 **Partial cuts are local functions.** An uncut wire is a free wire;
 the call site is legal anywhere the uncut wires' contexts are a
@@ -917,6 +1089,8 @@ diagram print_string
 end
 ```
 
+- **OH Comment**: Yes in general, I think the way you operate on control is to operate on flow wires.
+
 **A late-bound operation is a port pair.** An operation whose
 meaning is supplied per use — the test double, the policy layer — is
 an out-port and an in-port on the boundary, nothing more (`op` is not
@@ -936,6 +1110,8 @@ diagram wordCount
 end
 ```
 
+- **OH Comment**: I'm not following this explanation and I'm wondering if it may be a leftover from an old idea.
+
 **The abstract wire and the C-shape.** `out p ... in q` states the
 expectation that the answer derives from the question; an out-port
 upstream of an in-port draws as a cutout — the caller's code wired
@@ -944,6 +1120,8 @@ flow-wise; a middleware (logging, retry, cache) is provider-shaped on
 one side, consumer-shaped on the other, spliced into the hole — which
 policy wraps which is where the splice sits. *(adopted revision;
 spellings provisional)*
+
+- **OH Comment**: The idea of the C-shaped diagram is right. Not sure about the rest of this.
 
 **Facets group operations that travel together.** One port pair per
 operation, never one pair with tagged requests; binding matches by
@@ -954,6 +1132,10 @@ bit. *(exploration; spelling provisional)*
 ```
 facet FileOps = algebra { open, read, close }
 ```
+
+- **OH Comment**: Facets do need more exploring. 
+
+  The idea is that you can take a complex diagram and protect it onto a simpler set of operations to visually check that there operations are used correctly wrt each other and the ambient context.
 
 **Configuration scopes — wire the lambda body in.** The comparator,
 predicate, or key another language passes as a function: open the
@@ -966,6 +1148,14 @@ the C-shape where demand and binding coincide at one use site.
 list -> open sort => item, ~S
 item -> sortKey -~> collect => sorted
 ```
+
+- **OH Comment**: Yes, that's generally right. 
+
+  The idea is that we don't have callbacks or first class functions. 
+
+  Where sort would take a comparator, it instead returns an open flow that can be manipulated and collected to complete the sort.
+
+  You can think of it as an extreme form of continuation passing.
 
 **Served flows — flows whose firings are exchanges.** A request in,
 a response owed back; the collect *is* the response (exactly-once is
@@ -988,6 +1178,8 @@ listen http(8080) with handle = myServer   -- deploying is binding;
                                            -- the `with` spelling is rejected
                                            -- (2026-08-04), replacement owed
 ```
+
+- **OH Comment**: I think the general idea is right: that the handling code for a server runs from an `uncollect` down to a `collect`. I haven't really thought about the case for clients. I would think that on the client side it's more just regular AC close but I'm not sure about that.
 
 **Recursion — the site.** Recursion whose tree exists only as call
 structure (mergesort, a parser's descent) is drawn as a **site**: an
@@ -1017,6 +1209,8 @@ aA, aB -> mergeSorted => merged
 out sorted
 ```
 
+- **OH Comment**: So the general idea is right that recursion uses the general idea of threads matching corresponding parts but the details are going to need a lot of work.
+
 ## Trees, focused update, saturation
 
 **Open tree — iterate a recursive structure.** The zipper-based
@@ -1029,6 +1223,8 @@ walks are a settled rejection. *(exploration; spelling provisional)*
 tree -> open tree => node, ~T
 node.value -> render -~> collect => rendered
 ```
+
+- **OH Comment**: I think the idea is basically right that there should be a way to `uncollect` over different-shaped data structures and the challenge is figuring out how to specify that. Obviously one approach is you could just have many named varieties of `uncollect` for every shaped structure but this could be confusing and make it hard to find the right one. I think we need a way to almost specify the shape of the `uncollect` by the shape of the iteration that is being unwound but that will take some work.
 
 **Shallow focused update — a split with an identity branch.**
 Change selected elements, keep the rest in place: never a filter
@@ -1043,6 +1239,8 @@ xs -> open list -> split parity of Even, Odd
 -~> collect => out       -- [1, 4, 3, 8] from [1, 2, 3, 4]
 ```
 
+- **OH Comment**: In the example it's not obvious to me what that's adding in terms of a diagram. Obviously in terms of the textual representation, it is saving you from writing out the identity but in the diagram you just draw a wire to represent the identity. I think we need to think about whether this is actually making diagrams clearer or if it's just a textual trick.
+
 **Deep focused update — the path and its mirror.** Name a path once
 and a transform once; every intervening rebuild is the derived mirror
 of the path (open list ↔ exhaustive collect, `.field` ↔ spread,
@@ -1053,6 +1251,8 @@ and `collect back` are all owed to the textual round)*
 ```
 doc | .users[] .posts[] .likes  |=  add(1)   => doc'
 ```
+
+- **OH Comment**: This, I'm concerned, is really just a textual trick. Now maybe that's fine. We want the textual representation to be concise but let's be clear about that.
 
 **Saturation — a back-edge on a flow wire.** Closure under rules
 (reachability, dataflow analysis): a set collect re-opened, the
@@ -1072,6 +1272,8 @@ x, y2 -> eq => hit
 -~> collect set -> feed of reach                -- write half: union back
 ```
 
+- **OH Comment**: This sounds like it may be a useful feature but I'm not understanding it well enough to tell.
+
 **Lattice saturation — keyed collect under feedback.** Swap the set
 collect for a keyed collect by a lawful operator and the same
 back-edge computes shortest distances (per-key min), dataflow facts,
@@ -1089,6 +1291,8 @@ n, a -> eq => hit
 -~> collect keyed by min -> feed of dist
 ```
 
+- **OH Comment**: This sounds like an attempt to add easy dynamic programming, which is a good thing, but I'm not really understanding it.
+
 ## Under-commitment, completion, and the page
 
 **Under-committed programs are writable.** Sibling opens with no
@@ -1103,6 +1307,8 @@ s -~> collect ~A => inner
 inner -~> collect ~B => out
 ```
 
+- **OH Comment**: Yes this does need to be true: that you have to be able to write programs that are incomplete in various ways because editing is a process of exploration.
+
 **`+` lines — inferred structure, visibly derived.** The printer
 renders completion's insertions (a Cross for sibling opens, an
 incorporate for a value into a flow) prefixed `+`, the textual faint
@@ -1113,10 +1319,14 @@ inference, author the line solid. *(adopted convention)*
 + ~A, ~B -> cross => ~A2, ~B2    -- inserted; orientation from collect order
 ```
 
+- **OH Comment**: Yeah the general idea is right that the text printer has to be able to show certain derived elements.
+
 **Indentation and spans are views, not syntax.** The parser reads no
 indentation and no columns; the printer indents by derived flow
 depth, and the span lint flags un-nested overlap of structural flows.
 One source of truth — the wiring. *(adopted)*
+
+- **OH Comment**: That sounds fine.
 
 **Diagram boundary.** A file holds one or more diagrams; boundary
 ports are declared, outputs are explicit statements (no implicit
