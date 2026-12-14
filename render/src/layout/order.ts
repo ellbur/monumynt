@@ -110,7 +110,7 @@ export interface OrderOptions {
   sifting: boolean;
 }
 
-export const defaultOrderOptions: OrderOptions = { starts: 8, sifting: true };
+export const defaultOrderOptions: OrderOptions = { starts: 8, sifting: false };
 
 let currentOpts: OrderOptions = defaultOrderOptions;
 

@@ -56,8 +56,9 @@ export function layout<R>(graph: Graph<R>, options: Partial<LayoutOptions> = {})
     if (ac.mode === 'resweep' && autoCuts.length) resweep(s, lg, ord);
     if (ac.mode === 'relayout' && autoCuts.length) {
       // Same choices, laid out from scratch as hand-marked cuts.
-      const marked = new Set(autoCuts.flatMap((c) => c.to.map((t) => edgeKey(c.from, t))));
-      const g2: Graph<R> = { ...graph, edges: graph.edges.map((e) => (marked.has(edgeKey(e.from, e.to)) ? { ...e, cut: true } : e)) };
+      // Each edge keeps its cut's label, so the stubs match `autoCuts`.
+      const marked = new Map(autoCuts.flatMap((c) => c.to.map((t) => [edgeKey(c.from, t), c.label] as const)));
+      const g2: Graph<R> = { ...graph, edges: graph.edges.map((e) => { const l = marked.get(edgeKey(e.from, e.to)); return l ? { ...e, cut: l } : e; }) };
       return { ...layout(g2, { ...options, autoCut: false }), autoCuts };
     }
   }

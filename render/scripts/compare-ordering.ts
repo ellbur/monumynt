@@ -11,11 +11,10 @@ const cases = [
   ...Array.from({ length: 40 }, (_, i) => strip(randomGraph(5000 + i, 12 + (i % 8) * 6))),
 ];
 const variants: Record<string, Partial<LayoutOptions>> = {
-  'no sifting': { autoCut: false, ordering: { sifting: false } },
   baseline: { autoCut: false },
   'starts=64': { autoCut: false, ordering: { starts: 64 } },
-
-
+  sifting: { autoCut: false, ordering: { sifting: true } },
+  'sifting+64': { autoCut: false, ordering: { sifting: true, starts: 64 } },
 };
 for (const [name, opts] of Object.entries(variants)) {
   let geo = 0, internal = 0, ms = 0, ink = 0;
