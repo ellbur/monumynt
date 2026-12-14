@@ -3,17 +3,24 @@
 //   levels     -> level per node (LP), trunk points, ordering constraints per
 //                 level; cyclic constraints push a node down a level
 //   order      -> left-to-right order per level and of barrier columns
+//   autocut    -> cut wires whose crossings make them not worth drawing in
+//                 full; edits the ordered level graph in place
 //   xcoord     -> x positions (LP: straight wires, stretchy barriers)
 //   route      -> channel tracks, y positions, wire trees, threads
 
 import type { Graph, LayoutResult } from '../model.js';
+import { applyCut, chooseCut, defaultAutoCut, type AutoCutOptions } from './autocut.js';
 import { assignLevels } from './levels.js';
-import { orderLevels } from './order.js';
+import { orderLevels, resweep } from './order.js';
 import { route, type RouteOptions } from './route.js';
-import { buildStructure } from './structure.js';
+import { buildStructure, edgeKey } from './structure.js';
 import { assignX, type XOptions } from './xcoord.js';
 
-export type LayoutOptions = XOptions & RouteOptions;
+export type LayoutOptions = XOptions &
+  RouteOptions & {
+    /** Automatic cuts; false turns them off. */
+    autoCut: false | Partial<AutoCutOptions>;
+  };
 
 export const defaultLayoutOptions: LayoutOptions = {
   nodeGap: 28,
@@ -26,6 +33,7 @@ export const defaultLayoutOptions: LayoutOptions = {
   laneGap: 16,
   margin: 20,
   labelCharWidth: 6.6,
+  autoCut: {},
 };
 
 export function layout<R>(graph: Graph<R>, options: Partial<LayoutOptions> = {}): LayoutResult {
@@ -33,11 +41,31 @@ export function layout<R>(graph: Graph<R>, options: Partial<LayoutOptions> = {})
   const s = buildStructure(graph, o);
   const lg = assignLevels(s, graph.constraints ?? []);
   const ord = orderLevels(s, lg);
+
+  const autoCuts: LayoutResult['autoCuts'] = [];
+  if (o.autoCut !== false) {
+    const ac = { ...defaultAutoCut, ...o.autoCut };
+    for (let i = 0; i < ac.maxCuts; i++) {
+      const cut = chooseCut(s, lg, ord, ac);
+      if (!cut) break;
+      const label = applyCut(s, lg, ord, cut, o.labelCharWidth);
+      autoCuts.push({ label, from: cut.net.source, to: cut.sinks });
+    }
+    if (ac.mode === 'resweep' && autoCuts.length) resweep(s, lg, ord);
+    if (ac.mode === 'relayout' && autoCuts.length) {
+      // Same choices, laid out from scratch as hand-marked cuts.
+      const marked = new Set(autoCuts.flatMap((c) => c.to.map((t) => edgeKey(c.from, t))));
+      const g2: Graph<R> = { ...graph, edges: graph.edges.map((e) => (marked.has(edgeKey(e.from, e.to)) ? { ...e, cut: true } : e)) };
+      return { ...layout(g2, { ...options, autoCut: false }), autoCuts };
+    }
+  }
+
   const xr = assignX(s, lg, ord, o);
   const placed = route(s, lg, xr, graph.threads ?? [], o, s.warnings);
   return {
     ...placed,
     warnings: s.warnings,
     stats: { crossings: ord.crossings, levels: lg.numLevels },
+    autoCuts,
   };
 }

@@ -9,11 +9,11 @@ mkdirSync('out', { recursive: true });
 const cards: string[] = [];
 for (const ex of examples) {
   const t0 = performance.now();
-  const lay = layout(ex.graph);
+  const lay = layout(ex.graph, ex.options);
   const ms = performance.now() - t0;
   const svg = render(ex.graph, lay, svgRenderer);
   writeFileSync(`out/${ex.name}.svg`, svg);
-  console.log(`${ex.name.padEnd(24)} levels=${lay.stats.levels} crossings=${lay.stats.crossings} ${ms.toFixed(0)}ms${lay.warnings.length ? '  warnings: ' + lay.warnings.join('; ') : ''}`);
+  console.log(`${ex.name.padEnd(24)} levels=${lay.stats.levels} crossings=${lay.stats.crossings}${lay.autoCuts.length ? ` autoCuts=${lay.autoCuts.length}` : ''} ${ms.toFixed(0)}ms${lay.warnings.length ? '  warnings: ' + lay.warnings.join('; ') : ''}`);
   cards.push(`<section><h2>${esc(ex.title)}</h2><p>${esc(ex.description)}</p>${svg}</section>`);
 }
 writeFileSync(

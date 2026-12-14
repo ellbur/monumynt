@@ -112,6 +112,7 @@ export interface Edge {
    * label. `true` gets an automatic label (#1, #2, ...); a string is used
    * as the label. The sink still sits below the source (unless the edge is
    * also `back`), but the two ends no longer pull toward each other.
+   * `false` forbids the layout from cutting this edge automatically.
    */
   cut?: boolean | string;
   /** How strongly this edge wants to be straight (default 1). */
@@ -230,6 +231,8 @@ export interface LayoutResult {
   /** Diagnostics: constraints that had to be dropped, etc. */
   warnings: string[];
   stats: { crossings: number; levels: number };
+  /** Cuts chosen automatically (hand-marked ones are not listed). */
+  autoCuts: Array<{ label: string; from: PortRef; to: PortRef[] }>;
 }
 
 // ---------------------------------------------------------------------------

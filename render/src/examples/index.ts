@@ -3,12 +3,16 @@
 
 import type { Edge, Graph, OrderConstraint, PortRef, Thread } from '../model.js';
 import { barrier, textNode } from '../svg/index.js';
+import type { LayoutOptions } from '../layout/index.js';
+import { randomGraph } from './random.js';
 
 export interface Example {
   name: string;
   title: string;
   description: string;
   graph: Graph<string>;
+  /** Layout options for this example (e.g. to turn automatic cuts off). */
+  options?: Partial<LayoutOptions>;
 }
 
 const ref = (s: string): PortRef => {
@@ -301,6 +305,7 @@ export const examples: Example[] = [
   ...wireConstraintPair(),
   kitchenSink(false),
   ...cutExamples(),
+  ...autoCutPair(),
 
 ];
 
@@ -456,5 +461,26 @@ function cutExamples(): Example[] {
       },
     },
     kitchenSink(true),
+  ];
+}
+
+function autoCutPair(): Example[] {
+  // A seeded random graph: dense enough that some long wires are worth cutting.
+  const g = randomGraph(5026, 24);
+  const graph = { ...g, edges: g.edges.map(({ cut, ...e }) => e) };
+  return [
+    {
+      name: 'auto-cut-off',
+      title: 'Automatic cuts: off',
+      description: 'A random 24-node graph drawn with every wire in full.',
+      graph,
+      options: { autoCut: false },
+    },
+    {
+      name: 'auto-cut-on',
+      title: 'Automatic cuts: on',
+      description: 'The same graph with automatic cuts: the long wires causing the most crossings become #n stub pairs.',
+      graph,
+    },
   ];
 }

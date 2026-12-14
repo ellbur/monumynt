@@ -10,7 +10,7 @@ for (const ex of examples) {
   let body: string;
   let stats = '';
   try {
-    const lay = layout(ex.graph);
+    const lay = layout(ex.graph, ex.options);
     body = render(ex.graph, lay, svgRenderer);
     stats = `${lay.stats.levels} levels · ${lay.stats.crossings} crossings · ${(performance.now() - t0).toFixed(0)} ms` +
       (lay.warnings.length ? ` · ${lay.warnings.join('; ')}` : '');

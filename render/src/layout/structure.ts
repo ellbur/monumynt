@@ -44,7 +44,41 @@ export interface Structure<R> {
   netBySource: Map<string, Net>;
   /** Required [upper, lower] node pairs: a cut edge's sink stays below its source. */
   separations: Array<[NodeId, NodeId]>;
+  /** Edges marked `cut: false`: never cut automatically (keys from edgeKey). */
+  noCut: Set<string>;
+  /** Next number for an automatic cut label (#n). */
+  nextLabel: number;
   warnings: string[];
+}
+
+export const edgeKey = (from: PortRef, to: PortRef) => `${portKey(from)}\u0001${portKey(to)}`;
+
+/** The node record for a cut stub: a small fixed box with one port in the middle. */
+export function stubNodeInfo<R>(id: NodeId, info: CutStubInfo, labelCharWidth: number): NodeInfo<R> {
+  const width = Math.max(26, info.label.length * labelCharWidth + 14), height = 18;
+  const port = { id: info.end === 'source' ? 'in' : 'out', x: width / 2, kind: info.kind };
+  const node: GraphNode<R> = {
+    type: 'fixed',
+    id,
+    width,
+    height,
+    inputs: info.end === 'source' ? [port] : [],
+    outputs: info.end === 'sink' ? [port] : [],
+    render: () => {
+      throw new Error('cut stubs are drawn by the Renderer');
+    },
+  };
+  return {
+    id,
+    node,
+    columns: [],
+    columnOf: new Map(),
+    columnOrder: [],
+    inPorts: new Set(node.inputs.map((p) => p.id)),
+    outPorts: new Set(node.outputs.map((p) => p.id)),
+    portKind: new Map([[port.id, info.kind]]),
+    cut: info,
+  };
 }
 
 export interface StructureOptions {
@@ -52,7 +86,7 @@ export interface StructureOptions {
 }
 
 /** How strongly stubs keep to the port they belong to. */
-const STUB_WEIGHT = 4;
+export const STUB_WEIGHT = 4;
 
 export function buildStructure<R>(graph: Graph<R>, o: StructureOptions): Structure<R> {
   const warnings: string[] = [];
@@ -128,34 +162,13 @@ export function buildStructure<R>(graph: Graph<R>, o: StructureOptions): Structu
   const sourceStub = new Map<string, { id: NodeId; label: string }>();
   let autoLabel = 0, sinkStubs = 0;
   const addStub = (id: NodeId, info: CutStubInfo, after: NodeId) => {
-    const width = Math.max(26, info.label.length * o.labelCharWidth + 14), height = 18;
-    const port = { id: info.end === 'source' ? 'in' : 'out', x: width / 2, kind: info.kind };
-    const node: GraphNode<R> = {
-      type: 'fixed',
-      id,
-      width,
-      height,
-      inputs: info.end === 'source' ? [port] : [],
-      outputs: info.end === 'sink' ? [port] : [],
-      render: () => {
-        throw new Error('cut stubs are drawn by the Renderer');
-      },
-    };
-    nodes.set(id, {
-      id,
-      node,
-      columns: [],
-      columnOf: new Map(),
-      columnOrder: [],
-      inPorts: new Set(node.inputs.map((p) => p.id)),
-      outPorts: new Set(node.outputs.map((p) => p.id)),
-      portKind: new Map([[port.id, info.kind]]),
-      cut: info,
-    });
+    nodes.set(id, stubNodeInfo<R>(id, info, o.labelCharWidth));
     // Keep stubs next to their node in the initial order.
     nodeOrder.splice(nodeOrder.indexOf(after) + 1, 0, id);
   };
+  const noCut = new Set<string>();
   for (const e of graph.edges) {
+    if (e.cut === false) noCut.add(edgeKey(e.from, e.to));
     if (!e.cut) {
       edges.push({ e, back: back.has(e), weight: e.weight ?? 1 });
       continue;
@@ -201,7 +214,7 @@ export function buildStructure<R>(graph: Graph<R>, o: StructureOptions): Structu
     net.weight = Math.max(net.weight, weight);
   }
 
-  return { nodes, nodeOrder, nets, netBySource, separations, warnings };
+  return { nodes, nodeOrder, nets, netBySource, separations, noCut, nextLabel: autoLabel + 1, warnings };
 }
 
 /** Edges marked back, plus a DFS-based choice of back edges for unmarked cycles. */

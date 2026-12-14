@@ -1,6 +1,6 @@
 // Invariant checks over every example's layout.
 import { examples } from '../src/examples/index.js';
-import { layout } from '../src/layout/index.js';
+import { layout, type LayoutOptions } from '../src/layout/index.js';
 import { randomGraph } from '../src/examples/random.js';
 
 let failures = 0, checks = 0;
@@ -11,7 +11,7 @@ const fuzz = Array.from({ length: 30 }, (_, i) => ({ name: `random-${i}`, graph:
 for (const ex of [...examples, ...fuzz]) {
   const t0 = performance.now();
   const g = ex.graph;
-  const lay = layout(g);
+  const lay = layout(g, (ex as { options?: Partial<LayoutOptions> }).options);
   const byId = new Map(lay.nodes.map((n) => [n.id, n]));
   // forward edges go down a level
   for (const e of g.edges) {
@@ -66,6 +66,17 @@ for (const ex of [...examples, ...fuzz]) {
     const tw = lay.wires.find((w) => w.cutFrom?.node === e.from.node && w.cutFrom.port === e.from.port && w.sinks.some((k) => k.node === e.to.node && k.port === e.to.port));
     const tStub = tw && byId.get(tw.source.node);
     ok(!!tStub?.cut && tStub.level === byId.get(e.to.node)!.level - 1 && tStub.cut.label === sStub?.cut?.label, ex.name, `sink stub for edge to ${e.to.node}.${e.to.port} missing or misplaced`);
+  }
+  // automatic cuts: a source stub one level below the source, sink stubs one level above each sink, same label
+  for (const c of lay.autoCuts) {
+    const srcLevel = byId.get(c.from.node)!.level;
+    ok(lay.nodes.some((n) => n.cut?.end === 'source' && n.cut.label === c.label && n.level === srcLevel + 1), ex.name, `auto cut ${c.label}: source stub`);
+    for (const t of c.to) {
+      const w = lay.wires.find((w) => w.cutFrom && w.sinks.some((k) => k.node === t.node && k.port === t.port) && byId.get(w.source.node)!.cut?.label === c.label);
+      ok(!!w && byId.get(w.source.node)!.level === byId.get(t.node)!.level - 1, ex.name, `auto cut ${c.label}: sink stub for ${t.node}.${t.port}`);
+    }
+    // the cut edges no longer appear as direct wires
+    ok(!lay.wires.some((w) => !w.cutFrom && w.source.node === c.from.node && w.source.port === c.from.port && w.sinks.some((k) => c.to.some((t) => t.node === k.node && t.port === k.port))), ex.name, `auto cut ${c.label}: cut sink still wired directly`);
   }
   const stubs = new Set(lay.nodes.filter((n) => n.cut).map((n) => n.id));
   for (const w of lay.wires) ok(!w.sinks.some((k) => stubs.has(k.node)) || w.paths.length === w.sinks.length, ex.name, 'stub wire paths');

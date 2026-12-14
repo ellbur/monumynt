@@ -14,26 +14,99 @@ export interface Ordering {
   crossings: number;
 }
 
-export function orderLevels<R>(s: Structure<R>, lg: LevelGraph): Ordering {
-  // Column constraints per elastic node (structural + from wire constraints).
+/** Column constraints per elastic node (structural + from wire constraints). */
+function columnPairs<R>(s: Structure<R>, lg: LevelGraph, warn: boolean): Map<NodeId, Array<[string, string]>> {
   const colPairs = new Map<NodeId, Array<[string, string]>>();
   for (const info of s.nodes.values()) {
     if (info.node.type !== 'elastic') continue;
     const pairs = [...info.columnOrder];
     for (const p of lg.extraColumnOrder.get(info.id) ?? []) {
-      if (findCycle([...pairs, p])) s.warnings.push(`dropped column constraint ${p[0]} < ${p[1]} on ${info.id}`);
-      else pairs.push(p);
+      if (findCycle([...pairs, p])) {
+        if (warn) s.warnings.push(`dropped column constraint ${p[0]} < ${p[1]} on ${info.id}`);
+      } else pairs.push(p);
     }
     if (findCycle(pairs)) throw new Error(`port order of ${info.id} is cyclic`);
     colPairs.set(info.id, pairs);
   }
+  return colPairs;
+}
 
+function linksByLevel(lg: LevelGraph) {
   const linksAbove: Link[][] = Array.from({ length: lg.numLevels }, () => []); // links ending on level l
   const linksBelow: Link[][] = Array.from({ length: lg.numLevels }, () => []); // links starting on level l
   for (const lk of lg.links) {
     linksBelow[lk.level].push(lk);
     linksAbove[lk.level + 1].push(lk);
   }
+  return { linksAbove, linksBelow };
+}
+
+/** How many crossings each link takes part in, under the current order. */
+export function linkCrossings<R>(s: Structure<R>, lg: LevelGraph, ord: Ordering): Map<Link, number> {
+  const ctx = new OrderContext(s, lg, ord);
+  const out = new Map<Link, number>(lg.links.map((lk) => [lk, 0]));
+  for (const links of linksByLevel(lg).linksBelow) {
+    const ps = links.map((lk) => [ctx.pos(lk.upper), ctx.pos(lk.lower)]);
+    for (let i = 0; i < links.length; i++)
+      for (let j = i + 1; j < links.length; j++) {
+        if (links[i].net === links[j].net) continue;
+        if ((ps[i][0] - ps[j][0]) * (ps[i][1] - ps[j][1]) < 0) {
+          out.set(links[i], out.get(links[i])! + 1);
+          out.set(links[j], out.get(links[j])! + 1);
+        }
+      }
+  }
+  return out;
+}
+
+/**
+ * After the level graph has been edited (cuts): put each new element next
+ * to what it connects to, then run the local swap refinement. Nothing is
+ * re-swept, so the rest of the order stays as it was.
+ */
+export function placeAndRefine<R>(s: Structure<R>, lg: LevelGraph, ord: Ordering, added: Map<string, Pin>) {
+  // Drop elements that no longer exist.
+  ord.levels = ord.levels.map((lv) => lv.filter((id) => lg.elems.has(id)));
+  // Pins on the new elements, and the pin each connects to.
+  const partner = new Map<string, Pin>();
+  for (const lk of lg.links) {
+    if (added.has(lk.lower.elem)) partner.set(lk.lower.elem, lk.upper);
+    if (added.has(lk.upper.elem)) partner.set(lk.upper.elem, lk.lower);
+  }
+  let ctx = new OrderContext(s, lg, ord);
+  const byLevel = new Map<number, string[]>();
+  for (const id of added.keys()) {
+    const l = lg.elems.get(id)!.level;
+    if (!byLevel.has(l)) byLevel.set(l, []);
+    byLevel.get(l)!.push(id);
+  }
+  for (const [l, ids] of byLevel) {
+    const lv = ord.levels[l];
+    const keys = new Map<string, number>(lv.map((id, i) => [id, i + 0.5]));
+    for (const id of ids) {
+      const p = partner.get(id);
+      keys.set(id, p ? ctx.pos(p) - ctx.frac(added.get(id)!) + 0.5 : lv.length);
+    }
+    ord.levels[l] = constrainedSort([...lv, ...ids], lg.levelConstraints[l], (id) => keys.get(id)!);
+  }
+  ctx = new OrderContext(s, lg, ord);
+  const { linksAbove, linksBelow } = linksByLevel(lg);
+  refine(ctx, ord, lg, linksAbove, linksBelow, columnPairs(s, lg, false));
+  ord.crossings = ctx.totalCrossings(linksBelow);
+}
+
+/** Re-runs the barycenter sweeps and refinement, starting from the current order (levels unchanged). */
+export function resweep<R>(s: Structure<R>, lg: LevelGraph, ord: Ordering) {
+  ord.levels = ord.levels.map((lv) => lv.filter((id) => lg.elems.has(id)));
+  const ctx = new OrderContext(s, lg, ord);
+  const { linksAbove, linksBelow } = linksByLevel(lg);
+  ord.crossings = sweepAndRefine(ctx, ord, lg, linksAbove, linksBelow, columnPairs(s, lg, false));
+}
+
+export function orderLevels<R>(s: Structure<R>, lg: LevelGraph): Ordering {
+  const colPairs = columnPairs(s, lg, true);
+
+  const { linksAbove, linksBelow } = linksByLevel(lg);
 
   // Several starting points (input order, reversed, seeded shuffles); the
   // sweeps from each settle into a local optimum and the best one wins.
@@ -102,9 +175,22 @@ function sweepAndRefine<R>(
   }
   restore(ord, best);
   for (let l = 0; l < lg.numLevels; l++) ctx.reindex(l);
+  refine(ctx, ord, lg, linksAbove, linksBelow, colPairs);
+  return ctx.totalCrossings(linksBelow);
+}
 
-  // Local refinement: swap adjacent elements, and adjacent barrier columns,
-  // when that removes crossings and no constraint forbids it.
+/**
+ * Local refinement: swap adjacent elements, and adjacent barrier columns,
+ * when that removes crossings and no constraint forbids it.
+ */
+function refine<R>(
+  ctx: OrderContext<R>,
+  ord: Ordering,
+  lg: LevelGraph,
+  linksAbove: Link[][],
+  linksBelow: Link[][],
+  colPairs: Map<NodeId, Array<[string, string]>>,
+) {
   for (let pass = 0; pass < 6; pass++) {
     let improved = false;
     for (let l = 0; l < lg.numLevels; l++) {
@@ -138,7 +224,6 @@ function sweepAndRefine<R>(
     }
     if (!improved) break;
   }
-  return ctx.totalCrossings(linksBelow);
 }
 
 /** Small seeded PRNG, so layouts are deterministic. */
