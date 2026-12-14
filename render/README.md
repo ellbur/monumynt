@@ -78,9 +78,10 @@ Any node can be pinned like this (`pin: 'top' | 'bottom'` in the model). Every t
 ```
 j join            # inputs outer, inner (flows) merge into out
 c commute         # inputs outer, inner cross over: outputs inner', outer'
-u uncollect       # input in splits into flow and el
-k collect "sum"   # inputs flow and el merge into out; labelled "sum"
+u uncollect       # input in becomes flow and el
+k collect "sum"   # inputs flow and el become out; labelled "sum"
 ```
+`uncollect` and `collect` are drawn as small square brackets in the flow's colour. An uncollect opens downward (⊓): the value passes down through the middle as `el`, and the flow leaves from the left leg. A collect is the mirror image (⊔): the flow arrives at the left leg, and the value passes through the middle as `out`. More wires can pass through beside the value, for example a case: `k collect { c:case -> c':case }`.
 Any node can be drawn this way by listing its links (`input -> output`) in braces after its ports:
 ```
 s "swap" (a b c) -> (x y z) { a -> z, b -> x, c -> y }
@@ -105,7 +106,7 @@ j.x' -> f
 barrier stop "stop at A" (f:flow v c:case) -> (v' c':case f':flow) { f -> f', v -> v', c -> c' }
 barrier k "collect" (f:flow v c:case) -> (list c':case) { f -> list, v -> list, c -> c' }
 ```
-The tool keeps as many links straight as it can (they share a column, as in the block form). When there's a choice, it keeps the links whose kind doesn't change straight, so values go straight down while a flow turning into a case crosses. The rest cross between two bars. Two links into one output merge (the collect above). A port with no link starts or ends at the barrier, like the fresh flow coming out of a race.
+The tool keeps as many links straight as it can (they share a column, as in the block form). When there's a choice, it keeps the links whose kind doesn't change straight, so values go straight down while a flow turning into a case crosses. The rest cross between two bars. One shape is drawn specially: if a single link crosses and every other port passes straight through between its two ends, there are no bars. That wire itself turns into a 45° segment and carries the others across, and each carried wire is marked where it passes through (the stop-at above). Two links into one output merge (the collect above). A port with no link starts or ends at the barrier, like the fresh flow coming out of a race.
 
 **Threads** are dotted lines between two ports, or a port and a wire: `f.out ~~ wire g.out "same element"`. Add `:kind` for the colour. A bare node name works when the node has one obvious port.
 

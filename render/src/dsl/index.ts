@@ -16,10 +16,10 @@
 //   order a < b < wire f.out       # left-to-right order
 
 import type { Edge, Graph, GraphNode, OrderConstraint, OrderRef, PortRef, Thread, ThreadAnchor } from '../model.js';
-import { barrier, symbolNode, textNode, wireLabel } from '../svg/index.js';
+import { barrier, bracketNode, diagonalNode, symbolNode, textNode, wireLabel } from '../svg/index.js';
 
 /** Ready-made symbols: `j join`, `c commute`, `u uncollect`, `k collect` (then an optional label). */
-const PRESETS: Record<string, { inputs: PortDecl[]; outputs: PortDecl[]; links: Array<[string, string]> }> = {
+const PRESETS: Record<string, { inputs: PortDecl[]; outputs: PortDecl[]; links: Array<[string, string]>; bracket?: 'down' | 'up' }> = {
   join: {
     inputs: [{ id: 'outer', kind: 'flow' }, { id: 'inner', kind: 'flow' }],
     outputs: [{ id: 'out', kind: 'flow' }],
@@ -34,11 +34,13 @@ const PRESETS: Record<string, { inputs: PortDecl[]; outputs: PortDecl[]; links: 
     inputs: [{ id: 'in' }],
     outputs: [{ id: 'flow', kind: 'flow' }, { id: 'el' }],
     links: [['in', 'flow'], ['in', 'el']],
+    bracket: 'down',
   },
   collect: {
     inputs: [{ id: 'flow', kind: 'flow' }, { id: 'el' }],
     outputs: [{ id: 'out' }],
     links: [['flow', 'out'], ['el', 'out']],
+    bracket: 'up',
   },
 };
 
@@ -161,6 +163,8 @@ type Stmt =
       outputs?: PortDecl[];
       /** Drawn as a symbol: the wires inside it, [input, output] pairs. */
       links?: Array<[string, string]>;
+      /** Drawn as a bracket (uncollect / collect), with extra wires passing through beside the value. */
+      bracket?: { open: 'down' | 'up'; flow: PortDecl; through: Array<[PortDecl, PortDecl]> };
     }
   | {
       s: 'barrier';
@@ -264,7 +268,7 @@ function straightLinks(inputs: PortDecl[], outputs: PortDecl[], links: Array<[st
 
 /** A node declaration is `id`, `id "label"`, then optional `(ports)` and `-> (ports)`. */
 function isDeclaration(L: Line): boolean {
-  if (L.peek(1)?.t === 'id' && PRESETS[L.peek(1)!.v] && (!L.peek(2) || L.peek(2)!.t === 'str')) return true;
+  if (L.peek(1)?.t === 'id' && PRESETS[L.peek(1)!.v] && (!L.peek(2) || L.peek(2)!.t === 'str' || L.is('{', 2))) return true;
   let k = 1;
   if (L.peek(k)?.t === 'str') k++;
   if (L.is('(', k)) return true;
@@ -351,8 +355,30 @@ function parse(text: string): Stmt[] {
       if (preset) {
         const name = L.id();
         const label = L.str();
+        // { c:case -> c':case, ... }: more wires passing through beside the value
+        const extra: Array<[PortDecl, PortDecl]> = [];
+        if (L.eat('{')) {
+          if (!preset.bracket) L.fail(`only uncollect and collect take wires passing through`);
+          while (!L.eat('}')) {
+            if (L.done()) L.fail("expected '}'");
+            L.eat(',');
+            if (L.eat('}')) break;
+            const a = parsePortDecl(L);
+            L.expect('->');
+            extra.push([a, parsePortDecl(L)]);
+          }
+        }
         L.end();
-        stmts.push({ s: 'node', line: n + 1, id, label: label ?? name, inputs: preset.inputs, outputs: preset.outputs, links: preset.links });
+        let bracket: Extract<Stmt, { s: 'node' }>['bracket'];
+        if (preset.bracket === 'down')
+          bracket = { open: 'down', flow: preset.outputs[0], through: [[preset.inputs[0], preset.outputs[1]], ...extra] };
+        else if (preset.bracket === 'up')
+          bracket = { open: 'up', flow: preset.inputs[0], through: [[preset.inputs[1], preset.outputs[0]], ...extra] };
+        stmts.push({
+          s: 'node', line: n + 1, id, label: label ?? name,
+          inputs: [...preset.inputs, ...extra.map(([a]) => a)], outputs: [...preset.outputs, ...extra.map(([, b]) => b)],
+          links: [...preset.links, ...extra.map(([a, b]) => [a.id, b.id] as [string, string])], bracket,
+        });
         continue;
       }
       const inputs = L.is('(') ? parsePortList(L) : undefined;
@@ -400,6 +426,7 @@ interface NodeBuild {
   labelLine?: number;
   isBarrier: boolean;
   symbol?: { links: Array<[string, string]> };
+  bracket?: { open: 'down' | 'up'; flow: string; through: Array<[string, string]> };
   inputs: PortDecl[];
   outputs: PortDecl[];
   barrier?: Extract<Stmt, { s: 'barrier' }>;
@@ -423,7 +450,8 @@ export function parseDiagram(text: string): ParsedDiagram {
       nodes.set(st.id, {
         id: st.id, line: st.line, label: st.label ?? (st.links ? '' : st.id), labelLine: st.label !== undefined ? st.line : undefined, isBarrier: false,
         inputs: (st.inputs ?? []).map((p) => ({ ...p })), outputs: (st.outputs ?? []).map((p) => ({ ...p })),
-        symbol: st.links ? { links: st.links } : undefined,
+        symbol: st.links && !st.bracket ? { links: st.links } : undefined,
+        bracket: st.bracket && { open: st.bracket.open, flow: st.bracket.flow.id, through: st.bracket.through.map(([a, b]) => [a.id, b.id]) },
       });
       for (const [a, b] of st.links ?? []) {
         if (!(st.inputs ?? []).some((p) => p.id === a)) throw new DiagramError(st.line, `${st.id} has no input ${a} to link from`);
@@ -461,7 +489,7 @@ export function parseDiagram(text: string): ParsedDiagram {
     }
   };
   /** Barriers and symbols have exactly the ports they declare: wires can't add more. */
-  const closed = (nb: NodeBuild) => (nb.isBarrier ? 'barrier' : nb.symbol ? 'symbol' : undefined);
+  const closed = (nb: NodeBuild) => (nb.isBarrier ? 'barrier' : nb.symbol || nb.bracket ? 'symbol' : undefined);
   const connected = new Set<string>(); // inputs with a wire
   const key = (n: string, p: string) => `${n}.${p}`;
 
@@ -604,12 +632,33 @@ export function parseDiagram(text: string): ParsedDiagram {
         const w = nb.wireLabel;
         return wireLabel(nb.id, w.text, w.end, { kind: (w.end === 'source' ? nb.outputs : nb.inputs)[0].kind, pin: w.pin });
       }
+      const port = (id: string) => [...nb.inputs, ...nb.outputs].find((p) => p.id === id)!;
+      if (nb.bracket) {
+        const k = nb.bracket;
+        return bracketNode(nb.id, { open: k.open, flow: port(k.flow), through: k.through.map(([a, b]) => [port(a), port(b)]), label: nb.label || undefined });
+      }
       if (nb.symbol) return symbolNode(nb.id, { inputs: nb.inputs, outputs: nb.outputs, links: nb.symbol.links, label: nb.label || undefined });
       if (!nb.barrier) return textNode(nb.id, nb.label, { inputs: nb.inputs, outputs: nb.outputs });
       const b = nb.barrier;
       if (b.linked) {
+        const straight = straightLinks(nb.inputs, nb.outputs, b.linked.links);
+        // One wire carrying all the others across: draw it as that wire, on a diagonal.
+        const links = b.linked.links, ni = nb.inputs.length, no = nb.outputs.length;
+        const bent = links.filter(([x, y]) => !straight.some(([p, q]) => p === x && q === y));
+        if (ni === no && links.length === ni && straight.length === ni - 1 && bent.length === 1 && ni >= 2) {
+          const [a, o] = bent[0];
+          const ia = nb.inputs.findIndex((p) => p.id === a), io = nb.outputs.findIndex((p) => p.id === o);
+          const dir = ia === 0 && io === no - 1 ? 'right' : ia === ni - 1 && io === 0 ? 'left' : undefined;
+          if (dir)
+            return diagonalNode(nb.id, {
+              carrier: [port(a), port(o)],
+              through: straight.map(([x, y]) => [port(x), port(y)]),
+              direction: dir,
+              label: b.label,
+            });
+        }
         const col = new Map<string, string>();
-        straightLinks(nb.inputs, nb.outputs, b.linked.links).forEach(([a, o], k) => {
+        straight.forEach(([a, o], k) => {
           col.set(a, `s${k}`);
           col.set(o, `s${k}`);
         });

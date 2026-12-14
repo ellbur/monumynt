@@ -152,6 +152,150 @@ export function symbolNode(id: string, opts: SymbolNodeOptions): FixedNode<strin
 }
 
 // ---------------------------------------------------------------------------
+// Bracket (uncollect / collect)
+// ---------------------------------------------------------------------------
+
+export interface BracketOptions {
+  /** `down`: ⊓, opening onto what's below (uncollect); `up`: ⊔, closing what's above (collect). */
+  open: 'down' | 'up';
+  /** The flow, attached at the bracket's left leg: an output if `down`, an input if `up`. */
+  flow: PortSpec;
+  /** Wires passing straight down through the bracket, left to right; the first is the main value. */
+  through: Array<[PortSpec, PortSpec]>;
+  label?: string;
+}
+
+const BRACKET_SPACING = 14;
+
+/**
+ * A small square bracket in the flow's colour. An uncollect (`down`) opens
+ * a flow: the value passes down through the middle and the flow leaves from
+ * the left leg. A collect (`up`) closes one: the flow arrives at the left
+ * leg and the value (and any case beside it) passes through.
+ */
+export function bracketNode(id: string, opts: BracketOptions): FixedNode<string> {
+  const flow = parsePort(opts.flow);
+  const through = opts.through.map(([a, b]) => [parsePort(a), parsePort(b)] as const);
+  const xs = through.map((_, i) => 4 + BRACKET_SPACING * (i + 1));
+  const symW = xs[xs.length - 1] + BRACKET_SPACING + 4; // the last wire passes as far from the right tick as the value from the left leg
+  const labelW = opts.label ? opts.label.length * 6.6 + 8 : 0;
+  const height = 22;
+  const flowPort = { id: flow.id, kind: flow.kind, x: 4 };
+  return {
+    type: 'fixed',
+    id,
+    width: symW + labelW,
+    height,
+    inputs: [...(opts.open === 'up' ? [flowPort] : []), ...through.map(([a], i) => ({ id: a.id, kind: a.kind, x: xs[i] }))],
+    outputs: [...(opts.open === 'down' ? [flowPort] : []), ...through.map(([, b], i) => ({ id: b.id, kind: b.kind, x: xs[i] }))],
+    render: (pl: PlacedNode) => {
+      const x0 = pl.x + 4, x1 = pl.x + symW - 4, yT = pl.y, yB = pl.y + pl.height;
+      const yBar = opts.open === 'down' ? yT + 7 : yB - 7;
+      const tick = opts.open === 'down' ? 6 : -6;
+      // left leg runs on as the flow wire; the right leg is a short tick
+      const legEnd = opts.open === 'down' ? yB : yT;
+      const bracket = `M${n(x0)},${n(legEnd)} L${n(x0)},${n(yBar)} L${n(x1)},${n(yBar)} L${n(x1)},${n(yBar + tick)}`;
+      const throughs = through
+        .map(([a, b], i) => {
+          const x = pl.x + xs[i];
+          return drawHalves([
+            { kind: a.kind, d: `M${n(x)},${n(yT)} L${n(x)},${n((yT + yB) / 2)}` },
+            { kind: b.kind, d: `M${n(x)},${n((yT + yB) / 2)} L${n(x)},${n(yB)}` },
+          ]);
+        })
+        .join('');
+      return (
+        `<g class="node bracket" data-node="${esc(id)}">` +
+        `<g class="wire${cls(flow.kind)} bracket-shape"><path d="${bracket}"/></g>` +
+        throughs +
+        (opts.label ? `<text class="symbol-label" x="${n(pl.x + symW + 4)}" y="${n((yT + yB) / 2)}">${esc(opts.label)}</text>` : '') +
+        `</g>`
+      );
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Diagonal (one wire carrying others across)
+// ---------------------------------------------------------------------------
+
+export interface DiagonalOptions {
+  /** The carried wires, left to right, each passing straight down: [input, output]. */
+  through: Array<[PortSpec, PortSpec]>;
+  /** The carrying wire: [input, output]. It enters on one side and leaves on the other. */
+  carrier: [PortSpec, PortSpec];
+  /** `right`: enters left of the carried wires and leaves right of them; `left`: the reverse. */
+  direction: 'right' | 'left';
+  label?: string;
+}
+
+const DIAGONAL_SPACING = 18;
+const DIAGONAL_MARGIN = 6;
+
+/**
+ * A wire that turns into a 45° segment and carries other wires across: they
+ * pass straight down through it, each marked where it crosses. This is how
+ * a flow lets a value and its case cross over it (a stop-at), drawn as the
+ * flow itself rather than as a bar.
+ */
+export function diagonalNode(id: string, opts: DiagonalOptions): FixedNode<string> {
+  const through = opts.through.map(([a, b]) => [parsePort(a), parsePort(b)] as const);
+  const [cin, cout] = opts.carrier.map(parsePort);
+  const k = through.length, span = (k + 1) * DIAGONAL_SPACING;
+  const pad = 4;
+  const symW = span + 2 * pad;
+  const labelW = opts.label ? opts.label.length * 6.6 + 8 : 0;
+  const height = span + 2 * DIAGONAL_MARGIN;
+  const right = opts.direction === 'right';
+  const xIn = right ? pad : pad + span, xOut = right ? pad + span : pad;
+  const xThrough = through.map((_, i) => pad + DIAGONAL_SPACING * (i + 1));
+  return {
+    type: 'fixed',
+    id,
+    width: symW + labelW,
+    height,
+    inputs: right
+      ? [{ id: cin.id, kind: cin.kind, x: xIn }, ...through.map(([a], i) => ({ id: a.id, kind: a.kind, x: xThrough[i] }))]
+      : [...through.map(([a], i) => ({ id: a.id, kind: a.kind, x: xThrough[i] })), { id: cin.id, kind: cin.kind, x: xIn }],
+    outputs: right
+      ? [...through.map(([, b], i) => ({ id: b.id, kind: b.kind, x: xThrough[i] })), { id: cout.id, kind: cout.kind, x: xOut }]
+      : [{ id: cout.id, kind: cout.kind, x: xOut }, ...through.map(([, b], i) => ({ id: b.id, kind: b.kind, x: xThrough[i] }))],
+    render: (pl: PlacedNode) => {
+      const yT = pl.y, yB = pl.y + pl.height, y1 = yT + DIAGONAL_MARGIN, y2 = yB - DIAGONAL_MARGIN;
+      const ax = pl.x + xIn, bx = pl.x + xOut;
+      const yAt = (x: number) => y1 + Math.abs(x - ax); // where the diagonal is at x
+      const carrier = drawHalves([
+        { kind: cin.kind, d: `M${n(ax)},${n(yT)} L${n(ax)},${n(y1)} L${n((ax + bx) / 2)},${n((y1 + y2) / 2)}` },
+        { kind: cout.kind, d: `M${n((ax + bx) / 2)},${n((y1 + y2) / 2)} L${n(bx)},${n(y2)} L${n(bx)},${n(yB)}` },
+      ]);
+      const carried = through
+        .map(([a, b], i) => {
+          const x = pl.x + xThrough[i], yc = yAt(x);
+          return drawHalves([
+            { kind: a.kind, d: `M${n(x)},${n(yT)} L${n(x)},${n(yc)}` },
+            { kind: b.kind, d: `M${n(x)},${n(yc)} L${n(x)},${n(yB)}` },
+          ]);
+        })
+        .join('');
+      const marks = through
+        .map((_, i) => {
+          const x = pl.x + xThrough[i];
+          return `<circle class="pass-through${cls(cin.kind)}" cx="${n(x)}" cy="${n(yAt(x))}" r="3.2"/>`;
+        })
+        .join('');
+      return (
+        `<g class="node diagonal" data-node="${esc(id)}">` +
+        carried +
+        carrier +
+        marks +
+        (opts.label ? `<text class="symbol-label" x="${n(pl.x + symW + 4)}" y="${n((yT + yB) / 2)}">${esc(opts.label)}</text>` : '') +
+        `</g>`
+      );
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Wire-end label
 // ---------------------------------------------------------------------------
 
@@ -326,6 +470,9 @@ export const STYLESHEET = `
 .mn-svg .barrier-bar { fill: #333; }
 .mn-svg .barrier.alternative .barrier-bar { fill: #7a4fb0; }
 .mn-svg .wire-label-text { font-size: 13px; fill: #444; text-anchor: middle; dominant-baseline: central; }
+.mn-svg .pass-through { fill: #fff; stroke: #555; stroke-width: 1.4; }
+.mn-svg .pass-through.kind-flow { stroke: #1f7a68; stroke-width: 1.8; }
+.mn-svg .bracket-shape path { stroke-linejoin: miter; stroke-linecap: butt; }
 .mn-svg .symbol-bg { fill: #efefea; }
 .mn-svg .symbol-label { font-size: 11px; fill: #666; text-anchor: start; dominant-baseline: central; font-style: italic; }
 .mn-svg .barrier-label { font-size: 11px; fill: #666; text-anchor: end; dominant-baseline: central; font-style: italic; }

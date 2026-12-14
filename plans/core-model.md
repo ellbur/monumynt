@@ -110,13 +110,13 @@ barrier stop "stop at A" (f:flow v c:case) -> (v' c':case f':flow) { f -> f', v 
 u.flow -> stop.f
 split.av -> stop.v
 split.ac -> stop.c
-barrier k "collect" (f:flow v c:case) -> (list c':case) { f -> list, v -> list, c -> c' }
-stop.f' -> k.f
-split.bv -> k.v
+k collect { c:case -> c':case }
+stop.f' -> k.flow
+split.bv -> k.el
 split.bc -> k.c
 stop.v' -> "A value"
 stop.c' -> "A case"
-k.list -> "B list value"
+k.out -> "B list value"
 k.c' -> "B case"
 ```
 
