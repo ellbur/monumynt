@@ -24,6 +24,13 @@ const dslTexts: Record<string, string> = {
     'cfg "config"', 'cfg -> use cut "cfg"', 'use -> loop -> use.back back',
   ].join('\n'),
   symbols: `j join\nc commute ""\nu uncollect "open"\ns (a b) -> (x y) { a -> y, b -> x }\n"o" -> j.outer\n"i" -> j.inner\nj -> c.outer\n"x" -> c.inner\nc.inner' -> "p"\nc.outer' -> "q"\n"l" -> u\nu.flow -> "f"\nu.el -> s.a\n"b" -> s.b\ns.x -> "x"\ns.y -> "y"`,
+  crossing: [
+    'barrier stop "stop" (f:flow v c:case) -> (v2 c2:case f2:flow) { f -> f2, v -> v2, c -> c2 }',
+    'barrier race "race" (f1:flow v1 f2:flow v2) -> (f:flow w1 c1:case w2 c2:case) { f1 -> c1, v1 -> w1, f2 -> c2, v2 -> w2 }',
+    'barrier k "collect" (f:flow v c:case) -> (list c2:case) { f -> list, v -> list, c -> c2 }',
+    '"a" -> stop.f', '"b" -> stop.v', '"c" -> stop.c', 'stop.v2 -> "d"', 'stop.c2 -> "e"', 'stop.f2 -> k.f', '"g" -> k.v', '"h" -> k.c', 'k.list -> "i"', 'k.c2 -> "j"',
+    '"f1" -> race.f1', '"v1" -> race.v1', '"f2" -> race.f2', '"v2" -> race.v2', 'race.f -> "f"', 'race.w1 -> "w1"', 'race.c1 -> "c1"', 'race.w2 -> "w2"', 'race.c2 -> "c2"',
+  ].join('\n'),
   labels: `j "join" (o:flow i:flow) -> (f:flow)\n"outer" -> j.o\n"inner" -> j.i\nj -> "combined"\n"value" -> "value"\nj -> ~"free"`,
 };
 const dsl = Object.entries(dslTexts).map(([name, text]) => ({ name: `dsl-${name}`, graph: parseDiagram(text).graph }));
@@ -58,6 +65,12 @@ const dsl = Object.entries(dslTexts).map(([name, text]) => ({ name: `dsl-${name}
   ok(ids(sym('u').outputs) === 'flow el' && sym('u').outputs[0].kind === 'flow', T, 'uncollect preset ports');
   ok(svgOf('j').includes('>join<') && !svgOf('c').includes('symbol-label') && svgOf('u').includes('>open<'), T, 'symbol labels: preset name by default, "" hides, a string replaces');
   ok((svgOf('s').match(/<path/g) ?? []).length === 4 && !svgOf('s').includes('symbol-label'), T, 'declared links: two halves per link, no label unless given');
+  const bar = (id: string) => node('crossing', id) as import('../src/model.js').ElasticNode<string>;
+  const colOf = (id: string, port: string) => [...bar(id).inputs, ...bar(id).outputs].find((p) => p.id === port)!.column;
+  ok(colOf('stop', 'v') !== undefined && colOf('stop', 'v') === colOf('stop', 'v2') && colOf('stop', 'c') === colOf('stop', 'c2') && colOf('stop', 'f') === undefined && colOf('stop', 'f2') === undefined, T, 'stop: value and case straight, flow crosses');
+  ok(colOf('race', 'v1') === colOf('race', 'w1') && colOf('race', 'v2') === colOf('race', 'w2') && colOf('race', 'f1') === undefined, T, 'race: values straight, flows cross into cases');
+  ok(colOf('k', 'c') === colOf('k', 'c2') && colOf('k', 'f') === undefined && colOf('k', 'v') === undefined, T, 'collect barrier: merged links are not columns');
+  ok(bar('stop').height > 6 && bar('stop').links!.length === 3, T, 'crossing barrier is taller and keeps its links');
   const errs: Array<[string, number, RegExp]> = [
     ['a -> b\nc -> b.in', 2, /already has a wire/],
     ['a -> b sideways', 1, /unknown wire option/],
@@ -71,6 +84,7 @@ const dsl = Object.entries(dslTexts).map(([name, text]) => ({ name: `dsl-${name}
     ['a -> "mid" -> b', 1, /only start or end/],
     ['j join\nx -> j.side', 2, /symbol j has no input side/],
     ['s (a) -> (b) { a -> c }', 1, /no output c to link to/],
+    ['barrier b (a) -> (x) { q -> x }', 1, /no input q to link from/],
   ];
   for (const [text, line, re] of errs) {
     let e: unknown;

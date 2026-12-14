@@ -67,6 +67,12 @@ export function assignX<R>(s: Structure<R>, lg: LevelGraph, ord: Ordering, o: XO
           lp.atLeast([[R_(e), 1], [C(n!, cols[cols.length - 1]), -1]], padR);
         }
         for (let i = 0; i + 1 < cols.length; i++) lp.atLeast([[C(n!, cols[i + 1]), 1], [C(n!, cols[i]), -1]], gap);
+        // A wire crossing inside the barrier: keep its two ends near each other.
+        const colOf = s.nodes.get(n!)!.columnOf;
+        (g.links ?? []).forEach(([a, b], k) => {
+          const ca = colOf.get(a), cb = colOf.get(b);
+          if (ca && cb && ca !== cb) lp.absDiff(C(n!, ca), 0, C(n!, cb), 0, 0.5, `bl${e}\u0001${k}`);
+        });
       }
     }
     for (let i = 0; i + 1 < lv.length; i++) {

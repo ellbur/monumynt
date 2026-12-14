@@ -103,19 +103,21 @@ split.av -> "A value (dangles)"
 
 ```diagram case-on-right
 u uncollect "uncollect list"
-split "case split" (x) -> (av ac:case)
+split "case split" (x) -> (av ac:case bv bc:case)
 "list" -> u
 u.el -> split
-barrier stop "stop at A" {
-  f:flow -> f2:flow
-  v -> v2
-  c:case ->
-}
+barrier stop "stop at A" (f:flow v c:case) -> (v' c':case f':flow) { f -> f', v -> v', c -> c' }
 u.flow -> stop.f
 split.av -> stop.v
 split.ac -> stop.c
-stop.f2 -> "flow"
-stop.v2 -> "A value (caught)"
+barrier k "collect" (f:flow v c:case) -> (list c':case) { f -> list, v -> list, c -> c' }
+stop.f' -> k.f
+split.bv -> k.v
+split.bc -> k.c
+stop.v' -> "A value"
+stop.c' -> "A case"
+k.list -> "B list value"
+k.c' -> "B case"
 ```
 
 ![diagram case-on-right](diagrams/case-on-right.svg)
@@ -186,17 +188,7 @@ The same three async `(flow, value)` pairs enter an alternative barrier. Coming 
 ```
 
 ```diagram alternative-barrier
-barrier race "race" {
-  f1:flow -> f:flow
-  v1 -> w1
-  -> c1:case
-  f2:flow ->
-  v2 -> w2
-  -> c2:case
-  f3:flow ->
-  v3 -> w3
-  -> c3:case
-}
+barrier race "race" (f1:flow v1 f2:flow v2 f3:flow v3) -> (f:flow w1 c1:case w2 c2:case w3 c3:case) { f1 -> c1, v1 -> w1, f2 -> c2, v2 -> w2, f3 -> c3, v3 -> w3 }
 "f1" -> race.f1
 "v1" -> race.v1
 "f2" -> race.f2

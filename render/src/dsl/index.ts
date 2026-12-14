@@ -170,6 +170,8 @@ type Stmt =
       columns: Array<{ input?: PortDecl; output?: PortDecl }>;
       unordered: boolean;
       order: Array<[string, string]>;
+      /** The one-line form: inputs and outputs in their own orders, joined by links. */
+      linked?: { inputs: PortDecl[]; outputs: PortDecl[]; links: Array<[string, string]> };
     }
   | {
       s: 'wire';
@@ -217,6 +219,49 @@ function parseAnchor(L: Line): Anchor {
   return { ...parseEndpoint(L), wire };
 }
 
+/** `{ a -> x, b -> y }`: links from inputs to outputs; undefined if there is no `{`. */
+function parseLinks(L: Line): Array<[string, string]> | undefined {
+  if (!L.eat('{')) return undefined;
+  const links: Array<[string, string]> = [];
+  while (!L.eat('}')) {
+    if (L.done()) L.fail("expected '}'");
+    L.eat(',');
+    if (L.eat('}')) break;
+    const a = L.id('an input');
+    L.expect('->');
+    links.push([a, L.id('an output')]);
+  }
+  return links;
+}
+
+/**
+ * Which links of a barrier can pass straight through: the largest set whose
+ * inputs and outputs are in the same left-to-right order (they share
+ * columns); the rest cross. Ties go to links whose kind doesn't change, so
+ * values stay straight and flows turning into cases cross.
+ */
+function straightLinks(inputs: PortDecl[], outputs: PortDecl[], links: Array<[string, string]>): Array<[string, string]> {
+  const used = (id: string) => links.filter(([a, b]) => a === id || b === id).length;
+  const cand = links
+    .filter(([a, b]) => used(a) === 1 && used(b) === 1)
+    .map(([a, b]) => {
+      const i = inputs.findIndex((p) => p.id === a), o = outputs.findIndex((p) => p.id === b);
+      return { a, b, i, o, w: 1 + (inputs[i].kind === outputs[o].kind ? 0.01 : 0) };
+    })
+    .sort((x, y) => x.i - y.i);
+  const best = cand.map((c) => c.w), prev = cand.map(() => -1);
+  for (let k = 0; k < cand.length; k++)
+    for (let j = 0; j < k; j++)
+      if (cand[j].o < cand[k].o && best[j] + cand[k].w > best[k]) {
+        best[k] = best[j] + cand[k].w;
+        prev[k] = j;
+      }
+  let k = best.indexOf(Math.max(-Infinity, ...best));
+  const out: Array<[string, string]> = [];
+  for (; k >= 0; k = prev[k]) out.push([cand[k].a, cand[k].b]);
+  return out.reverse();
+}
+
 /** A node declaration is `id`, `id "label"`, then optional `(ports)` and `-> (ports)`. */
 function isDeclaration(L: Line): boolean {
   if (L.peek(1)?.t === 'id' && PRESETS[L.peek(1)!.v] && (!L.peek(2) || L.peek(2)!.t === 'str')) return true;
@@ -238,6 +283,16 @@ function parse(text: string): Stmt[] {
       L.i++;
       const id = L.id();
       const label = L.str();
+      if (L.is('(')) {
+        // barrier id "label" (inputs) -> (outputs) { in -> out, ... }
+        const inputs = parsePortList(L);
+        L.expect('->');
+        const outputs = parsePortList(L);
+        const links = parseLinks(L) ?? [];
+        L.end();
+        stmts.push({ s: 'barrier', line: n + 1, id, label, columns: [], unordered: false, order: [], linked: { inputs, outputs, links } });
+        continue;
+      }
       L.expect('{');
       L.end();
       const b: Extract<Stmt, { s: 'barrier' }> = { s: 'barrier', line: n + 1, id, label, columns: [], unordered: false, order: [] };
@@ -302,18 +357,7 @@ function parse(text: string): Stmt[] {
       }
       const inputs = L.is('(') ? parsePortList(L) : undefined;
       const outputs = L.eat('->') ? parsePortList(L) : undefined;
-      let links: Array<[string, string]> | undefined;
-      if (L.eat('{')) {
-        links = [];
-        while (!L.eat('}')) {
-          if (L.done()) L.fail("expected '}'");
-          L.eat(',');
-          if (L.eat('}')) break;
-          const a = L.id('an input');
-          L.expect('->');
-          links.push([a, L.id('an output')]);
-        }
-      }
+      const links = parseLinks(L);
       L.end();
       stmts.push({ s: 'node', line: n + 1, id, label, inputs, outputs, links });
       continue;
@@ -385,6 +429,13 @@ export function parseDiagram(text: string): ParsedDiagram {
         if (!(st.inputs ?? []).some((p) => p.id === a)) throw new DiagramError(st.line, `${st.id} has no input ${a} to link from`);
         if (!(st.outputs ?? []).some((p) => p.id === b)) throw new DiagramError(st.line, `${st.id} has no output ${b} to link to`);
       }
+    } else if (st.linked) {
+      const { inputs, outputs, links } = st.linked;
+      for (const [a, b] of links) {
+        if (!inputs.some((p) => p.id === a)) throw new DiagramError(st.line, `barrier ${st.id} has no input ${a} to link from`);
+        if (!outputs.some((p) => p.id === b)) throw new DiagramError(st.line, `barrier ${st.id} has no output ${b} to link to`);
+      }
+      nodes.set(st.id, { id: st.id, line: st.line, label: st.label ?? '', isBarrier: true, inputs: [...inputs], outputs: [...outputs], barrier: st });
     } else {
       const inputs = st.columns.flatMap((c) => (c.input ? [c.input] : []));
       const outputs = st.columns.flatMap((c) => (c.output ? [c.output] : []));
@@ -556,6 +607,19 @@ export function parseDiagram(text: string): ParsedDiagram {
       if (nb.symbol) return symbolNode(nb.id, { inputs: nb.inputs, outputs: nb.outputs, links: nb.symbol.links, label: nb.label || undefined });
       if (!nb.barrier) return textNode(nb.id, nb.label, { inputs: nb.inputs, outputs: nb.outputs });
       const b = nb.barrier;
+      if (b.linked) {
+        const col = new Map<string, string>();
+        straightLinks(nb.inputs, nb.outputs, b.linked.links).forEach(([a, o], k) => {
+          col.set(a, `s${k}`);
+          col.set(o, `s${k}`);
+        });
+        return barrier(nb.id, {
+          label: b.label,
+          inputs: nb.inputs.map((p) => ({ ...p, column: col.get(p.id) })),
+          outputs: nb.outputs.map((p) => ({ ...p, column: col.get(p.id) })),
+          links: b.linked.links,
+        });
+      }
       const cols = b.columns.map((c, i) => `c${i}`);
       for (const [l, r] of b.order)
         for (const p of [l, r]) if (!hasPort(nb, p)) throw new DiagramError(b.line, `barrier ${b.id} has no port ${p}`);

@@ -100,6 +100,13 @@ xs -> j.x
 j.x' -> f
 ```
 
+**Barriers whose wires cross.** When a barrier's outputs come out in a different order from its inputs, write it on one line like a symbol: ports in order on each side, then links saying which input becomes which output:
+```
+barrier stop "stop at A" (f:flow v c:case) -> (v' c':case f':flow) { f -> f', v -> v', c -> c' }
+barrier k "collect" (f:flow v c:case) -> (list c':case) { f -> list, v -> list, c -> c' }
+```
+The tool keeps as many links straight as it can (they share a column, as in the block form). When there's a choice, it keeps the links whose kind doesn't change straight, so values go straight down while a flow turning into a case crosses. The rest cross between two bars. Two links into one output merge (the collect above). A port with no link starts or ends at the barrier, like the fresh flow coming out of a race.
+
 **Threads** are dotted lines between two ports, or a port and a wire: `f.out ~~ wire g.out "same element"`. Add `:kind` for the colour. A bare node name works when the node has one obvious port.
 
 **Order.** `order a < b < c` keeps those nodes left-to-right wherever they share a level; `order wire f.out < g` orders a wire.

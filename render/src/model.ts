@@ -85,6 +85,12 @@ export interface ElasticNode<R> {
    * explicit `order` pairs constrain the columns.
    */
   orderedPorts?: boolean;
+  /**
+   * [input, output] pairs that are the same wire through the barrier. A
+   * pair sharing a column passes straight through; a pair in different
+   * columns crosses inside the barrier (the layout keeps it short).
+   */
+  links?: Array<[PortId, PortId]>;
   /** Extra [left, right] port pairs: left's column must be left of right's. */
   order?: Array<[PortId, PortId]>;
   /** Minimum gap between adjacent columns. */

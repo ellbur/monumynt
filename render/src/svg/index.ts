@@ -88,6 +88,28 @@ export interface SymbolNodeOptions {
 const SYMBOL_PORT_SPACING = 20;
 
 /**
+ * One wire through a node, from (x1, y1) down to (x2, y2): the S-curve
+ * (x1,y1) (x1,ym) (x2,ym) (x2,y2), split at its middle so the top half can
+ * take the input's kind and the bottom half the output's.
+ */
+function linkHalves(x1: number, y1: number, x2: number, y2: number, kin?: string, kout?: string) {
+  const ym = (y1 + y2) / 2, xm = (x1 + x2) / 2;
+  const q1 = (y1 + ym) / 2, q3 = (ym + y2) / 2;
+  return [
+    { kind: kin, d: `M${n(x1)},${n(y1)} C${n(x1)},${n(q1)} ${n((x1 + xm) / 2)},${n(ym)} ${n(xm)},${n(ym)}` },
+    { kind: kout, d: `M${n(xm)},${n(ym)} C${n((xm + x2) / 2)},${n(ym)} ${n(x2)},${n(q3)} ${n(x2)},${n(y2)}` },
+  ];
+}
+
+/** Link halves as wire-styled paths, thin under thick. */
+function drawHalves(halves: Array<{ kind?: string; d: string }>) {
+  return halves
+    .sort((p, q) => (p.kind === 'flow' ? 1 : 0) - (q.kind === 'flow' ? 1 : 0))
+    .map((h) => `<g class="wire${cls(h.kind)}"><path d="${h.d}"/></g>`)
+    .join('');
+}
+
+/**
  * A node drawn as the wires inside it rather than as a box. Each link is an
  * S-curve from its input to its output; its top half takes the input's
  * kind (colour) and its bottom half the output's, so a value can be seen
@@ -113,26 +135,14 @@ export function symbolNode(id: string, opts: SymbolNodeOptions): FixedNode<strin
     outputs: outs.map((p, i) => ({ id: p.id, kind: p.kind, x: spread(outs.length, i) })),
     render: (pl: PlacedNode) => {
       const yT = pl.y, yB = pl.y + pl.height, yM = (yT + yB) / 2;
-      const halves = opts.links
-        .map(([a, b]) => {
-          const pi = pl.inputs.find((q) => q.id === a)!, po = pl.outputs.find((q) => q.id === b)!;
-          // The cubic (x1,yT) (x1,yM) (x2,yM) (x2,yB), split at its middle.
-          const x1 = pi.x, x2 = po.x, xm = (x1 + x2) / 2;
-          const q1 = (yT + yM) / 2, q3 = (yM + yB) / 2;
-          const top = `M${n(x1)},${n(yT)} C${n(x1)},${n(q1)} ${n((x1 + xm) / 2)},${n(yM)} ${n(xm)},${n(yM)}`;
-          const bot = `M${n(xm)},${n(yM)} C${n((xm + x2) / 2)},${n(yM)} ${n(x2)},${n(q3)} ${n(x2)},${n(yB)}`;
-          return [
-            { kind: pi.kind, d: top },
-            { kind: po.kind, d: bot },
-          ];
-        })
-        .flat()
-        // thin wires underneath, thick (flow) wires on top
-        .sort((p, q) => (p.kind === 'flow' ? 1 : 0) - (q.kind === 'flow' ? 1 : 0));
+      const halves = opts.links.flatMap(([a, b]) => {
+        const pi = pl.inputs.find((q) => q.id === a)!, po = pl.outputs.find((q) => q.id === b)!;
+        return linkHalves(pi.x, yT, po.x, yB, pi.kind, po.kind);
+      });
       return (
         `<g class="node symbol${opts.className ? ' ' + esc(opts.className) : ''}" data-node="${esc(id)}">` +
         `<rect class="symbol-bg" x="${n(pl.x - 3)}" y="${n(yT)}" width="${n(symW + 6)}" height="${n(pl.height)}" rx="6"/>` +
-        halves.map((h) => `<g class="wire${cls(h.kind)}"><path d="${h.d}"/></g>`).join('') +
+        drawHalves(halves) +
         (opts.label ? `<text class="symbol-label" x="${n(pl.x + symW + 6)}" y="${n(yM)}">${esc(opts.label)}</text>` : '') +
         portDots(pl) +
         `</g>`
@@ -184,12 +194,30 @@ export interface BarrierOptions {
   outputs: PortSpec[];
   orderedPorts?: boolean;
   order?: Array<[string, string]>;
+  /**
+   * [input, output] pairs that are the same wire. Pairs sharing a column
+   * (`name@column`) pass straight through; if any pair does not, the
+   * barrier becomes two bars with the wires crossing between them.
+   */
+  links?: Array<[string, string]>;
   label?: string;
   className?: string;
 }
 
+const BAR = 6;
+const CROSSING_HEIGHT = 34;
+
 export function barrier(id: string, opts: BarrierOptions): ElasticNode<string> {
-  const height = 6;
+  const inputs = opts.inputs.map(parsePort), outputs = opts.outputs.map(parsePort);
+  const colOf = new Map([...inputs, ...outputs].map((p) => [p.id, p.column ?? `own:${p.id}`]));
+  const links = opts.links ?? [];
+  const crossing = links.some(([a, b]) => colOf.get(a) !== colOf.get(b));
+  // Every wire through: the declared links, plus columns holding an input and an output.
+  const through = [...links];
+  for (const i of inputs)
+    for (const o of outputs)
+      if (i.column && i.column === o.column && !through.some(([a, b]) => a === i.id && b === o.id)) through.push([i.id, o.id]);
+  const height = crossing ? CROSSING_HEIGHT : BAR;
   // The label sits beside the bar's right end, inside the barrier's own box
   // (reserved as right padding), so the layout keeps wires away from it.
   const labelW = opts.label ? opts.label.length * 6.6 + 6 : 0;
@@ -198,18 +226,30 @@ export function barrier(id: string, opts: BarrierOptions): ElasticNode<string> {
     id,
     height,
     padding: { left: 10, right: 10 + labelW },
-    inputs: opts.inputs.map(parsePort),
-    outputs: opts.outputs.map(parsePort),
+    inputs,
+    outputs,
     orderedPorts: opts.orderedPorts,
     order: opts.order,
-    render: (pl: PlacedNode) =>
-      `<g class="node barrier${opts.className ? ' ' + esc(opts.className) : ''}" data-node="${esc(id)}">` +
-      `<rect class="barrier-bar" x="${n(pl.x)}" y="${n(pl.y)}" width="${n(pl.width - labelW)}" height="${n(pl.height)}" rx="3"/>` +
-      (opts.label
-        ? `<text class="barrier-label" x="${n(pl.x + pl.width)}" y="${n(pl.y + pl.height / 2)}">${esc(opts.label)}</text>`
-        : '') +
-      portDots(pl) +
-      `</g>`,
+    links,
+    render: (pl: PlacedNode) => {
+      const w = pl.width - labelW, yT = pl.y, yB = pl.y + pl.height;
+      const bar = (y: number) => `<rect class="barrier-bar" x="${n(pl.x)}" y="${n(y)}" width="${n(w)}" height="${BAR}" rx="3"/>`;
+      const inner = crossing
+        ? drawHalves(
+            through.flatMap(([a, b]) => {
+              const pi = pl.inputs.find((q) => q.id === a)!, po = pl.outputs.find((q) => q.id === b)!;
+              return linkHalves(pi.x, yT + BAR, po.x, yB - BAR, pi.kind, po.kind);
+            }),
+          ) + bar(yT) + bar(yB - BAR)
+        : bar(yT);
+      return (
+        `<g class="node barrier${crossing ? ' crossing' : ''}${opts.className ? ' ' + esc(opts.className) : ''}" data-node="${esc(id)}">` +
+        inner +
+        (opts.label ? `<text class="barrier-label" x="${n(pl.x + pl.width)}" y="${n((yT + yB) / 2)}">${esc(opts.label)}</text>` : '') +
+        portDots(pl) +
+        `</g>`
+      );
+    },
   };
 }
 
