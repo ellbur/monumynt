@@ -30,6 +30,8 @@ export interface NodeInfo<R> {
   columns: Column[];
   columnOf: Map<PortId, string>;
   columnOrder: Array<[string, string]>;
+  /** Elastic nodes only: columns that sit together, left to right. */
+  columnGroups: string[][];
   inPorts: Set<PortId>;
   outPorts: Set<PortId>;
   portKind: Map<PortId, string | undefined>;
@@ -74,6 +76,7 @@ export function stubNodeInfo<R>(id: NodeId, info: CutStubInfo, labelCharWidth: n
     columns: [],
     columnOf: new Map(),
     columnOrder: [],
+    columnGroups: [],
     inPorts: new Set(node.inputs.map((p) => p.id)),
     outPorts: new Set(node.outputs.map((p) => p.id)),
     portKind: new Map([[port.id, info.kind]]),
@@ -88,6 +91,37 @@ export interface StructureOptions {
 /** How strongly stubs keep to the port they belong to. */
 export const STUB_WEIGHT = 4;
 
+/**
+ * No column may land inside a group: anything required right of a group's
+ * first column must be right of its last, and anything required left of
+ * its last must be left of its first.
+ */
+function keepGroupsTogether<R>(info: NodeInfo<R>) {
+  if (!info.columnGroups.length) return;
+  const ids = info.columns.map((c) => c.id);
+  const reach = (from: string) => {
+    const seen = new Set<string>(), stack = [from];
+    while (stack.length) {
+      const x = stack.pop()!;
+      for (const [a, b] of info.columnOrder) if (a === x && !seen.has(b)) (seen.add(b), stack.push(b));
+    }
+    return seen;
+  };
+  for (const g of info.columnGroups) {
+    const first = g[0], last = g[g.length - 1];
+    const right = reach(first);
+    for (const x of ids) {
+      if (g.includes(x)) continue;
+      // (never adding a pair that would make the order cyclic)
+      if (right.has(x)) {
+        if (!reach(x).has(last)) info.columnOrder.push([last, x]);
+      } else if (reach(x).has(last) && !right.has(x)) {
+        if (!reach(first).has(x)) info.columnOrder.push([x, first]);
+      }
+    }
+  }
+}
+
 export function buildStructure<R>(graph: Graph<R>, o: StructureOptions): Structure<R> {
   const warnings: string[] = [];
   const nodes = new Map<NodeId, NodeInfo<R>>();
@@ -99,6 +133,7 @@ export function buildStructure<R>(graph: Graph<R>, o: StructureOptions): Structu
       columns: [],
       columnOf: new Map(),
       columnOrder: [],
+      columnGroups: [],
       inPorts: new Set(n.inputs.map((p) => p.id)),
       outPorts: new Set(n.outputs.map((p) => p.id)),
       portKind: new Map([...n.inputs, ...n.outputs].map((p) => [p.id, p.kind])),
@@ -136,6 +171,19 @@ export function buildStructure<R>(graph: Graph<R>, o: StructureOptions): Structu
         if (!ca || !cb) throw new Error(`order pair ${a},${b} names unknown port of ${n.id}`);
         info.columnOrder.push([ca, cb]);
       }
+      for (const g of n.groups ?? []) {
+        const cg = [...new Set(g.map((p) => {
+          const c = info.columnOf.get(p);
+          if (!c) throw new Error(`group names unknown port ${p} of ${n.id}`);
+          return c;
+        }))];
+        // a column belongs to at most one group (a case passing straight through
+        // would otherwise pair with its value on both sides)
+        if (cg.length < 2 || cg.some((c) => info.columnGroups.some((h) => h.includes(c)))) continue;
+        for (let i = 0; i + 1 < cg.length; i++) info.columnOrder.push([cg[i], cg[i + 1]]);
+        info.columnGroups.push(cg);
+      }
+      keepGroupsTogether(info);
     }
     nodes.set(n.id, info);
   }

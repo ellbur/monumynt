@@ -483,6 +483,23 @@ function colourIdentities(nodes: Map<string, NodeBuild>, edges: Edge[]) {
     for (const p of [...nb.inputs, ...nb.outputs]) if (base(p.kind)) p.kind = `${p.kind} ${slot.get(find(`${nb.id}.${p.id}`))}`;
 }
 
+/**
+ * A case and the values it governs sit together: on each side of a barrier,
+ * every case port is grouped with the run of value ports just left of it.
+ */
+function caseGroups(nb: NodeBuild): string[][] {
+  const base = (k?: string) => k?.split(' ')[0];
+  const groups: string[][] = [];
+  for (const side of [nb.inputs, nb.outputs])
+    side.forEach((p, i) => {
+      if (base(p.kind) !== 'case') return;
+      let j = i;
+      while (j > 0 && base(side[j - 1].kind) === undefined) j--;
+      if (j < i) groups.push(side.slice(j, i + 1).map((q) => q.id));
+    });
+  return groups;
+}
+
 /** Parses diagram text into a graph rendered with text nodes and barriers. Throws DiagramError. */
 export function parseDiagram(text: string): ParsedDiagram {
   const stmts = parse(text);
@@ -715,6 +732,7 @@ export function parseDiagram(text: string): ParsedDiagram {
           inputs: nb.inputs.map((p) => ({ ...p, column: col.get(p.id) })),
           outputs: nb.outputs.map((p) => ({ ...p, column: col.get(p.id) })),
           links: b.linked.links,
+          groups: caseGroups(nb),
         });
       }
       const cols = b.columns.map((c, i) => `c${i}`);
@@ -726,6 +744,7 @@ export function parseDiagram(text: string): ParsedDiagram {
         outputs: b.columns.flatMap((c, i) => (c.output ? [{ ...c.output, column: cols[i] }] : [])),
         orderedPorts: !b.unordered,
         order: b.order,
+        groups: b.unordered ? undefined : caseGroups(nb),
       });
     });
 

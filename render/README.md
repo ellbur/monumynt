@@ -108,6 +108,8 @@ barrier k "collect" (f:flow v c:case) -> (list c':case) { f -> list, v -> list, 
 ```
 The tool keeps as many links straight as it can (they share a column, as in the block form). When there's a choice, it keeps the links whose kind doesn't change straight, so values go straight down while a flow turning into a case crosses. The rest cross between two bars. One shape is drawn specially: if a single link crosses and every other port passes straight through between its two ends, there are no bars. That wire itself turns into a 45° segment and carries the others across, and each carried wire is marked where it passes through (the stop-at above). Two links into one output merge (the collect above). A port with no link starts or ends at the barrier, like the fresh flow coming out of a race.
 
+**A case sits with its values.** On a barrier, a case port and the value ports just to its left form a group. A group's ports sit close together at a fixed spacing (34px), and groups float freely at least 1.5 times that apart (`groups` and `groupGap` on a barrier in the model). Wire-end labels keep a smaller gap between each other than boxes do (14px), so a pair's labels can sit right under its ports.
+
 **Colours: one per flow, one per case.** Every flow and every case gets its own colour, so separate identities are visible: in a commute or a nesting, the two flows differ. The rules:
 - A wire keeps one colour end to end, and so does a link through a node. A commute keeps its two flows apart; a diagonal or a collect's pass-through keeps a wire's colour; a race's flow keeps its colour as it becomes its case.
 - Links into one output share a colour, which is how a **join** makes its two flows one.

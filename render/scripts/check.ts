@@ -91,6 +91,14 @@ const dsl = Object.entries(dslTexts).map(([name, text]) => ({ name: `dsl-${name}
   ok(tag('crossing', 'race', 'f1') === tag('crossing', 'race', 'c1') && tag('crossing', 'race', 'f1') !== tag('crossing', 'race', 'f2') && tag('crossing', 'race', 'f') !== tag('crossing', 'race', 'f1'), T, 'colour: a race keeps each flow into its case; the merged flow is new');
   ok(tag('crossing', 'stop', 'f') === tag('crossing', 'stop', 'f2') && tag('crossing', 'stop', 'c') !== tag('crossing', 'stop', 'f'), T, 'colour: the stop keeps its flow and case');
   ok(/^c\d$/.test(tag('symbols', 'j', 'out')!), T, 'colour: tags c1..c8');
+  // a case sits next to its value: tight inside the pair, looser between pairs
+  {
+    const lay = layout(g('crossing'), { autoCut: false });
+    const race = lay.nodes.find((n) => n.id === 'race')!;
+    const ox = (p: string) => race.outputs.find((q) => q.id === p)!.x;
+    ok(Math.abs(ox('c1') - ox('w1') - 34) < 0.01 && Math.abs(ox('c2') - ox('w2') - 34) < 0.01, T, 'race: each case sits exactly the group gap right of its value');
+    ok(ox('w2') - ox('c1') >= 1.5 * 34 - 0.01, T, 'race: pairs at least 1.5 x the group gap apart');
+  }
   const errs: Array<[string, number, RegExp]> = [
     ['a -> b\nc -> b.in', 2, /already has a wire/],
     ['a -> b sideways', 1, /unknown wire option/],

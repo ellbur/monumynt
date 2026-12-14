@@ -32,6 +32,14 @@ export function assignX<R>(s: Structure<R>, lg: LevelGraph, ord: Ordering, o: XO
   const X = (e: string) => `X_${e}`;
   const R_ = (e: string) => `R_${e}`;
   const C = (node: NodeId, col: string) => `C_${node}\u0001${col}`;
+  /** Space between neighbours on a level: trunks are packed tighter; a node may ask for less room (spacing). */
+  const gapBetween = (a: string, b: string) => {
+    const na = nodeOf(a), nb = nodeOf(b);
+    if (!na && !nb) return o.trunkGap;
+    if (!na || !nb) return o.trunkNodeGap;
+    const sp = (id: NodeId) => { const g = s.nodes.get(id)!.node; return (g.type === 'fixed' ? g.spacing : undefined) ?? o.nodeGap; };
+    return Math.max(sp(na), sp(nb));
+  };
 
   const nodeOf = (e: string) => lg.elems.get(e)!.node;
   const fixedWidth = (e: string) => {
@@ -66,7 +74,17 @@ export function assignX<R>(s: Structure<R>, lg: LevelGraph, ord: Ordering, o: XO
           lp.atLeast([[C(n!, cols[0]), 1], [X(e), -1]], padL);
           lp.atLeast([[R_(e), 1], [C(n!, cols[cols.length - 1]), -1]], padR);
         }
-        for (let i = 0; i + 1 < cols.length; i++) lp.atLeast([[C(n!, cols[i + 1]), 1], [C(n!, cols[i]), -1]], gap);
+        // Columns in one group sit exactly groupGap apart; everything else keeps
+        // at least the column gap, and at least 1.5 x groupGap.
+        const groupGap = g.groupGap ?? 34;
+        const groupOf = new Map<string, [number, number]>();
+        s.nodes.get(n!)!.columnGroups.forEach((cg, gi) => cg.forEach((c, k) => groupOf.set(c, [gi, k])));
+        for (let i = 0; i + 1 < cols.length; i++) {
+          const a = groupOf.get(cols[i]), b = groupOf.get(cols[i + 1]);
+          const terms: Array<[string, number]> = [[C(n!, cols[i + 1]), 1], [C(n!, cols[i]), -1]];
+          if (a && b && a[0] === b[0] && b[1] === a[1] + 1) lp.equal(terms, groupGap);
+          else lp.atLeast(terms, Math.max(gap, 1.5 * groupGap));
+        }
         // A wire crossing inside the barrier: keep its two ends near each other.
         const colOf = s.nodes.get(n!)!.columnOf;
         (g.links ?? []).forEach(([a, b], k) => {
@@ -77,8 +95,7 @@ export function assignX<R>(s: Structure<R>, lg: LevelGraph, ord: Ordering, o: XO
     }
     for (let i = 0; i + 1 < lv.length; i++) {
       const a = lv[i], b = lv[i + 1];
-      const ta = !nodeOf(a), tb = !nodeOf(b);
-      const gap = ta && tb ? o.trunkGap : ta || tb ? o.trunkNodeGap : o.nodeGap;
+      const gap = gapBetween(a, b);
       const [rv, ro] = rightOf(a);
       const [lv2, lo] = leftOf(b);
       lp.atLeast([[lv2, 1], [rv, -1]], gap + ro - lo);
@@ -164,15 +181,13 @@ export function assignX<R>(s: Structure<R>, lg: LevelGraph, ord: Ordering, o: XO
           const cur = val(X(e));
           const lo = i > 0 ? (() => {
             const a = lv[i - 1];
-            const ta = !nodeOf(a), tb = !nodeOf(e);
-            const gap = ta && tb ? o.trunkGap : ta || tb ? o.trunkNodeGap : o.nodeGap;
+            const gap = gapBetween(a, e);
             const [rv, ro] = rightOf(a);
             return val(rv) + ro + gap;
           })() : -Infinity;
           const hi = i + 1 < lv.length ? (() => {
             const b = lv[i + 1];
-            const ta = !nodeOf(e), tb = !nodeOf(b);
-            const gap = ta && tb ? o.trunkGap : ta || tb ? o.trunkNodeGap : o.nodeGap;
+            const gap = gapBetween(e, b);
             return val(X(b)) - gap - fixedWidth(e)!;
           })() : Infinity;
           const cands = new Set<number>([cur]);

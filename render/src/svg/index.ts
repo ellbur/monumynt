@@ -314,13 +314,14 @@ export interface WireLabelOptions {
  * of the text); a `sink` label is where it goes on elsewhere (one input, on top).
  */
 export function wireLabel(id: string, text: string, end: 'source' | 'sink', opts: WireLabelOptions = {}): FixedNode<string> {
-  const width = Math.max(16, text.length * CHAR_W + 8);
+  const width = Math.max(12, text.length * CHAR_W + 4);
   const port = [{ id: end === 'source' ? 'out' : 'in', kind: opts.kind, x: width / 2 }];
   return {
     type: 'fixed',
     id,
     width,
     height: 18,
+    spacing: 14, // just text: closer than boxes, but a clear word gap apart
     inputs: end === 'sink' ? port : [],
     outputs: end === 'source' ? port : [],
     pin: opts.pin,
@@ -346,6 +347,8 @@ export interface BarrierOptions {
    * barrier becomes two bars with the wires crossing between them.
    */
   links?: Array<[string, string]>;
+  /** Ports that sit together at a tight spacing (see ElasticNode.groups). */
+  groups?: string[][];
   label?: string;
   className?: string;
 }
@@ -377,6 +380,7 @@ export function barrier(id: string, opts: BarrierOptions): ElasticNode<string> {
     orderedPorts: opts.orderedPorts,
     order: opts.order,
     links,
+    groups: opts.groups,
     render: (pl: PlacedNode) => {
       const w = pl.width - labelW, yT = pl.y, yB = pl.y + pl.height;
       const bar = (y: number) => `<rect class="barrier-bar" x="${n(pl.x)}" y="${n(y)}" width="${n(w)}" height="${BAR}" rx="3"/>`;

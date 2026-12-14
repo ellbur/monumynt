@@ -47,6 +47,8 @@ export interface FixedNode<R> {
   height: number;
   inputs: FixedPort[];
   outputs: FixedPort[];
+  /** Room wanted beside this node on its level (default: the layout's nodeGap); two neighbours get the larger of theirs. */
+  spacing?: number;
   /**
    * Pin to the first level (`top`: a wire coming in from elsewhere) or the
    * last level (`bottom`: a wire going on elsewhere).
@@ -91,6 +93,14 @@ export interface ElasticNode<R> {
    * columns crosses inside the barrier (the layout keeps it short).
    */
   links?: Array<[PortId, PortId]>;
+  /**
+   * Ports that sit together as a unit, left to right (e.g. a value and the
+   * case right of it): their columns stay adjacent, exactly `groupGap`
+   * apart, while groups float freely at least 1.5 x `groupGap` apart.
+   */
+  groups?: PortId[][];
+  /** Spacing inside a group (default 34). */
+  groupGap?: number;
   /** Extra [left, right] port pairs: left's column must be left of right's. */
   order?: Array<[PortId, PortId]>;
   /** Minimum gap between adjacent columns. */
