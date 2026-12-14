@@ -1,0 +1,467 @@
+// A small text syntax for diagrams, meant for writing figures in design docs.
+// It describes diagrams, not programs: boxes, ports, wires, barriers,
+// threads. See render/README.md ("Diagram syntax") for the full guide.
+//
+//   xs "[1, 2, 3]"                 # a node: id, then an optional label
+//   add "+" (a b) -> (out)         # declared ports, in order; may stay empty
+//   xs -> f -> sum                 # wires; ports are made as they're mentioned
+//   xs -> f, g                     # fan-out
+//   f.out -> add.a  :case cut "k"  # named ports; options after the wire
+//   barrier j "all" {              # a barrier: one column per line
+//     x -> x'
+//     -> y                          # output only
+//     unordered
+//   }
+//   f.out ~~ wire g.out "same"     # a thread (dotted), anchored at a port or a wire
+//   order a < b < wire f.out       # left-to-right order
+
+import type { Edge, Graph, GraphNode, OrderConstraint, OrderRef, PortRef, Thread, ThreadAnchor } from '../model.js';
+import { barrier, textNode } from '../svg/index.js';
+
+export class DiagramError extends Error {
+  constructor(public line: number, message: string) {
+    super(`line ${line}: ${message}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tokens
+// ---------------------------------------------------------------------------
+
+type Tok = { t: 'id' | 'str' | 'p'; v: string };
+
+const ID = /^[A-Za-z0-9_][A-Za-z0-9_']*/;
+const PUNCT = ['->', '~~', '(', ')', '{', '}', '.', ',', ':', '<'];
+
+function tokenize(text: string, line: number): Tok[] {
+  const toks: Tok[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === ' ' || c === '\t') i++;
+    else if (c === '#') break;
+    else if (c === '"') {
+      let s = '';
+      i++;
+      while (i < text.length && text[i] !== '"') {
+        if (text[i] === '\\' && i + 1 < text.length) i++;
+        s += text[i++];
+      }
+      if (i >= text.length) throw new DiagramError(line, 'unclosed string');
+      i++;
+      toks.push({ t: 'str', v: s });
+    } else {
+      const p = PUNCT.find((q) => text.startsWith(q, i));
+      if (p) {
+        toks.push({ t: 'p', v: p });
+        i += p.length;
+        continue;
+      }
+      const m = ID.exec(text.slice(i));
+      if (!m) throw new DiagramError(line, `unexpected '${c}'`);
+      toks.push({ t: 'id', v: m[0] });
+      i += m[0].length;
+    }
+  }
+  return toks;
+}
+
+/** A cursor over one line's tokens. */
+class Line {
+  i = 0;
+  constructor(public toks: Tok[], public n: number) {}
+  peek(k = 0): Tok | undefined {
+    return this.toks[this.i + k];
+  }
+  is(v: string, k = 0): boolean {
+    const t = this.peek(k);
+    return !!t && t.t !== 'str' && t.v === v;
+  }
+  done(): boolean {
+    return this.i >= this.toks.length;
+  }
+  fail(msg: string): never {
+    throw new DiagramError(this.n, msg);
+  }
+  eat(v: string): boolean {
+    if (this.is(v)) {
+      this.i++;
+      return true;
+    }
+    return false;
+  }
+  expect(v: string) {
+    if (!this.eat(v)) this.fail(`expected '${v}'${this.peek() ? ` but found '${this.peek()!.v}'` : ' at end of line'}`);
+  }
+  id(what = 'a name'): string {
+    const t = this.peek();
+    if (!t || t.t !== 'id') this.fail(`expected ${what}${t ? ` but found '${t.v}'` : ' at end of line'}`);
+    this.i++;
+    return t.v;
+  }
+  str(): string | undefined {
+    const t = this.peek();
+    if (t?.t !== 'str') return undefined;
+    this.i++;
+    return t.v;
+  }
+  end() {
+    if (!this.done()) this.fail(`unexpected '${this.peek()!.v}'`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+interface PortDecl {
+  id: string;
+  kind?: string;
+}
+interface Endpoint {
+  node: string;
+  port?: string;
+  /** `id "label"` inside a wire labels the node in passing. */
+  label?: string;
+}
+
+type Stmt =
+  | { s: 'node'; line: number; id: string; label?: string; inputs?: PortDecl[]; outputs?: PortDecl[] }
+  | {
+      s: 'barrier';
+      line: number;
+      id: string;
+      label?: string;
+      columns: Array<{ input?: PortDecl; output?: PortDecl }>;
+      unordered: boolean;
+      order: Array<[string, string]>;
+    }
+  | {
+      s: 'wire';
+      line: number;
+      chain: Endpoint[][];
+      kind?: string;
+      back: boolean;
+      cut?: boolean | string;
+      weight?: number;
+    }
+  | { s: 'thread'; line: number; from: Anchor; to: Anchor; label?: string; kind?: string }
+  | { s: 'order'; line: number; refs: Anchor[] };
+
+type Anchor = Endpoint & { wire: boolean };
+
+function parsePortList(L: Line): PortDecl[] {
+  L.expect('(');
+  const ps: PortDecl[] = [];
+  while (!L.eat(')')) {
+    if (L.done()) L.fail("expected ')'");
+    L.eat(',');
+    if (L.eat(')')) break;
+    ps.push(parsePortDecl(L));
+  }
+  return ps;
+}
+
+function parsePortDecl(L: Line): PortDecl {
+  const id = L.id('a port name');
+  return { id, kind: L.eat(':') ? L.id('a kind') : undefined };
+}
+
+function parseEndpoint(L: Line): Endpoint {
+  const node = L.id('a node');
+  if (L.eat('.')) return { node, port: L.id('a port name') };
+  return { node, label: L.str() };
+}
+
+function parseAnchor(L: Line): Anchor {
+  const wire = L.is('wire') && L.peek(1)?.t === 'id' ? (L.i++, true) : false;
+  return { ...parseEndpoint(L), wire };
+}
+
+/** A node declaration is `id`, `id "label"`, then optional `(ports)` and `-> (ports)`. */
+function isDeclaration(L: Line): boolean {
+  let k = 1;
+  if (L.peek(k)?.t === 'str') k++;
+  if (L.is('(', k)) return true;
+  if (L.is('->', k)) return L.is('(', k + 1);
+  return !L.peek(k);
+}
+
+function parse(text: string): Stmt[] {
+  const stmts: Stmt[] = [];
+  const lines = text.split('\n');
+  for (let n = 0; n < lines.length; n++) {
+    const L = new Line(tokenize(lines[n], n + 1), n + 1);
+    if (L.done()) continue;
+
+    if (L.is('barrier') && L.peek(1)?.t === 'id') {
+      L.i++;
+      const id = L.id();
+      const label = L.str();
+      L.expect('{');
+      L.end();
+      const b: Extract<Stmt, { s: 'barrier' }> = { s: 'barrier', line: n + 1, id, label, columns: [], unordered: false, order: [] };
+      for (n++; ; n++) {
+        if (n >= lines.length) throw new DiagramError(b.line, `barrier ${id} has no closing '}'`);
+        const B = new Line(tokenize(lines[n], n + 1), n + 1);
+        if (B.done()) continue;
+        if (B.eat('}')) {
+          B.end();
+          break;
+        }
+        if (B.eat('unordered')) b.unordered = true;
+        else if (B.is('order') && !B.is('->', 1) && !B.is(':', 1)) {
+          B.i++;
+          const ids = [B.id('a port name')];
+          while (B.eat('<')) ids.push(B.id('a port name'));
+          if (ids.length < 2) B.fail("expected 'order a < b'");
+          for (let i = 0; i + 1 < ids.length; i++) b.order.push([ids[i], ids[i + 1]]);
+        } else {
+          const input = B.is('->') ? undefined : parsePortDecl(B);
+          const output = B.eat('->') && !B.done() ? parsePortDecl(B) : undefined;
+          if (!input && !output) B.fail('expected a column: `in -> out`, `in ->` or `-> out`');
+          b.columns.push({ input, output });
+        }
+        B.end();
+      }
+      stmts.push(b);
+      continue;
+    }
+
+    if (L.is('order') && (L.peek(1)?.t === 'id') && !L.is('->', 1) && !L.is('.', 1)) {
+      L.i++;
+      const refs = [parseAnchor(L)];
+      while (L.eat('<')) refs.push(parseAnchor(L));
+      if (refs.length < 2) L.fail("expected 'order a < b'");
+      L.end();
+      stmts.push({ s: 'order', line: n + 1, refs });
+      continue;
+    }
+
+    if (L.toks.some((t) => t.t === 'p' && t.v === '~~')) {
+      const from = parseAnchor(L);
+      L.expect('~~');
+      const to = parseAnchor(L);
+      const label = L.str();
+      const kind = L.eat(':') ? L.id('a kind') : undefined;
+      L.end();
+      stmts.push({ s: 'thread', line: n + 1, from, to, label, kind });
+      continue;
+    }
+
+    if (isDeclaration(L)) {
+      const id = L.id();
+      const label = L.str();
+      const inputs = L.is('(') ? parsePortList(L) : undefined;
+      const outputs = L.eat('->') ? parsePortList(L) : undefined;
+      L.end();
+      stmts.push({ s: 'node', line: n + 1, id, label, inputs, outputs });
+      continue;
+    }
+
+    // A wire chain: group -> group -> ..., then options.
+    const chain: Endpoint[][] = [];
+    do {
+      const group = [parseEndpoint(L)];
+      while (L.eat(',')) group.push(parseEndpoint(L));
+      chain.push(group);
+    } while (L.eat('->'));
+    if (chain.length < 2) L.fail("expected '->'");
+    const w: Extract<Stmt, { s: 'wire' }> = { s: 'wire', line: n + 1, chain, back: false };
+    while (!L.done()) {
+      if (L.eat(':')) w.kind = L.id('a kind');
+      else if (L.eat('back')) w.back = true;
+      else if (L.eat('nocut')) w.cut = false;
+      else if (L.eat('cut')) w.cut = L.str() ?? true;
+      else if (L.eat('weight')) {
+        const v = Number(L.id('a number'));
+        if (!(v > 0)) L.fail('weight must be a positive number');
+        w.weight = v;
+      } else L.fail(`unknown wire option '${L.peek()!.v}' (options: :kind, back, cut, cut "label", nocut, weight N)`);
+    }
+    stmts.push(w);
+  }
+  return stmts;
+}
+
+// ---------------------------------------------------------------------------
+// Building the graph
+// ---------------------------------------------------------------------------
+
+interface NodeBuild {
+  id: string;
+  line: number;
+  label: string;
+  /** Where the label was given, if it was. */
+  labelLine?: number;
+  isBarrier: boolean;
+  inputs: PortDecl[];
+  outputs: PortDecl[];
+  barrier?: Extract<Stmt, { s: 'barrier' }>;
+}
+
+export interface ParsedDiagram {
+  graph: Graph<string>;
+}
+
+/** Parses diagram text into a graph rendered with text nodes and barriers. Throws DiagramError. */
+export function parseDiagram(text: string): ParsedDiagram {
+  const stmts = parse(text);
+  const nodes = new Map<string, NodeBuild>();
+
+  // Declarations first, so they may come after a wire that uses the node.
+  for (const st of stmts) {
+    if (st.s !== 'node' && st.s !== 'barrier') continue;
+    if (nodes.has(st.id)) throw new DiagramError(st.line, `${st.id} is declared twice (first on line ${nodes.get(st.id)!.line})`);
+    if (st.s === 'node') {
+      nodes.set(st.id, { id: st.id, line: st.line, label: st.label ?? st.id, labelLine: st.label !== undefined ? st.line : undefined, isBarrier: false, inputs: [...(st.inputs ?? [])], outputs: [...(st.outputs ?? [])] });
+    } else {
+      const inputs = st.columns.flatMap((c) => (c.input ? [c.input] : []));
+      const outputs = st.columns.flatMap((c) => (c.output ? [c.output] : []));
+      nodes.set(st.id, { id: st.id, line: st.line, label: st.label ?? '', isBarrier: true, inputs, outputs, barrier: st });
+    }
+    const nb = nodes.get(st.id)!;
+    const seen = new Set<string>();
+    for (const p of [...nb.inputs, ...nb.outputs]) {
+      if (seen.has(p.id)) throw new DiagramError(st.line, `${st.id} has two ports named ${p.id}`);
+      seen.add(p.id);
+    }
+  }
+
+  const node = (id: string, line: number): NodeBuild => {
+    if (!nodes.has(id)) nodes.set(id, { id, line, label: id, isBarrier: false, inputs: [], outputs: [] });
+    return nodes.get(id)!;
+  };
+  const hasPort = (nb: NodeBuild, p: string) => nb.inputs.some((q) => q.id === p) || nb.outputs.some((q) => q.id === p);
+  const fresh = (nb: NodeBuild, base: string) => {
+    for (let i = 1; ; i++) {
+      const id = i === 1 ? base : `${base}${i}`;
+      if (!hasPort(nb, id)) return id;
+    }
+  };
+  const connected = new Set<string>(); // inputs with a wire
+  const key = (n: string, p: string) => `${n}.${p}`;
+
+  /** The output port an endpoint means as a source. */
+  const sourcePort = (e: Endpoint, line: number, inChainMiddle: boolean): PortDecl => {
+    const nb = node(e.node, line);
+    if (e.port !== undefined) {
+      const out = nb.outputs.find((q) => q.id === e.port);
+      if (out) return out;
+      if (inChainMiddle && nb.inputs.some((q) => q.id === e.port)) return sourcePort({ node: e.node }, line, false);
+      if (nb.inputs.some((q) => q.id === e.port)) throw new DiagramError(line, `${e.node}.${e.port} is an input; a wire can't start there`);
+      if (nb.isBarrier) throw new DiagramError(line, `barrier ${e.node} has no output ${e.port}`);
+      const p = { id: e.port };
+      nb.outputs.push(p);
+      return p;
+    }
+    if (nb.outputs.length === 1) return nb.outputs[0];
+    if (nb.outputs.length > 1) throw new DiagramError(line, `${e.node} has several outputs; say which one (${e.node}.${nb.outputs[0].id})`);
+    if (nb.isBarrier) throw new DiagramError(line, `barrier ${e.node} has no outputs`);
+    const p = { id: fresh(nb, 'out') };
+    nb.outputs.push(p);
+    return p;
+  };
+
+  /** The input port an endpoint means as a sink. */
+  const sinkPort = (e: Endpoint, line: number): PortDecl => {
+    const nb = node(e.node, line);
+    if (e.port !== undefined) {
+      const inp = nb.inputs.find((q) => q.id === e.port);
+      if (inp) return inp;
+      if (nb.outputs.some((q) => q.id === e.port)) throw new DiagramError(line, `${e.node}.${e.port} is an output; a wire can't end there`);
+      if (nb.isBarrier) throw new DiagramError(line, `barrier ${e.node} has no input ${e.port}`);
+      const p = { id: e.port };
+      nb.inputs.push(p);
+      return p;
+    }
+    const free = nb.inputs.find((q) => !connected.has(key(nb.id, q.id)));
+    if (free) return free;
+    if (nb.isBarrier) throw new DiagramError(line, `barrier ${e.node} has no free input left; name one`);
+    const p = { id: fresh(nb, 'in') };
+    nb.inputs.push(p);
+    return p;
+  };
+
+  const edges: Edge[] = [];
+  for (const st of stmts) {
+    if (st.s !== 'wire') continue;
+    for (const e of st.chain.flat()) {
+      if (e.label === undefined) continue;
+      const nb = node(e.node, st.line);
+      if (nb.isBarrier) throw new DiagramError(st.line, `label barrier ${e.node} in its declaration`);
+      if (nb.labelLine !== undefined && nb.label !== e.label)
+        throw new DiagramError(st.line, `${e.node} already has the label "${nb.label}" (line ${nb.labelLine})`);
+      nb.label = e.label;
+      nb.labelLine = st.line;
+    }
+    for (let i = 0; i + 1 < st.chain.length; i++) {
+      for (const a of st.chain[i]) {
+        const from = sourcePort(a, st.line, i > 0);
+        if (st.kind && !from.kind) from.kind = st.kind;
+        for (const b of st.chain[i + 1]) {
+          const to = sinkPort(b, st.line);
+          const k = key(b.node, to.id);
+          if (connected.has(k)) throw new DiagramError(st.line, `${k} already has a wire into it`);
+          connected.add(k);
+          if (st.kind && !to.kind) to.kind = st.kind;
+          const e: Edge = { from: { node: a.node, port: from.id }, to: { node: b.node, port: to.id } };
+          if (st.back) e.back = true;
+          if (st.cut !== undefined) e.cut = st.cut;
+          if (st.weight !== undefined) e.weight = st.weight;
+          edges.push(e);
+        }
+      }
+    }
+  }
+
+  /** Resolves a thread or order anchor that names a port (or a node with one obvious port). */
+  const anchorPort = (a: Anchor, line: number, what: string): PortRef => {
+    const nb = nodes.get(a.node);
+    if (!nb) throw new DiagramError(line, `no node ${a.node}`);
+    if (a.port !== undefined) {
+      if (a.wire ? !nb.outputs.some((q) => q.id === a.port) : !hasPort(nb, a.port))
+        throw new DiagramError(line, `${a.node} has no ${a.wire ? 'output' : 'port'} ${a.port}`);
+      return { node: a.node, port: a.port };
+    }
+    const cands = a.wire ? nb.outputs : nb.outputs.length ? nb.outputs : nb.inputs;
+    if (cands.length !== 1) throw new DiagramError(line, `say which port of ${a.node} the ${what} attaches to (${a.node}.port)`);
+    return { node: a.node, port: cands[0].id };
+  };
+
+  const threads: Thread[] = [];
+  const constraints: OrderConstraint[] = [];
+  for (const st of stmts) {
+    if (st.s === 'thread') {
+      const anchor = (a: Anchor): ThreadAnchor => (a.wire ? { wire: anchorPort(a, st.line, 'thread') } : { port: anchorPort(a, st.line, 'thread') });
+      threads.push({ id: `t${threads.length + 1}`, from: anchor(st.from), to: anchor(st.to), label: st.label, kind: st.kind });
+    } else if (st.s === 'order') {
+      const ref = (a: Anchor): OrderRef => {
+        if (a.wire) return { wire: anchorPort(a, st.line, 'order') };
+        if (a.port !== undefined) throw new DiagramError(st.line, `order takes nodes or 'wire ${a.node}.${a.port}'`);
+        if (!nodes.has(a.node)) throw new DiagramError(st.line, `no node ${a.node}`);
+        return { node: a.node };
+      };
+      for (let i = 0; i + 1 < st.refs.length; i++) constraints.push({ left: ref(st.refs[i]), right: ref(st.refs[i + 1]) });
+    }
+  }
+
+  const graphNodes: GraphNode<string>[] = [...nodes.values()]
+    .sort((a, b) => a.line - b.line)
+    .map((nb) => {
+      if (!nb.barrier) return textNode(nb.id, nb.label, { inputs: nb.inputs, outputs: nb.outputs });
+      const b = nb.barrier;
+      const cols = b.columns.map((c, i) => `c${i}`);
+      for (const [l, r] of b.order)
+        for (const p of [l, r]) if (!hasPort(nb, p)) throw new DiagramError(b.line, `barrier ${b.id} has no port ${p}`);
+      return barrier(nb.id, {
+        label: b.label,
+        inputs: b.columns.flatMap((c, i) => (c.input ? [{ ...c.input, column: cols[i] }] : [])),
+        outputs: b.columns.flatMap((c, i) => (c.output ? [{ ...c.output, column: cols[i] }] : [])),
+        orderedPorts: !b.unordered,
+        order: b.order,
+      });
+    });
+
+  return { graph: { nodes: graphNodes, edges, constraints, threads } };
+}

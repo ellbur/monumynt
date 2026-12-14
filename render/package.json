@@ -7,7 +7,8 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "check": "tsx scripts/check.ts",
-    "gallery": "tsx scripts/build-gallery.ts"
+    "gallery": "tsx scripts/build-gallery.ts",
+    "diagrams": "tsx scripts/diagrams.ts"
   },
   "dependencies": {
     "javascript-lp-solver": "^1.2.0"

@@ -2,13 +2,66 @@
 import { examples } from '../src/examples/index.js';
 import { layout, type LayoutOptions } from '../src/layout/index.js';
 import { randomGraph } from '../src/examples/random.js';
+import { DiagramError, parseDiagram } from '../src/dsl/index.js';
 
 let failures = 0, checks = 0;
 const fail = (ex: string, msg: string) => { failures++; console.log(`FAIL ${ex}: ${msg}`); };
 const ok = (cond: boolean, ex: string, msg: string) => { checks++; if (!cond) fail(ex, msg); };
 
 const fuzz = Array.from({ length: 30 }, (_, i) => ({ name: `random-${i}`, graph: randomGraph(1000 + i, 10 + (i % 6) * 8) }));
-for (const ex of [...examples, ...fuzz]) {
+
+// ---------------------------------------------------------------------------
+// Diagram syntax
+// ---------------------------------------------------------------------------
+const dslTexts: Record<string, string> = {
+  chain: `xs "[1, 2, 3]"\nxs -> f -> sum`,
+  ports: `add "+" (a b) -> (out)\npick (x y spare) -> (out)\nxs -> f, g\nf -> add.a\ng -> add.b\nadd -> pick.x\nxs -> pick.y :case`,
+  barrier: [
+    'src "items" -> (each)',
+    'barrier j "all" {', "  a -> a'", "  b -> b'", '  -> c', '  unordered', '}',
+    'src -> j.a', 'k "k" -> j.b', "j.a' -> use", "j.b' -> use", 'j.c -> other',
+    'use.out ~~ wire j.c "same row"', 'order use < other',
+    'cfg "config"', 'cfg -> use cut "cfg"', 'use -> loop -> use.back back',
+  ].join('\n'),
+};
+const dsl = Object.entries(dslTexts).map(([name, text]) => ({ name: `dsl-${name}`, graph: parseDiagram(text).graph }));
+{
+  const T = 'dsl';
+  const g = (k: string) => dsl.find((d) => d.name === `dsl-${k}`)!.graph;
+  const node = (k: string, id: string) => g(k).nodes.find((n) => n.id === id)!;
+  const ids = (ps: { id: string }[]) => ps.map((p) => p.id).join(' ');
+  ok(g('chain').nodes.length === 3 && g('chain').edges.length === 2, T, 'chain: 3 nodes, 2 wires');
+  ok(ids(node('ports', 'pick').inputs) === 'x y spare', T, 'declared ports keep their order, including the empty one');
+  ok(ids(node('ports', 'f').inputs) === 'in' && ids(node('ports', 'xs').outputs) === 'out', T, 'ports made on mention');
+  ok(g('ports').edges.filter((e) => e.from.node === 'xs').length === 3, T, 'fan-out');
+  ok(node('ports', 'xs').outputs[0].kind === 'case', T, ':case sets the wire kind');
+  ok(ids(node('barrier', 'use').inputs) === 'in in2 in3 back', T, 'unnamed sinks get fresh inputs in order');
+  const j = node('barrier', 'j');
+  ok(j.type === 'elastic' && j.orderedPorts === false && j.outputs.some((p) => p.id === 'c' && p.column === 'c2') && j.inputs.length === 2, T, 'barrier columns');
+  const ge = g('barrier');
+  ok(ge.edges.some((e) => e.cut === 'cfg') && ge.edges.some((e) => e.back), T, 'cut and back options');
+  ok(ge.threads!.length === 1 && 'wire' in ge.threads![0].to && ge.threads![0].label === 'same row', T, 'thread to a wire');
+  ok(ge.constraints!.length === 1, T, 'order');
+  ok(node('barrier', 'k').type === 'fixed' && ge.nodes.indexOf(node('barrier', 'k')) < ge.nodes.indexOf(node('barrier', 'use')), T, 'node order follows the text');
+  const errs: Array<[string, number, RegExp]> = [
+    ['a -> b\nc -> b.in', 2, /already has a wire/],
+    ['a -> b sideways', 1, /unknown wire option/],
+    ['barrier j {\n  x -> y', 1, /no closing/],
+    ['barrier j {\n  x -> y\n}\na -> j.z', 4, /no input z/],
+    ['f (a) -> (b c)\nf -> g', 2, /several outputs/],
+    ['f "one"\nf "two" -> g', 2, /already has the label/],
+    ['f\nf', 2, /declared twice/],
+    ['a ~~ b', 1, /no node a/],
+    ['a "unclosed', 1, /unclosed string/],
+  ];
+  for (const [text, line, re] of errs) {
+    let e: unknown;
+    try { parseDiagram(text); } catch (x) { e = x; }
+    ok(e instanceof DiagramError && e.line === line && re.test(e.message), T, `error for ${JSON.stringify(text)}: got ${e instanceof Error ? e.message : 'none'}`);
+  }
+}
+
+for (const ex of [...examples, ...dsl, ...fuzz]) {
   const t0 = performance.now();
   const g = ex.graph;
   const lay = layout(g, (ex as { options?: Partial<LayoutOptions> }).options);

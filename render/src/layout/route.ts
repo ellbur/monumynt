@@ -395,6 +395,7 @@ export function route<R>(
       labelAt = { x: X, y: (a1.y + b1.y) / 2 };
     }
     path = simplify(path.filter((p, i) => i === 0 || Math.hypot(p.x - path[i - 1].x, p.y - path[i - 1].y) > 1e-6));
+    if (t.label) labelAt = clearLabelSpot(path, labelAt, (t.label.length * o.labelCharWidth) / 2 + 6, nodes);
     placedThreads.push({ id: t.id, from: a, to: b, path, labelAt, label: t.label, kind: t.kind });
   }
 
@@ -484,6 +485,24 @@ class Tree {
     const q = this.pts.get([...v.nbrs][0])!.p;
     return { x: (v.p.x + q.x) / 2, y: (v.p.y + q.y) / 2 };
   }
+}
+
+/**
+ * The point on `path` nearest `want` where a label box (half-width hw,
+ * half-height 10) touches no node; `want` itself if there is none.
+ */
+function clearLabelSpot(path: Point[], want: Point, hw: number, nodes: PlacedNode[]): Point {
+  const clear = (c: Point) => !nodes.some((n) => c.x + hw > n.x && c.x - hw < n.x + n.width && c.y + 10 > n.y && c.y - 10 < n.y + n.height);
+  let best: Point | undefined, bestD = Infinity;
+  for (let i = 0; i + 1 < path.length; i++) {
+    const p = path[i], q = path[i + 1], len = Math.hypot(q.x - p.x, q.y - p.y), steps = Math.max(1, Math.ceil(len / 4));
+    for (let k = 0; k <= steps; k++) {
+      const c = { x: p.x + ((q.x - p.x) * k) / steps, y: p.y + ((q.y - p.y) * k) / steps };
+      const d = Math.hypot(c.x - want.x, c.y - want.y);
+      if (d < bestD && clear(c)) [best, bestD] = [c, d];
+    }
+  }
+  return best ?? want;
 }
 
 function segmentHitsBox(p: Point, q: Point, r: { x0: number; y0: number; x1: number; y1: number }): boolean {

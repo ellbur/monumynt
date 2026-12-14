@@ -8,6 +8,7 @@ TypeScript, no framework. The layout is pure (graph in, geometry out); rendering
 npm install
 npm run dev        # gallery of test diagrams at http://localhost:5173 (click wires/nodes)
 npm run check      # invariant checks over the examples + 30 seeded random graphs
+npm run diagrams   # renders ```diagram blocks in the repo's .md files (-- --check: only report)
 npx tsx scripts/compare-cuts.ts [-v]  # automatic-cut modes compared on finished geometry
 npx tsx scripts/compare-ordering.ts   # ordering variants compared on finished geometry
 npm run gallery    # writes out/<example>.svg and out/index.html (Node, no browser)
@@ -25,6 +26,58 @@ node scripts/shoot.cjs [prefix]   # screenshots out/*.svg to out/png (uses the p
 - **Automatic cuts** — on by default (`autoCut: false` turns them off; `cut: false` on an edge protects it). After ordering, before any geometry, the layout looks at each wire's *tail* options (cut its deepest sink, its two deepest, …) and scores each by the crossings on the wire pieces it would remove, plus a little credit per level removed. It takes the best cut if that beats `threshold` (default: 3 crossings), recounts, and repeats. Short wires (`minSpan`, default 3 levels) are never cut. How much layout is redone afterwards is the `mode` option, described below.
 - **Ordering constraint** — `left` must be left of `right` on every level where both appear. Either side can be a node or a *wire* (named by its source port), so "this flow wire stays left of that value wire all the way down" can be stated directly. Inside one barrier, a wire constraint becomes a column-order constraint.
 - **Thread** — a dotted connector between two anchors (a port, or a wire), with an optional label. It is drawn on top of the finished layout and does not change it.
+
+## Diagram syntax (for design docs)
+
+A small text syntax for drawing figures in markdown. It describes *diagrams*, not programs: boxes, ports, wires, barriers, threads. Write a fenced block with the language `diagram`, then run `npm run diagrams` here. Each block is rendered to `diagrams/<name>.svg` next to its document, and an image link is kept on the line after the block, so the source and the picture sit together. Re-running updates both; `npm run diagrams -- --check` changes nothing and fails if a picture is out of date. A block is named by the word after `diagram` (```` ```diagram map-collect ````), or `<document>-<n>` if unnamed. Name blocks you care about, since numbering shifts when a block is added above.
+
+```diagram readme-example
+xs "[1, 2, 3]"
+xs -> double -> sum
+xs -> count
+```
+
+![diagram readme-example](diagrams/readme-example.svg)
+
+**Nodes.** `id` or `id "label"` (the label defaults to the id). Nodes need no declaration; a wire mentioning one creates it. Ports only need declaring when their order matters or one has no wire:
+```
+add "+" (a b) -> (out)      # inputs a, b in that order; output out
+pick (x y spare) -> ()      # `spare` stays empty; no outputs
+src "items" -> (each)       # outputs only
+```
+
+**Wires.** `a -> b` gives `a` an output and `b` an input, made as they're mentioned. Chains and fan-out are fine: `xs -> f -> g` and `xs -> f, g`. Name ports with a dot: `f.out -> add.a`.
+- An unnamed sink takes the node's first unconnected input, or gets a new one, so `x -> add` and `y -> add` give `add` two inputs, in that order.
+- An unnamed source uses the node's only output, or makes `out`. If the node has several outputs, you must say which one.
+- An input takes at most one wire. An output can feed many: they all form one wire, drawn as a tree.
+- A label can be given in passing: `k "key" -> j.b`.
+- In the middle of a chain, a port name means the input: in `a -> f.x -> b`, the wire to `b` leaves from f's default output.
+
+**Wire options** come after the wire and apply to every hop on the line:
+- `:kind`, e.g. `:case`, `:flow`. The kind is a style tag that sets the colour. It belongs to the *source port*, so it colours that port's whole wire.
+- `back`: a back edge, drawn up the side.
+- `cut`, or `cut "label"`: drawn as two labelled stubs.
+- `nocut`: never cut automatically.
+- `weight 3`: pull this wire straighter.
+
+**Barriers.** A block with one column per line. An input and an output on one line pass straight through:
+```
+barrier j "all" {
+  x -> x'                   # a column: input x, output x'
+  y ->                      # input only
+  -> z                      # output only
+  unordered                 # columns may be reordered (default: as listed)
+  order x < y               # ...except for these pairs
+}
+xs -> j.x
+j.x' -> f
+```
+
+**Threads** are dotted lines between two ports, or a port and a wire: `f.out ~~ wire g.out "same element"`. Add `:kind` for the colour. A bare node name works when the node has one obvious port.
+
+**Order.** `order a < b < c` keeps those nodes left-to-right wherever they share a level; `order wire f.out < g` orders a wire.
+
+`#` starts a comment. Errors are reported as `file:line: message`. The parser is `src/dsl/index.ts`.
 
 ## How the layout works, in plain terms
 
@@ -51,9 +104,10 @@ src/layout/order.ts     constrained crossing reduction (elements + barrier colum
 src/layout/xcoord.ts    x-coordinate LP + straightening pass
 src/layout/route.ts     channel tracks, y positions, wire trees, back edges, threads
 src/svg/index.ts        R = string: textNode, barrier, wire/thread renderers, stylesheet
+src/dsl/index.ts        the diagram syntax: text -> Graph (text nodes and barriers)
 src/examples/           test diagrams (index.ts) and seeded random graphs (random.ts)
 gallery/                Vite page showing every example
-scripts/                check.ts (invariants), build-gallery.ts, shoot.cjs
+scripts/                check.ts (invariants), build-gallery.ts, diagrams.ts (markdown blocks -> SVG), shoot.cjs
 ```
 
 ## Known gaps / next steps
