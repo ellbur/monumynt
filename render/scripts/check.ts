@@ -23,6 +23,7 @@ const dslTexts: Record<string, string> = {
     'use.out ~~ wire j.c "same row"', 'order use < other',
     'cfg "config"', 'cfg -> use cut "cfg"', 'use -> loop -> use.back back',
   ].join('\n'),
+  symbols: `j join\nc commute ""\nu uncollect "open"\ns (a b) -> (x y) { a -> y, b -> x }\n"o" -> j.outer\n"i" -> j.inner\nj -> c.outer\n"x" -> c.inner\nc.inner' -> "p"\nc.outer' -> "q"\n"l" -> u\nu.flow -> "f"\nu.el -> s.a\n"b" -> s.b\ns.x -> "x"\ns.y -> "y"`,
   labels: `j "join" (o:flow i:flow) -> (f:flow)\n"outer" -> j.o\n"inner" -> j.i\nj -> "combined"\n"value" -> "value"\nj -> ~"free"`,
 };
 const dsl = Object.entries(dslTexts).map(([name, text]) => ({ name: `dsl-${name}`, graph: parseDiagram(text).graph }));
@@ -50,6 +51,13 @@ const dsl = Object.entries(dslTexts).map(([name, text]) => ({ name: `dsl-${name}
   ok(lab('value', 'top').length === 1 && lab('value', 'bottom').length === 1, T, 'labels: each mention is its own label');
   ok(lb.edges.every((e) => e.cut === false), T, 'labels: wires to and from labels are never cut automatically');
   ok(lab('outer', 'top')[0].outputs[0].kind === 'flow', T, 'labels: a source label takes the kind of the port it feeds');
+  const sym = (id: string) => node('symbols', id) as import('../src/model.js').FixedNode<string>;
+  const svgOf = (id: string) => sym(id).render({ id, level: 0, x: 0, y: 0, width: sym(id).width, height: sym(id).height, inputs: sym(id).inputs.map((p) => ({ ...p, y: 0 })), outputs: sym(id).outputs.map((p) => ({ ...p, y: sym(id).height })) });
+  ok(ids(sym('j').inputs) === 'outer inner' && ids(sym('j').outputs) === 'out' && sym('j').outputs[0].kind === 'flow', T, 'join preset ports');
+  ok(ids(sym('c').outputs) === "inner' outer'", T, 'commute preset ports');
+  ok(ids(sym('u').outputs) === 'flow el' && sym('u').outputs[0].kind === 'flow', T, 'uncollect preset ports');
+  ok(svgOf('j').includes('>join<') && !svgOf('c').includes('symbol-label') && svgOf('u').includes('>open<'), T, 'symbol labels: preset name by default, "" hides, a string replaces');
+  ok((svgOf('s').match(/<path/g) ?? []).length === 4 && !svgOf('s').includes('symbol-label'), T, 'declared links: two halves per link, no label unless given');
   const errs: Array<[string, number, RegExp]> = [
     ['a -> b\nc -> b.in', 2, /already has a wire/],
     ['a -> b sideways', 1, /unknown wire option/],
@@ -61,6 +69,8 @@ const dsl = Object.entries(dslTexts).map(([name, text]) => ({ name: `dsl-${name}
     ['a ~~ b', 1, /no node a/],
     ['a "unclosed', 1, /unclosed string/],
     ['a -> "mid" -> b', 1, /only start or end/],
+    ['j join\nx -> j.side', 2, /symbol j has no input side/],
+    ['s (a) -> (b) { a -> c }', 1, /no output c to link to/],
   ];
   for (const [text, line, re] of errs) {
     let e: unknown;

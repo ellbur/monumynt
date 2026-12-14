@@ -16,7 +16,31 @@
 //   order a < b < wire f.out       # left-to-right order
 
 import type { Edge, Graph, GraphNode, OrderConstraint, OrderRef, PortRef, Thread, ThreadAnchor } from '../model.js';
-import { barrier, textNode, wireLabel } from '../svg/index.js';
+import { barrier, symbolNode, textNode, wireLabel } from '../svg/index.js';
+
+/** Ready-made symbols: `j join`, `c commute`, `u uncollect`, `k collect` (then an optional label). */
+const PRESETS: Record<string, { inputs: PortDecl[]; outputs: PortDecl[]; links: Array<[string, string]> }> = {
+  join: {
+    inputs: [{ id: 'outer', kind: 'flow' }, { id: 'inner', kind: 'flow' }],
+    outputs: [{ id: 'out', kind: 'flow' }],
+    links: [['outer', 'out'], ['inner', 'out']],
+  },
+  commute: {
+    inputs: [{ id: 'outer', kind: 'flow' }, { id: 'inner', kind: 'flow' }],
+    outputs: [{ id: "inner'", kind: 'flow' }, { id: "outer'", kind: 'flow' }],
+    links: [['outer', "outer'"], ['inner', "inner'"]],
+  },
+  uncollect: {
+    inputs: [{ id: 'in' }],
+    outputs: [{ id: 'flow', kind: 'flow' }, { id: 'el' }],
+    links: [['in', 'flow'], ['in', 'el']],
+  },
+  collect: {
+    inputs: [{ id: 'flow', kind: 'flow' }, { id: 'el' }],
+    outputs: [{ id: 'out' }],
+    links: [['flow', 'out'], ['el', 'out']],
+  },
+};
 
 export class DiagramError extends Error {
   constructor(public line: number, message: string) {
@@ -128,7 +152,16 @@ interface Endpoint {
 }
 
 type Stmt =
-  | { s: 'node'; line: number; id: string; label?: string; inputs?: PortDecl[]; outputs?: PortDecl[] }
+  | {
+      s: 'node';
+      line: number;
+      id: string;
+      label?: string;
+      inputs?: PortDecl[];
+      outputs?: PortDecl[];
+      /** Drawn as a symbol: the wires inside it, [input, output] pairs. */
+      links?: Array<[string, string]>;
+    }
   | {
       s: 'barrier';
       line: number;
@@ -186,6 +219,7 @@ function parseAnchor(L: Line): Anchor {
 
 /** A node declaration is `id`, `id "label"`, then optional `(ports)` and `-> (ports)`. */
 function isDeclaration(L: Line): boolean {
+  if (L.peek(1)?.t === 'id' && PRESETS[L.peek(1)!.v] && (!L.peek(2) || L.peek(2)!.t === 'str')) return true;
   let k = 1;
   if (L.peek(k)?.t === 'str') k++;
   if (L.is('(', k)) return true;
@@ -258,10 +292,30 @@ function parse(text: string): Stmt[] {
     if (isDeclaration(L)) {
       const id = L.id();
       const label = L.str();
+      const preset = L.peek()?.t === 'id' ? PRESETS[L.peek()!.v] : undefined;
+      if (preset) {
+        const name = L.id();
+        const label = L.str();
+        L.end();
+        stmts.push({ s: 'node', line: n + 1, id, label: label ?? name, inputs: preset.inputs, outputs: preset.outputs, links: preset.links });
+        continue;
+      }
       const inputs = L.is('(') ? parsePortList(L) : undefined;
       const outputs = L.eat('->') ? parsePortList(L) : undefined;
+      let links: Array<[string, string]> | undefined;
+      if (L.eat('{')) {
+        links = [];
+        while (!L.eat('}')) {
+          if (L.done()) L.fail("expected '}'");
+          L.eat(',');
+          if (L.eat('}')) break;
+          const a = L.id('an input');
+          L.expect('->');
+          links.push([a, L.id('an output')]);
+        }
+      }
       L.end();
-      stmts.push({ s: 'node', line: n + 1, id, label, inputs, outputs });
+      stmts.push({ s: 'node', line: n + 1, id, label, inputs, outputs, links });
       continue;
     }
 
@@ -301,6 +355,7 @@ interface NodeBuild {
   /** Where the label was given, if it was. */
   labelLine?: number;
   isBarrier: boolean;
+  symbol?: { links: Array<[string, string]> };
   inputs: PortDecl[];
   outputs: PortDecl[];
   barrier?: Extract<Stmt, { s: 'barrier' }>;
@@ -321,7 +376,15 @@ export function parseDiagram(text: string): ParsedDiagram {
     if (st.s !== 'node' && st.s !== 'barrier') continue;
     if (nodes.has(st.id)) throw new DiagramError(st.line, `${st.id} is declared twice (first on line ${nodes.get(st.id)!.line})`);
     if (st.s === 'node') {
-      nodes.set(st.id, { id: st.id, line: st.line, label: st.label ?? st.id, labelLine: st.label !== undefined ? st.line : undefined, isBarrier: false, inputs: [...(st.inputs ?? [])], outputs: [...(st.outputs ?? [])] });
+      nodes.set(st.id, {
+        id: st.id, line: st.line, label: st.label ?? (st.links ? '' : st.id), labelLine: st.label !== undefined ? st.line : undefined, isBarrier: false,
+        inputs: (st.inputs ?? []).map((p) => ({ ...p })), outputs: (st.outputs ?? []).map((p) => ({ ...p })),
+        symbol: st.links ? { links: st.links } : undefined,
+      });
+      for (const [a, b] of st.links ?? []) {
+        if (!(st.inputs ?? []).some((p) => p.id === a)) throw new DiagramError(st.line, `${st.id} has no input ${a} to link from`);
+        if (!(st.outputs ?? []).some((p) => p.id === b)) throw new DiagramError(st.line, `${st.id} has no output ${b} to link to`);
+      }
     } else {
       const inputs = st.columns.flatMap((c) => (c.input ? [c.input] : []));
       const outputs = st.columns.flatMap((c) => (c.output ? [c.output] : []));
@@ -346,6 +409,8 @@ export function parseDiagram(text: string): ParsedDiagram {
       if (!hasPort(nb, id)) return id;
     }
   };
+  /** Barriers and symbols have exactly the ports they declare: wires can't add more. */
+  const closed = (nb: NodeBuild) => (nb.isBarrier ? 'barrier' : nb.symbol ? 'symbol' : undefined);
   const connected = new Set<string>(); // inputs with a wire
   const key = (n: string, p: string) => `${n}.${p}`;
 
@@ -357,14 +422,14 @@ export function parseDiagram(text: string): ParsedDiagram {
       if (out) return out;
       if (inChainMiddle && nb.inputs.some((q) => q.id === e.port)) return sourcePort({ node: e.node }, line, false);
       if (nb.inputs.some((q) => q.id === e.port)) throw new DiagramError(line, `${e.node}.${e.port} is an input; a wire can't start there`);
-      if (nb.isBarrier) throw new DiagramError(line, `barrier ${e.node} has no output ${e.port}`);
+      if (closed(nb)) throw new DiagramError(line, `${closed(nb)} ${e.node} has no output ${e.port}`);
       const p = { id: e.port };
       nb.outputs.push(p);
       return p;
     }
     if (nb.outputs.length === 1) return nb.outputs[0];
     if (nb.outputs.length > 1) throw new DiagramError(line, `${e.node} has several outputs; say which one (${e.node}.${nb.outputs[0].id})`);
-    if (nb.isBarrier) throw new DiagramError(line, `barrier ${e.node} has no outputs`);
+    if (closed(nb)) throw new DiagramError(line, `${closed(nb)} ${e.node} has no outputs`);
     const p = { id: fresh(nb, 'out') };
     nb.outputs.push(p);
     return p;
@@ -377,14 +442,14 @@ export function parseDiagram(text: string): ParsedDiagram {
       const inp = nb.inputs.find((q) => q.id === e.port);
       if (inp) return inp;
       if (nb.outputs.some((q) => q.id === e.port)) throw new DiagramError(line, `${e.node}.${e.port} is an output; a wire can't end there`);
-      if (nb.isBarrier) throw new DiagramError(line, `barrier ${e.node} has no input ${e.port}`);
+      if (closed(nb)) throw new DiagramError(line, `${closed(nb)} ${e.node} has no input ${e.port}`);
       const p = { id: e.port };
       nb.inputs.push(p);
       return p;
     }
     const free = nb.inputs.find((q) => !connected.has(key(nb.id, q.id)));
     if (free) return free;
-    if (nb.isBarrier) throw new DiagramError(line, `barrier ${e.node} has no free input left; name one`);
+    if (closed(nb)) throw new DiagramError(line, `${closed(nb)} ${e.node} has no free input left; name one`);
     const p = { id: fresh(nb, 'in') };
     nb.inputs.push(p);
     return p;
@@ -416,7 +481,7 @@ export function parseDiagram(text: string): ParsedDiagram {
     for (const e of st.chain.flat()) {
       if (e.label === undefined) continue;
       const nb = node(e.node, st.line);
-      if (nb.isBarrier) throw new DiagramError(st.line, `label barrier ${e.node} in its declaration`);
+      if (closed(nb)) throw new DiagramError(st.line, `label ${closed(nb)} ${e.node} in its declaration`);
       if (nb.labelLine !== undefined && nb.label !== e.label)
         throw new DiagramError(st.line, `${e.node} already has the label "${nb.label}" (line ${nb.labelLine})`);
       nb.label = e.label;
@@ -488,6 +553,7 @@ export function parseDiagram(text: string): ParsedDiagram {
         const w = nb.wireLabel;
         return wireLabel(nb.id, w.text, w.end, { kind: (w.end === 'source' ? nb.outputs : nb.inputs)[0].kind, pin: w.pin });
       }
+      if (nb.symbol) return symbolNode(nb.id, { inputs: nb.inputs, outputs: nb.outputs, links: nb.symbol.links, label: nb.label || undefined });
       if (!nb.barrier) return textNode(nb.id, nb.label, { inputs: nb.inputs, outputs: nb.outputs });
       const b = nb.barrier;
       const cols = b.columns.map((c, i) => `c${i}`);

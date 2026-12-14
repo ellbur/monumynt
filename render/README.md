@@ -74,6 +74,19 @@ Any node can be pinned like this (`pin: 'top' | 'bottom'` in the model). Every t
 - `nocut`: never cut automatically.
 - `weight 3`: pull this wire straighter.
 
+**Symbols.** A node drawn as the wires inside it rather than as a box, with its name in italics beside it for readers who don't know the symbol. Four are ready-made (`id kind`, then an optional label: none shows the kind's name, `""` hides it):
+```
+j join            # inputs outer, inner (flows) merge into out
+c commute         # inputs outer, inner cross over: outputs inner', outer'
+u uncollect       # input in splits into flow and el
+k collect "sum"   # inputs flow and el merge into out; labelled "sum"
+```
+Any node can be drawn this way by listing its links (`input -> output`) in braces after its ports:
+```
+s "swap" (a b c) -> (x y z) { a -> z, b -> x, c -> y }
+```
+Two links into one output merge, two out of one input split, and links in a different order top and bottom cross. A link's top half has its input's colour and its bottom half its output's, so in an uncollect a value visibly turns into a flow. Like barriers, symbols have exactly the ports they declare.
+
 **Barriers.** A block with one column per line. An input and an output on one line pass straight through:
 ```
 barrier j "all" {

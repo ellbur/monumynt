@@ -68,6 +68,80 @@ function portDots(pl: PlacedNode) {
 }
 
 // ---------------------------------------------------------------------------
+// Symbol node
+// ---------------------------------------------------------------------------
+
+export interface SymbolNodeOptions {
+  inputs: PortSpec[];
+  outputs: PortSpec[];
+  /**
+   * How wires move through the node: [input, output] pairs. Two links into
+   * one output merge (join); two out of one input split (uncollect); links
+   * whose order differs top to bottom cross (commute).
+   */
+  links: Array<[string, string]>;
+  /** Shown in italics beside the symbol, for readers who don't know it. */
+  label?: string;
+  className?: string;
+}
+
+const SYMBOL_PORT_SPACING = 20;
+
+/**
+ * A node drawn as the wires inside it rather than as a box. Each link is an
+ * S-curve from its input to its output; its top half takes the input's
+ * kind (colour) and its bottom half the output's, so a value can be seen
+ * turning into a flow (uncollect) or a flow ending in a value (collect).
+ */
+export function symbolNode(id: string, opts: SymbolNodeOptions): FixedNode<string> {
+  const ins = opts.inputs.map(parsePort);
+  const outs = opts.outputs.map(parsePort);
+  const symW = Math.max(28, Math.max(ins.length, outs.length) * SYMBOL_PORT_SPACING + 8);
+  const labelW = opts.label ? opts.label.length * 6.6 + 8 : 0;
+  const height = 34;
+  const spread = (k: number, i: number) => (symW * (i + 0.5)) / k;
+  for (const [a, b] of opts.links) {
+    if (!ins.some((p) => p.id === a)) throw new Error(`symbol ${id}: link from unknown input ${a}`);
+    if (!outs.some((p) => p.id === b)) throw new Error(`symbol ${id}: link to unknown output ${b}`);
+  }
+  return {
+    type: 'fixed',
+    id,
+    width: symW + labelW,
+    height,
+    inputs: ins.map((p, i) => ({ id: p.id, kind: p.kind, x: spread(ins.length, i) })),
+    outputs: outs.map((p, i) => ({ id: p.id, kind: p.kind, x: spread(outs.length, i) })),
+    render: (pl: PlacedNode) => {
+      const yT = pl.y, yB = pl.y + pl.height, yM = (yT + yB) / 2;
+      const halves = opts.links
+        .map(([a, b]) => {
+          const pi = pl.inputs.find((q) => q.id === a)!, po = pl.outputs.find((q) => q.id === b)!;
+          // The cubic (x1,yT) (x1,yM) (x2,yM) (x2,yB), split at its middle.
+          const x1 = pi.x, x2 = po.x, xm = (x1 + x2) / 2;
+          const q1 = (yT + yM) / 2, q3 = (yM + yB) / 2;
+          const top = `M${n(x1)},${n(yT)} C${n(x1)},${n(q1)} ${n((x1 + xm) / 2)},${n(yM)} ${n(xm)},${n(yM)}`;
+          const bot = `M${n(xm)},${n(yM)} C${n((xm + x2) / 2)},${n(yM)} ${n(x2)},${n(q3)} ${n(x2)},${n(yB)}`;
+          return [
+            { kind: pi.kind, d: top },
+            { kind: po.kind, d: bot },
+          ];
+        })
+        .flat()
+        // thin wires underneath, thick (flow) wires on top
+        .sort((p, q) => (p.kind === 'flow' ? 1 : 0) - (q.kind === 'flow' ? 1 : 0));
+      return (
+        `<g class="node symbol${opts.className ? ' ' + esc(opts.className) : ''}" data-node="${esc(id)}">` +
+        `<rect class="symbol-bg" x="${n(pl.x - 3)}" y="${n(yT)}" width="${n(symW + 6)}" height="${n(pl.height)}" rx="6"/>` +
+        halves.map((h) => `<g class="wire${cls(h.kind)}"><path d="${h.d}"/></g>`).join('') +
+        (opts.label ? `<text class="symbol-label" x="${n(pl.x + symW + 6)}" y="${n(yM)}">${esc(opts.label)}</text>` : '') +
+        portDots(pl) +
+        `</g>`
+      );
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Wire-end label
 // ---------------------------------------------------------------------------
 
@@ -212,6 +286,8 @@ export const STYLESHEET = `
 .mn-svg .barrier-bar { fill: #333; }
 .mn-svg .barrier.alternative .barrier-bar { fill: #7a4fb0; }
 .mn-svg .wire-label-text { font-size: 13px; fill: #444; text-anchor: middle; dominant-baseline: central; }
+.mn-svg .symbol-bg { fill: #efefea; }
+.mn-svg .symbol-label { font-size: 11px; fill: #666; text-anchor: start; dominant-baseline: central; font-style: italic; }
 .mn-svg .barrier-label { font-size: 11px; fill: #666; text-anchor: end; dominant-baseline: central; font-style: italic; }
 .mn-svg .barrier .port { fill: #fff; stroke: #333; stroke-width: 1; }
 .mn-svg .wire path { fill: none; stroke: #555; stroke-width: 1.6; }

@@ -49,10 +49,11 @@ A flow wire represents the enclosing control context that a value belongs to —
 
 ```diagram wire-sides
 risky "might fail" -> (err:flow val)
-open "uncollect list" -> (lf:flow el)
+open uncollect "uncollect list"
+"list" -> open
 risky.err -> "error flow"
 risky.val -> "value"
-open.lf -> "list flow"
+open.flow -> "list flow"
 open.el -> "element"
 ```
 
@@ -84,15 +85,15 @@ list flow   A case   A value         list flow   A value   A case
 ```
 
 ```diagram case-on-left
-u "uncollect list" -> (f:flow e)
+u uncollect "uncollect list"
 split "case split" (x) -> (ac:case av)
 "list" -> u
-u.e -> split
+u.el -> split
 barrier stop "stop at A" {
   f:flow -> f2:flow
   c:case ->
 }
-u.f -> stop.f
+u.flow -> stop.f
 split.ac -> stop.c
 stop.f2 -> "list flow"
 split.av -> "A value (dangles)"
@@ -101,16 +102,16 @@ split.av -> "A value (dangles)"
 ![diagram case-on-left](diagrams/case-on-left.svg)
 
 ```diagram case-on-right
-u "uncollect list" -> (f:flow e)
+u uncollect "uncollect list"
 split "case split" (x) -> (av ac:case)
 "list" -> u
-u.e -> split
+u.el -> split
 barrier stop "stop at A" {
   f:flow -> f2:flow
   v -> v2
   c:case ->
 }
-u.f -> stop.f
+u.flow -> stop.f
 split.av -> stop.v
 split.ac -> stop.c
 stop.f2 -> "flow"
@@ -247,12 +248,12 @@ Instead of passing a callback to `map`, you **uncollect** a list into a list flo
 ```
 
 ```diagram uncollect-collect
-u "uncollect" (list) -> (flow:flow element)
-c "collect" (flow:flow item) -> (list)
+u uncollect
+k collect
 "list" -> u
-u.element -> double "× 2" -> c.item
-u.flow -> c.flow
-c -> "doubled list"
+u.el -> double "× 2" -> k.el
+u.flow -> k.flow
+k -> "doubled list"
 ```
 
 ![diagram uncollect-collect](diagrams/uncollect-collect.svg)

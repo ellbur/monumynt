@@ -29,10 +29,10 @@ The four basic ("natural") flow operations are:
 ```
 
 ```diagram join
-join "join" (outer:flow inner:flow) -> (f:flow)
-"outer flow" -> join.outer
-"inner flow" -> join.inner
-join -> "combined flow"
+j join
+"outer flow" -> j.outer
+"inner flow" -> j.inner
+j -> "combined flow"
 "value" -> "value"
 ```
 
@@ -57,11 +57,11 @@ Join works in two ways:
 ```
 
 ```diagram commute
-commute "commute" (inL:flow inO:flow) -> (outO:flow outL:flow)
-"list flow" -> commute.inL
-"option flow" -> commute.inO
-commute.outO -> "option flow"
-commute.outL -> "list flow"
+c commute
+"list flow" -> c.outer
+"option flow" -> c.inner
+c.inner' -> "option flow"
+c.outer' -> "list flow"
 "value" -> "value"
 ```
 
