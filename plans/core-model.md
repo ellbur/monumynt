@@ -47,6 +47,18 @@ A flow wire represents the enclosing control context that a value belongs to —
       │          │                    │         │
 ```
 
+```diagram wire-sides
+risky "might fail" -> (err:flow val)
+open "uncollect list" -> (lf:flow el)
+risky.err -> ef "error flow"
+risky.val -> v "value"
+open.lf -> lf "list flow"
+open.el -> e "element"
+order ef < v < lf < e
+```
+
+![diagram wire-sides](diagrams/wire-sides.svg)
+
 Two examples show the range of what a flow wire can represent:
 
 - **An error flow.** A computation that might fail produces a value wire on the right and an error flow wire on the left. Here the two wires are *complementary*: the value exists whenever there is no error, and the flow wire represents the possible error state.
@@ -71,6 +83,40 @@ list flow   A case   A value         list flow   A value   A case
     └──────────┘        │                └──────────┼────────┘
                  (dangles off!)                 (caught between them)
 ```
+
+```diagram case-on-left
+u "uncollect list" -> (f:flow e)
+split "case split" (x) -> (ac:case av)
+u.e -> split
+barrier stop "stop at A" {
+  f:flow -> f2:flow
+  c:case ->
+}
+u.f -> stop.f
+split.ac -> stop.c
+stop.f2 -> rest "list flow"
+split.av -> dangle "A value (dangles)"
+```
+
+![diagram case-on-left](diagrams/case-on-left.svg)
+
+```diagram case-on-right
+u "uncollect list" -> (f:flow e)
+split "case split" (x) -> (av ac:case)
+u.e -> split
+barrier stop "stop at A" {
+  f:flow -> f2:flow
+  v -> v2
+  c:case ->
+}
+u.f -> stop.f
+split.av -> stop.v
+split.ac -> stop.c
+stop.f2 -> rest "flow"
+stop.v2 -> caught "A value (caught)"
+```
+
+![diagram case-on-right](diagrams/case-on-right.svg)
 
 With the case wire on the right, the `A` value is **sandwiched** between the list flow and the `A` case wire. When those two control wires meet, the `A` value is naturally caught between them and moved out of the list — instead of dangling off to the side as if the list had never stopped.
 
@@ -100,6 +146,33 @@ Three async `(flow, value)` pairs enter the barrier. Coming out, the three flow 
   f   v1         v2         v3
 ```
 
+```diagram product-barrier
+a1 "async 1" -> (f:flow v)
+a2 "async 2" -> (f:flow v)
+a3 "async 3" -> (f:flow v)
+barrier all "all" {
+  f1:flow -> f:flow
+  v1 -> w1
+  f2:flow ->
+  v2 -> w2
+  f3:flow ->
+  v3 -> w3
+}
+a1.f -> all.f1
+a1.v -> all.v1
+a2.f -> all.f2
+a2.v -> all.v2
+a3.f -> all.f3
+a3.v -> all.v3
+all.f -> f "f"
+all.w1 -> v1 "v1"
+all.w2 -> v2 "v2"
+all.w3 -> v3 "v3"
+order f < v1 < v2 < v3
+```
+
+![diagram product-barrier](diagrams/product-barrier.svg)
+
 All three values now sit to the right of the single combined flow `f` — meaning all three have arrived together, with no tuple created or unpacked.
 
 ### Alternative barrier (like `Promise.race`)
@@ -113,6 +186,39 @@ The same three async `(flow, value)` pairs enter an alternative barrier. Coming 
   │   │  │       │  │       │  │
   f   v1 c1      v2 c2      v3 c3
 ```
+
+```diagram alternative-barrier
+a1 "async 1" -> (f:flow v)
+a2 "async 2" -> (f:flow v)
+a3 "async 3" -> (f:flow v)
+barrier race "race" {
+  f1:flow -> f:flow
+  v1 -> w1
+  -> c1:case
+  f2:flow ->
+  v2 -> w2
+  -> c2:case
+  f3:flow ->
+  v3 -> w3
+  -> c3:case
+}
+a1.f -> race.f1
+a1.v -> race.v1
+a2.f -> race.f2
+a2.v -> race.v2
+a3.f -> race.f3
+a3.v -> race.v3
+race.f -> f "f"
+race.w1 -> v1 "v1"
+race.c1 -> c1 "c1"
+race.w2 -> v2 "v2"
+race.c2 -> c2 "c2"
+race.w3 -> v3 "v3"
+race.c3 -> c3 "c3"
+order f < v1 < c1 < v2 < c2 < v3 < c3
+```
+
+![diagram alternative-barrier](diagrams/alternative-barrier.svg)
 
 Each contender's value wire still lines up directly with the wire that entered, and its case wire says when that contender won — no tagged union required.
 
@@ -146,6 +252,18 @@ Instead of passing a callback to `map`, you **uncollect** a list into a list flo
           │
       doubled list
 ```
+
+```diagram uncollect-collect
+xs "list"
+u "uncollect" (list) -> (flow:flow element)
+c "collect" (flow:flow item) -> (list)
+xs -> u
+u.element -> double "× 2" -> c.item
+u.flow -> c.flow
+c -> out "doubled list"
+```
+
+![diagram uncollect-collect](diagrams/uncollect-collect.svg)
 
 There is no loop body block and no lambda parameter. Between `uncollect` and `collect`, the value wire simply stands for "each element of this list flow."
 

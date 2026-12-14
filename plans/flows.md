@@ -28,6 +28,21 @@ The four basic ("natural") flow operations are:
     combined      value
 ```
 
+```diagram join
+outer "outer flow" -> (f:flow)
+inner "inner flow" -> (f:flow)
+value "value"
+join "join" (outer:flow inner:flow) -> (f:flow)
+outer -> join.outer
+inner -> join.inner
+join -> combined "combined flow"
+value -> v "value"
+order outer < inner < value
+order combined < v
+```
+
+![diagram join](diagrams/join.svg)
+
 Join works in two ways:
 
 - **Same flow kind:** flattening a nested list (`flatMap`), or sequencing two I/O flows into one.
@@ -45,6 +60,22 @@ Join works in two ways:
     ┌───┴────┐       │
   option   list    value
 ```
+
+```diagram commute
+list "list flow" -> (f:flow)
+option "option flow" -> (f:flow)
+value "value"
+commute "commute" (inL:flow inO:flow) -> (outO:flow outL:flow)
+list -> commute.inL
+option -> commute.inO
+commute.outO -> o "option flow"
+commute.outL -> l "list flow"
+value -> v "value"
+order list < option < value
+order o < l < v
+```
+
+![diagram commute](diagrams/commute.svg)
 
 Notice the contrast with join on the exact same pair of flows (`list` with a nested `option`):
 

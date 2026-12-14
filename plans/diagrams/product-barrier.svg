@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="mn-svg" width="348.3" height="158" viewBox="0 0 348.3 158"><style>
+.mn-svg { font-family: ui-monospace, Menlo, Consolas, monospace; }
+.mn-svg .background { fill: #fbfbfa; }
+.mn-svg .node-box { fill: #fff; stroke: #333; stroke-width: 1.2; }
+.mn-svg .source .node-box { fill: #f2f6fb; }
+.mn-svg .sink .node-box { fill: #f6f2fb; }
+.mn-svg .flowop .node-box { fill: #eaf5f1; }
+.mn-svg .node-label { font-size: 13px; fill: #222; text-anchor: middle; dominant-baseline: central; }
+.mn-svg .port { fill: #555; }
+.mn-svg .port.kind-flow { fill: #1f7a68; }
+.mn-svg .port.kind-case { fill: #7a4fb0; }
+.mn-svg .barrier-bar { fill: #333; }
+.mn-svg .barrier.alternative .barrier-bar { fill: #7a4fb0; }
+.mn-svg .barrier-label { font-size: 11px; fill: #666; text-anchor: end; dominant-baseline: central; font-style: italic; }
+.mn-svg .barrier .port { fill: #fff; stroke: #333; stroke-width: 1; }
+.mn-svg .wire path { fill: none; stroke: #555; stroke-width: 1.6; }
+.mn-svg .wire .junction { fill: #555; }
+.mn-svg .wire.kind-flow path { stroke: #1f7a68; stroke-width: 3.2; }
+.mn-svg .wire.kind-flow .junction { fill: #1f7a68; r: 4; }
+.mn-svg .wire.kind-case path { stroke: #7a4fb0; stroke-width: 2.4; }
+.mn-svg .wire.kind-case .junction { fill: #7a4fb0; }
+.mn-svg .cut-stub rect { fill: #fff; stroke: #555; stroke-width: 1.4; stroke-dasharray: 3 2; }
+.mn-svg .cut-stub text { font-size: 11px; fill: #444; text-anchor: middle; dominant-baseline: central; }
+.mn-svg .cut-stub.kind-flow rect { stroke: #1f7a68; stroke-width: 2; }
+.mn-svg .cut-stub.kind-flow text { fill: #1f7a68; }
+.mn-svg .cut-stub.kind-case rect { stroke: #7a4fb0; }
+.mn-svg .cut-stub.kind-case text { fill: #7a4fb0; }
+.mn-svg .thread path { fill: none; stroke: #d9822b; stroke-width: 2; stroke-dasharray: 2 4; stroke-linecap: round; }
+.mn-svg .thread .thread-end { fill: #d9822b; }
+.mn-svg .thread-label-bg { fill: #fff4e8; stroke: #d9822b; stroke-width: 1; }
+.mn-svg .thread-label { font-size: 11px; fill: #a35a12; text-anchor: middle; dominant-baseline: central; }
+</style><defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#555"/></marker></defs><rect class="background" width="100%" height="100%"/><g class="wires"><g class="wire kind-flow" data-wire="wire:a1.f" data-source="a1" data-sinks="all"><path d="M40,48 L40,76"/></g><g class="wire" data-wire="wire:a1.v" data-source="a1" data-sinks="all"><path d="M79.3,48 L79.3,55 Q79.3,62 86.3,62 L101,62 Q108,62 108,69 L108,76"/></g><g class="wire kind-flow" data-wire="wire:a2.f" data-source="a2" data-sinks="all"><path d="M146.6,48 L146.6,76"/></g><g class="wire" data-wire="wire:a2.v" data-source="a2" data-sinks="all"><path d="M185.9,48 L185.9,76"/></g><g class="wire kind-flow" data-wire="wire:a3.f" data-source="a3" data-sinks="all"><path d="M253.2,48 L253.2,76"/></g><g class="wire" data-wire="wire:a3.v" data-source="a3" data-sinks="all"><path d="M292.5,48 L292.5,76"/></g><g class="wire kind-flow" data-wire="wire:all.f" data-source="all" data-sinks="f"><path d="M40,82 L40,110"/></g><g class="wire" data-wire="wire:all.w1" data-source="all" data-sinks="v1"><path d="M108,82 L108,110"/></g><g class="wire" data-wire="wire:all.w2" data-source="all" data-sinks="v2"><path d="M185.9,82 L185.9,110"/></g><g class="wire" data-wire="wire:all.w3" data-source="all" data-sinks="v3"><path d="M292.5,82 L292.5,110"/></g></g><g class="nodes"><g class="node text-node" data-node="a1"><rect class="node-box" x="20.4" y="20" width="78.6" height="28" rx="5"/><text class="node-label" x="59.7" y="34">async 1</text><circle class="port kind-flow" data-port="f" cx="40" cy="48" r="2.5"/><circle class="port" data-port="v" cx="79.3" cy="48" r="2.5"/></g><g class="node text-node" data-node="a2"><rect class="node-box" x="127" y="20" width="78.6" height="28" rx="5"/><text class="node-label" x="166.3" y="34">async 2</text><circle class="port kind-flow" data-port="f" cx="146.6" cy="48" r="2.5"/><circle class="port" data-port="v" cx="185.9" cy="48" r="2.5"/></g><g class="node text-node" data-node="a3"><rect class="node-box" x="233.6" y="20" width="78.6" height="28" rx="5"/><text class="node-label" x="272.9" y="34">async 3</text><circle class="port kind-flow" data-port="f" cx="253.2" cy="48" r="2.5"/><circle class="port" data-port="v" cx="292.5" cy="48" r="2.5"/></g><g class="node barrier" data-node="all"><rect class="barrier-bar" x="30" y="76" width="272.5" height="6" rx="3"/><text class="barrier-label" x="328.3" y="79">all</text><circle class="port kind-flow" data-port="f1" cx="40" cy="76" r="2.5"/><circle class="port" data-port="v1" cx="108" cy="76" r="2.5"/><circle class="port kind-flow" data-port="f2" cx="146.6" cy="76" r="2.5"/><circle class="port" data-port="v2" cx="185.9" cy="76" r="2.5"/><circle class="port kind-flow" data-port="f3" cx="253.2" cy="76" r="2.5"/><circle class="port" data-port="v3" cx="292.5" cy="76" r="2.5"/><circle class="port kind-flow" data-port="f" cx="40" cy="82" r="2.5"/><circle class="port" data-port="w1" cx="108" cy="82" r="2.5"/><circle class="port" data-port="w2" cx="185.9" cy="82" r="2.5"/><circle class="port" data-port="w3" cx="292.5" cy="82" r="2.5"/></g><g class="node text-node" data-node="f"><rect class="node-box" x="20" y="110" width="40" height="28" rx="5"/><text class="node-label" x="40" y="124">f</text><circle class="port" data-port="in" cx="40" cy="110" r="2.5"/></g><g class="node text-node" data-node="v1"><rect class="node-box" x="88" y="110" width="40" height="28" rx="5"/><text class="node-label" x="108" y="124">v1</text><circle class="port" data-port="in" cx="108" cy="110" r="2.5"/></g><g class="node text-node" data-node="v2"><rect class="node-box" x="165.9" y="110" width="40" height="28" rx="5"/><text class="node-label" x="185.9" y="124">v2</text><circle class="port" data-port="in" cx="185.9" cy="110" r="2.5"/></g><g class="node text-node" data-node="v3"><rect class="node-box" x="272.5" y="110" width="40" height="28" rx="5"/><text class="node-label" x="292.5" y="124">v3</text><circle class="port" data-port="in" cx="292.5" cy="110" r="2.5"/></g></g><g class="threads"></g></svg>

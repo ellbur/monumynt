@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="mn-svg" width="272" height="214" viewBox="0 0 272 214"><style>
+.mn-svg { font-family: ui-monospace, Menlo, Consolas, monospace; }
+.mn-svg .background { fill: #fbfbfa; }
+.mn-svg .node-box { fill: #fff; stroke: #333; stroke-width: 1.2; }
+.mn-svg .source .node-box { fill: #f2f6fb; }
+.mn-svg .sink .node-box { fill: #f6f2fb; }
+.mn-svg .flowop .node-box { fill: #eaf5f1; }
+.mn-svg .node-label { font-size: 13px; fill: #222; text-anchor: middle; dominant-baseline: central; }
+.mn-svg .port { fill: #555; }
+.mn-svg .port.kind-flow { fill: #1f7a68; }
+.mn-svg .port.kind-case { fill: #7a4fb0; }
+.mn-svg .barrier-bar { fill: #333; }
+.mn-svg .barrier.alternative .barrier-bar { fill: #7a4fb0; }
+.mn-svg .barrier-label { font-size: 11px; fill: #666; text-anchor: end; dominant-baseline: central; font-style: italic; }
+.mn-svg .barrier .port { fill: #fff; stroke: #333; stroke-width: 1; }
+.mn-svg .wire path { fill: none; stroke: #555; stroke-width: 1.6; }
+.mn-svg .wire .junction { fill: #555; }
+.mn-svg .wire.kind-flow path { stroke: #1f7a68; stroke-width: 3.2; }
+.mn-svg .wire.kind-flow .junction { fill: #1f7a68; r: 4; }
+.mn-svg .wire.kind-case path { stroke: #7a4fb0; stroke-width: 2.4; }
+.mn-svg .wire.kind-case .junction { fill: #7a4fb0; }
+.mn-svg .cut-stub rect { fill: #fff; stroke: #555; stroke-width: 1.4; stroke-dasharray: 3 2; }
+.mn-svg .cut-stub text { font-size: 11px; fill: #444; text-anchor: middle; dominant-baseline: central; }
+.mn-svg .cut-stub.kind-flow rect { stroke: #1f7a68; stroke-width: 2; }
+.mn-svg .cut-stub.kind-flow text { fill: #1f7a68; }
+.mn-svg .cut-stub.kind-case rect { stroke: #7a4fb0; }
+.mn-svg .cut-stub.kind-case text { fill: #7a4fb0; }
+.mn-svg .thread path { fill: none; stroke: #d9822b; stroke-width: 2; stroke-dasharray: 2 4; stroke-linecap: round; }
+.mn-svg .thread .thread-end { fill: #d9822b; }
+.mn-svg .thread-label-bg { fill: #fff4e8; stroke: #d9822b; stroke-width: 1; }
+.mn-svg .thread-label { font-size: 11px; fill: #a35a12; text-anchor: middle; dominant-baseline: central; }
+</style><defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#555"/></marker></defs><rect class="background" width="100%" height="100%"/><g class="wires"><g class="wire" data-wire="wire:u.e" data-source="u" data-sinks="split"><path d="M119.9,48 L120.3,76"/></g><g class="wire kind-flow" data-wire="wire:u.f" data-source="u" data-sinks="stop"><path d="M53.3,48 L53.3,132"/></g><g class="wire" data-wire="wire:split.av" data-source="split" data-sinks="stop"><path d="M94.8,104 L94.8,132"/></g><g class="wire kind-case" data-wire="wire:split.ac" data-source="split" data-sinks="stop"><path d="M145.8,104 L145.8,132"/></g><g class="wire kind-flow" data-wire="wire:stop.f2" data-source="stop" data-sinks="rest"><path d="M53.3,138 L53.3,149.2 Q53.3,152 50.5,152 L50.5,152 Q47.6,152 47.6,154.9 L47.6,166"/></g><g class="wire" data-wire="wire:stop.v2" data-source="stop" data-sinks="caught"><path d="M94.8,138 L94.8,145 Q94.8,152 101.8,152 L170.6,152 Q177.6,152 177.6,159 L177.6,166"/></g></g><g class="nodes"><g class="node text-node" data-node="u"><rect class="node-box" x="20" y="20" width="133.2" height="28" rx="5"/><text class="node-label" x="86.6" y="34">uncollect list</text><circle class="port kind-flow" data-port="f" cx="53.3" cy="48" r="2.5"/><circle class="port" data-port="e" cx="119.9" cy="48" r="2.5"/></g><g class="node text-node" data-node="split"><rect class="node-box" x="69.3" y="76" width="102" height="28" rx="5"/><text class="node-label" x="120.3" y="90">case split</text><circle class="port" data-port="x" cx="120.3" cy="76" r="2.5"/><circle class="port" data-port="av" cx="94.8" cy="104" r="2.5"/><circle class="port kind-case" data-port="ac" cx="145.8" cy="104" r="2.5"/></g><g class="node barrier" data-node="stop"><rect class="barrier-bar" x="43.3" y="132" width="112.5" height="6" rx="3"/><text class="barrier-label" x="221.2" y="135">stop at A</text><circle class="port kind-flow" data-port="f" cx="53.3" cy="132" r="2.5"/><circle class="port" data-port="v" cx="94.8" cy="132" r="2.5"/><circle class="port kind-case" data-port="c" cx="145.8" cy="132" r="2.5"/><circle class="port kind-flow" data-port="f2" cx="53.3" cy="138" r="2.5"/><circle class="port" data-port="v2" cx="94.8" cy="138" r="2.5"/></g><g class="node text-node" data-node="rest"><rect class="node-box" x="20" y="166" width="55.2" height="28" rx="5"/><text class="node-label" x="47.6" y="180">flow</text><circle class="port" data-port="in" cx="47.6" cy="166" r="2.5"/></g><g class="node text-node" data-node="caught"><rect class="node-box" x="103.2" y="166" width="148.8" height="28" rx="5"/><text class="node-label" x="177.6" y="180">A value (caught)</text><circle class="port" data-port="in" cx="177.6" cy="166" r="2.5"/></g></g><g class="threads"></g></svg>
