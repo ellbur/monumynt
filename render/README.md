@@ -9,6 +9,7 @@ npm install
 npm run dev        # gallery of test diagrams at http://localhost:5173 (click wires/nodes)
 npm run check      # invariant checks over the examples + 30 seeded random graphs
 npx tsx scripts/compare-cuts.ts [-v]  # automatic-cut modes compared on finished geometry
+npx tsx scripts/compare-ordering.ts   # ordering variants compared on finished geometry
 npm run gallery    # writes out/<example>.svg and out/index.html (Node, no browser)
 node scripts/shoot.cjs [prefix]   # screenshots out/*.svg to out/png (uses the preinstalled Playwright)
 ```
@@ -29,12 +30,12 @@ node scripts/shoot.cjs [prefix]   # screenshots out/*.svg to out/png (uses the p
 
 1. **Levels.** Each node gets a level (row). Every wire goes down at least one level, and wires are kept short; a wire with several sinks costs only as much as its deepest sink, because it is one trunk. This is a small linear program (`src/layout/levels.ts`).
 2. **Conflicts push nodes down.** Ordering constraints are turned into "A left of B" pairs on each level. If one level's pairs form a cycle, two of the nodes involved can't share that level. One gets pushed down a level and the levels are solved again. Orders are never broken to make things fit. (A cycle that involves only wires, where no node can move, is the one case where a constraint is dropped, with a warning.)
-3. **Order within each level.** The usual layer-by-layer sweeps that pull each node toward what it connects to. The difference is that every reordering is a *constrained* sort, so the constraints can't be violated even temporarily. Barrier columns are reordered the same way. Several starting orders are tried and the one with the fewest crossings wins, then neighbouring swaps clean up (`order.ts`).
+3. **Order within each level.** The usual layer-by-layer sweeps that pull each node toward what it connects to. The difference is that every reordering is a *constrained* sort, so the constraints can't be violated even temporarily. Barrier columns are reordered the same way. Several starting orders are tried and the one with the fewest crossings wins, then neighbouring swaps clean up, and *sifting* moves each element to its best allowed position in its level (`order.ts`). Measured (`scripts/compare-ordering.ts`): sifting cuts drawn crossings by about 5% for about 3× the ordering time; 8× more random starts buys only about 2.5%, so the sweeps are not badly stuck.
 4. **Horizontal positions.** A second linear program keeps the order and minimum gaps, and lets barriers stretch. It makes wires as vertical as possible, weighting long trunks most so they run straight. A small pass afterwards removes tiny jogs and stops different wires running almost on top of each other (`xcoord.ts`).
 5. **Automatic cuts** (between 3 and 4) — see above. Three ways to carry a cut out, by how much is redone:
-   - `incremental` (default): a long wire is already a chain of trunk points, so the cut stretch's points are deleted and the stubs slotted in next to their ports, followed by a local swap tidy. Levels and the rest of the order stay put.
+   - `incremental`: a long wire is already a chain of trunk points, so the cut stretch's points are deleted and the stubs slotted in next to their ports, followed by a local swap tidy. Levels and the rest of the order stay put.
    - `resweep`: the same, then the ordering sweeps re-run from the current order; levels kept.
-   - `relayout`: the same choices, then the whole layout from scratch as if hand-marked.
+   - `relayout` (default): the same choices, then the whole layout from scratch as if hand-marked.
 
    Measured on 57 graphs (`scripts/compare-cuts.ts`, crossings counted on the finished drawing), total crossings: no cuts 4578, incremental 2954, resweep 2795, relayout 2510. Relayout also uses the least wire length, and wins on 27 of the 36 graphs that got cuts, at about 1.5× the time. Most of its advantage comes from re-solving levels: a cut wire's ends stop pulling together, but incremental keeps nodes where those wires put them, so drawings come out wider. Caveat: the cut graphs were all random, since none of the hand-made examples has enough crossings to trigger a cut.
 6. **Routing.** Between each pair of levels is a *channel*. A wire that has to move sideways gets a horizontal track there, and each channel is only as tall as its tracks need. That is how routing room is made, instead of inserting synthetic levels. Tracks are stacked in the order that causes the fewest crossings (`route.ts`). Wires come out as polylines plus junction points. The SVG renderer rounds the corners.
@@ -57,7 +58,7 @@ scripts/                check.ts (invariants), build-gallery.ts, shoot.cjs
 
 ## Known gaps / next steps
 
-- Back edges route up the outside of the diagram unless also marked `cut`; long horizontal runs to the side cross everything in their channel.
+- Back edges route up the outside of the diagram unless also marked `cut`; long horizontal runs to the side cross everything in their channel. On random graphs they cause most of the crossings the ordering step doesn't see (623 of about 780).
 - Cuts are hand-marked only; choosing them automatically (scoring awkward wires and cutting the worst) is not done yet.
 - Threads route around their own endpoint nodes and nodes directly in the way, but not around everything. Labels sit on the side run.
 - Dense graphs (see the random ones) get long full-width horizontal runs. A wire with sinks far apart is still one trunk; splitting a trunk earlier would sometimes be better.

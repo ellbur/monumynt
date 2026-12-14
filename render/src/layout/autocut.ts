@@ -37,7 +37,7 @@ export interface AutoCutOptions {
 }
 
 export const defaultAutoCut: AutoCutOptions = {
-  mode: 'incremental',
+  mode: 'relayout',
   minSpan: 3,
   threshold: 3,
   lengthWeight: 0.1,

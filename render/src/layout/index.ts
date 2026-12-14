@@ -11,7 +11,7 @@
 import type { Graph, LayoutResult } from '../model.js';
 import { applyCut, chooseCut, defaultAutoCut, type AutoCutOptions } from './autocut.js';
 import { assignLevels } from './levels.js';
-import { orderLevels, resweep } from './order.js';
+import { defaultOrderOptions, orderLevels, resweep, type OrderOptions } from './order.js';
 import { route, type RouteOptions } from './route.js';
 import { buildStructure, edgeKey } from './structure.js';
 import { assignX, type XOptions } from './xcoord.js';
@@ -20,6 +20,7 @@ export type LayoutOptions = XOptions &
   RouteOptions & {
     /** Automatic cuts; false turns them off. */
     autoCut: false | Partial<AutoCutOptions>;
+    ordering: Partial<OrderOptions>;
   };
 
 export const defaultLayoutOptions: LayoutOptions = {
@@ -34,13 +35,14 @@ export const defaultLayoutOptions: LayoutOptions = {
   margin: 20,
   labelCharWidth: 6.6,
   autoCut: {},
+  ordering: {},
 };
 
 export function layout<R>(graph: Graph<R>, options: Partial<LayoutOptions> = {}): LayoutResult {
   const o = { ...defaultLayoutOptions, ...options };
   const s = buildStructure(graph, o);
   const lg = assignLevels(s, graph.constraints ?? []);
-  const ord = orderLevels(s, lg);
+  const ord = orderLevels(s, lg, { ...defaultOrderOptions, ...o.ordering });
 
   const autoCuts: LayoutResult['autoCuts'] = [];
   if (o.autoCut !== false) {

@@ -103,7 +103,19 @@ export function resweep<R>(s: Structure<R>, lg: LevelGraph, ord: Ordering) {
   ord.crossings = sweepAndRefine(ctx, ord, lg, linksAbove, linksBelow, columnPairs(s, lg, false));
 }
 
-export function orderLevels<R>(s: Structure<R>, lg: LevelGraph): Ordering {
+export interface OrderOptions {
+  /** Number of starting orders tried (input order, reversed, then seeded shuffles). */
+  starts: number;
+  /** Refine by sifting (each element tried at every allowed position) as well as adjacent swaps. */
+  sifting: boolean;
+}
+
+export const defaultOrderOptions: OrderOptions = { starts: 8, sifting: true };
+
+let currentOpts: OrderOptions = defaultOrderOptions;
+
+export function orderLevels<R>(s: Structure<R>, lg: LevelGraph, opts: OrderOptions = defaultOrderOptions): Ordering {
+  currentOpts = opts;
   const colPairs = columnPairs(s, lg, true);
 
   const { linksAbove, linksBelow } = linksByLevel(lg);
@@ -115,7 +127,7 @@ export function orderLevels<R>(s: Structure<R>, lg: LevelGraph): Ordering {
   const starts: Array<(xs: string[]) => (id: string) => number> = [
     (xs) => (id) => xs.indexOf(id),
     (xs) => (id) => -xs.indexOf(id),
-    ...Array.from({ length: 6 }, () => () => {
+    ...Array.from({ length: Math.max(0, opts.starts - 2) }, () => () => {
       const keys = new Map<string, number>();
       return (id: string) => {
         if (!keys.has(id)) keys.set(id, rand());
@@ -176,7 +188,53 @@ function sweepAndRefine<R>(
   restore(ord, best);
   for (let l = 0; l < lg.numLevels; l++) ctx.reindex(l);
   refine(ctx, ord, lg, linksAbove, linksBelow, colPairs);
+  if (currentOpts.sifting) {
+    for (let pass = 0; pass < 4; pass++) {
+      const moved = sift(ctx, ord, lg, linksAbove, linksBelow);
+      refine(ctx, ord, lg, linksAbove, linksBelow, colPairs);
+      if (!moved) break;
+    }
+  }
   return ctx.totalCrossings(linksBelow);
+}
+
+/**
+ * Sifting: take each element out of its level and put it back at the
+ * allowed position with the fewest crossings (ordering constraints decide
+ * which positions are allowed). Returns whether anything improved.
+ */
+function sift<R>(ctx: OrderContext<R>, ord: Ordering, lg: LevelGraph, linksAbove: Link[][], linksBelow: Link[][]): boolean {
+  let improved = false;
+  for (let l = 0; l < lg.numLevels; l++) {
+    const pairs = lg.levelConstraints[l];
+    const local = () => ctx.crossings(linksAbove[l]) + ctx.crossings(linksBelow[l]);
+    for (const e of [...ord.levels[l]]) {
+      const lv = ord.levels[l];
+      const before = local();
+      const from = lv.indexOf(e);
+      lv.splice(from, 1);
+      const mustLeft = new Set(pairs.filter(([, b]) => b === e).map(([a]) => a));
+      const mustRight = new Set(pairs.filter(([a]) => a === e).map(([, b]) => b));
+      let lo = 0, hi = lv.length;
+      lv.forEach((id, i) => {
+        if (mustLeft.has(id)) lo = Math.max(lo, i + 1);
+        if (mustRight.has(id)) hi = Math.min(hi, i);
+      });
+      let best = from, bestC = before;
+      for (let p = lo; p <= hi; p++) {
+        if (p === from) continue;
+        lv.splice(p, 0, e);
+        ctx.reindex(l);
+        const c = local();
+        lv.splice(p, 1);
+        if (c < bestC) (bestC = c), (best = p);
+      }
+      lv.splice(best, 0, e);
+      ctx.reindex(l);
+      if (best !== from) improved = true;
+    }
+  }
+  return improved;
 }
 
 /**
