@@ -10,7 +10,9 @@ import type { CutStubInfo, ElasticNode, FixedNode, PlacedNode, PlacedThread, Pla
 
 export const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const n = (v: number) => (Math.round(v * 10) / 10).toString();
-const cls = (kind?: string) => (kind ? ` kind-${esc(kind)}` : '');
+/** A kind is one or more space-separated style tags ("flow", "flow c2"): each becomes a kind-<tag> class. */
+const cls = (kind?: string) => (kind ? kind.trim().split(/\s+/).map((t) => ` kind-${esc(t)}`).join('') : '');
+const isFlow = (kind?: string) => !!kind && kind.split(/\s+/).includes('flow');
 
 // ---------------------------------------------------------------------------
 // Port shorthand: "name", "name:kind", "name:kind@column", "name@column"
@@ -104,7 +106,7 @@ function linkHalves(x1: number, y1: number, x2: number, y2: number, kin?: string
 /** Link halves as wire-styled paths, thin under thick. */
 function drawHalves(halves: Array<{ kind?: string; d: string }>) {
   return halves
-    .sort((p, q) => (p.kind === 'flow' ? 1 : 0) - (q.kind === 'flow' ? 1 : 0))
+    .sort((p, q) => (isFlow(p.kind) ? 1 : 0) - (isFlow(q.kind) ? 1 : 0))
     .map((h) => `<g class="wire${cls(h.kind)}"><path d="${h.d}"/></g>`)
     .join('');
 }
@@ -489,10 +491,47 @@ export const STYLESHEET = `
 .mn-svg .cut-stub.kind-flow text { fill: #1f7a68; }
 .mn-svg .cut-stub.kind-case rect { stroke: #7a4fb0; }
 .mn-svg .cut-stub.kind-case text { fill: #7a4fb0; }
-.mn-svg .thread path { fill: none; stroke: #d9822b; stroke-width: 2; stroke-dasharray: 2 4; stroke-linecap: round; }
-.mn-svg .thread .thread-end { fill: #d9822b; }
-.mn-svg .thread-label-bg { fill: #fff4e8; stroke: #d9822b; stroke-width: 1; }
-.mn-svg .thread-label { font-size: 11px; fill: #a35a12; text-anchor: middle; dominant-baseline: central; }
+.mn-svg .thread path { fill: none; stroke: #8a8a8a; stroke-width: 2; stroke-dasharray: 2 4; stroke-linecap: round; }
+.mn-svg .thread .thread-end { fill: #8a8a8a; }
+.mn-svg .thread-label-bg { fill: #f3f3f1; stroke: #8a8a8a; stroke-width: 1; }
+.mn-svg .thread-label { font-size: 11px; fill: #444; text-anchor: middle; dominant-baseline: central; }
+/* Identity colours: kind tags c1..c8 (validated categorical palette, fixed order); c-other past eight. */
+.mn-svg .wire.kind-c1 path { stroke: #257de0; }
+.mn-svg .wire.kind-c1 .junction, .mn-svg .port.kind-c1 { fill: #257de0; }
+.mn-svg .pass-through.kind-c1, .mn-svg .cut-stub.kind-c1 rect { stroke: #257de0; }
+.mn-svg .cut-stub.kind-c1 text { fill: #444; }
+.mn-svg .wire.kind-c2 path { stroke: #f47230; }
+.mn-svg .wire.kind-c2 .junction, .mn-svg .port.kind-c2 { fill: #f47230; }
+.mn-svg .pass-through.kind-c2, .mn-svg .cut-stub.kind-c2 rect { stroke: #f47230; }
+.mn-svg .cut-stub.kind-c2 text { fill: #444; }
+.mn-svg .wire.kind-c3 path { stroke: #00b894; }
+.mn-svg .wire.kind-c3 .junction, .mn-svg .port.kind-c3 { fill: #00b894; }
+.mn-svg .pass-through.kind-c3, .mn-svg .cut-stub.kind-c3 rect { stroke: #00b894; }
+.mn-svg .cut-stub.kind-c3 text { fill: #444; }
+.mn-svg .wire.kind-c4 path { stroke: #f2a600; }
+.mn-svg .wire.kind-c4 .junction, .mn-svg .port.kind-c4 { fill: #f2a600; }
+.mn-svg .pass-through.kind-c4, .mn-svg .cut-stub.kind-c4 rect { stroke: #f2a600; }
+.mn-svg .cut-stub.kind-c4 text { fill: #444; }
+.mn-svg .wire.kind-c5 path { stroke: #ee7fac; }
+.mn-svg .wire.kind-c5 .junction, .mn-svg .port.kind-c5 { fill: #ee7fac; }
+.mn-svg .pass-through.kind-c5, .mn-svg .cut-stub.kind-c5 rect { stroke: #ee7fac; }
+.mn-svg .cut-stub.kind-c5 text { fill: #444; }
+.mn-svg .wire.kind-c6 path { stroke: #008a17; }
+.mn-svg .wire.kind-c6 .junction, .mn-svg .port.kind-c6 { fill: #008a17; }
+.mn-svg .pass-through.kind-c6, .mn-svg .cut-stub.kind-c6 rect { stroke: #008a17; }
+.mn-svg .cut-stub.kind-c6 text { fill: #444; }
+.mn-svg .wire.kind-c7 path { stroke: #6a4ce2; }
+.mn-svg .wire.kind-c7 .junction, .mn-svg .port.kind-c7 { fill: #6a4ce2; }
+.mn-svg .pass-through.kind-c7, .mn-svg .cut-stub.kind-c7 rect { stroke: #6a4ce2; }
+.mn-svg .cut-stub.kind-c7 text { fill: #444; }
+.mn-svg .wire.kind-c8 path { stroke: #ec4647; }
+.mn-svg .wire.kind-c8 .junction, .mn-svg .port.kind-c8 { fill: #ec4647; }
+.mn-svg .pass-through.kind-c8, .mn-svg .cut-stub.kind-c8 rect { stroke: #ec4647; }
+.mn-svg .cut-stub.kind-c8 text { fill: #444; }
+.mn-svg .wire.kind-c-other path { stroke: #5b6670; }
+.mn-svg .wire.kind-c-other .junction, .mn-svg .port.kind-c-other { fill: #5b6670; }
+.mn-svg .pass-through.kind-c-other, .mn-svg .cut-stub.kind-c-other rect { stroke: #5b6670; }
+.mn-svg .cut-stub.kind-c-other text { fill: #444; }
 `;
 
 export const svgRenderer: Renderer<string> = {

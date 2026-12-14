@@ -45,7 +45,7 @@ const dsl = Object.entries(dslTexts).map(([name, text]) => ({ name: `dsl-${name}
   ok(ids(node('ports', 'pick').inputs) === 'x y spare', T, 'declared ports keep their order, including the empty one');
   ok(ids(node('ports', 'f').inputs) === 'in' && ids(node('ports', 'xs').outputs) === 'out', T, 'ports made on mention');
   ok(g('ports').edges.filter((e) => e.from.node === 'xs').length === 3, T, 'fan-out');
-  ok(node('ports', 'xs').outputs[0].kind === 'case', T, ':case sets the wire kind');
+  ok(node('ports', 'xs').outputs[0].kind?.split(' ')[0] === 'case', T, ':case sets the wire kind');
   ok(ids(node('barrier', 'use').inputs) === 'in in2 in3 back', T, 'unnamed sinks get fresh inputs in order');
   const j = node('barrier', 'j');
   ok(j.type === 'elastic' && j.orderedPorts === false && j.outputs.some((p) => p.id === 'c' && p.column === 'c2') && j.inputs.length === 2, T, 'barrier columns');
@@ -59,12 +59,12 @@ const dsl = Object.entries(dslTexts).map(([name, text]) => ({ name: `dsl-${name}
   ok(lab('outer', 'top').length === 1 && lab('combined', 'bottom').length === 1 && lab('free').length === 1, T, 'labels: pinned by default, ~ unpinned');
   ok(lab('value', 'top').length === 1 && lab('value', 'bottom').length === 1, T, 'labels: each mention is its own label');
   ok(lb.edges.every((e) => e.cut === false), T, 'labels: wires to and from labels are never cut automatically');
-  ok(lab('outer', 'top')[0].outputs[0].kind === 'flow', T, 'labels: a source label takes the kind of the port it feeds');
+  ok(lab('outer', 'top')[0].outputs[0].kind?.split(' ')[0] === 'flow', T, 'labels: a source label takes the kind of the port it feeds');
   const sym = (id: string) => node('symbols', id) as import('../src/model.js').FixedNode<string>;
   const svgOf = (id: string) => sym(id).render({ id, level: 0, x: 0, y: 0, width: sym(id).width, height: sym(id).height, inputs: sym(id).inputs.map((p) => ({ ...p, y: 0 })), outputs: sym(id).outputs.map((p) => ({ ...p, y: sym(id).height })) });
-  ok(ids(sym('j').inputs) === 'outer inner' && ids(sym('j').outputs) === 'out' && sym('j').outputs[0].kind === 'flow', T, 'join preset ports');
+  ok(ids(sym('j').inputs) === 'outer inner' && ids(sym('j').outputs) === 'out' && sym('j').outputs[0].kind?.split(' ')[0] === 'flow', T, 'join preset ports');
   ok(ids(sym('c').outputs) === "inner' outer'", T, 'commute preset ports');
-  ok(ids(sym('u').outputs) === 'flow el' && sym('u').outputs[0].kind === 'flow', T, 'uncollect preset ports');
+  ok(ids(sym('u').outputs) === 'flow el' && sym('u').outputs[0].kind?.split(' ')[0] === 'flow', T, 'uncollect preset ports');
   ok(svgOf('j').includes('>join<') && !svgOf('c').includes('symbol-label') && svgOf('u').includes('>open<'), T, 'symbol labels: preset name by default, "" hides, a string replaces');
   ok((svgOf('s').match(/<path/g) ?? []).length === 4 && !svgOf('s').includes('symbol-label'), T, 'declared links: two halves per link, no label unless given');
   const bar = (id: string) => node('crossing', id) as import('../src/model.js').ElasticNode<string>;
@@ -80,6 +80,17 @@ const dsl = Object.entries(dslTexts).map(([name, text]) => ({ name: `dsl-${name}
   ok(colOf('race', 'v1') === colOf('race', 'w1') && colOf('race', 'v2') === colOf('race', 'w2') && colOf('race', 'f1') === undefined, T, 'race: values straight, flows cross into cases');
   ok(colOf('k', 'c') === colOf('k', 'c2') && colOf('k', 'f') === undefined && colOf('k', 'v') === undefined, T, 'collect barrier: merged links are not columns');
   ok(bar('race').height > 6 && bar('race').links!.length === 4, T, 'crossing barrier is taller and keeps its links');
+  // identity colours
+  const tag = (k: string, id: string, port: string) => {
+    const n = node(k, id);
+    return [...n.inputs, ...n.outputs].find((p) => p.id === port)!.kind?.split(' ')[1];
+  };
+  ok(tag('symbols', 'j', 'outer') === tag('symbols', 'j', 'inner') && tag('symbols', 'j', 'out') === tag('symbols', 'j', 'outer'), T, 'colour: a join makes its flows one');
+  ok(tag('symbols', 'c', 'outer') !== tag('symbols', 'c', 'inner') && tag('symbols', 'c', "outer'") === tag('symbols', 'c', 'outer'), T, 'colour: a commute keeps its flows apart');
+  ok(tag('symbols', 'u', 'flow') !== tag('symbols', 'j', 'out') && tag('symbols', 'u', 'flow') !== tag('symbols', 'c', 'inner'), T, 'colour: an uncollect opens a new flow');
+  ok(tag('crossing', 'race', 'f1') === tag('crossing', 'race', 'c1') && tag('crossing', 'race', 'f1') !== tag('crossing', 'race', 'f2') && tag('crossing', 'race', 'f') !== tag('crossing', 'race', 'f1'), T, 'colour: a race keeps each flow into its case; the merged flow is new');
+  ok(tag('crossing', 'stop', 'f') === tag('crossing', 'stop', 'f2') && tag('crossing', 'stop', 'c') !== tag('crossing', 'stop', 'f'), T, 'colour: the stop keeps its flow and case');
+  ok(/^c\d$/.test(tag('symbols', 'j', 'out')!), T, 'colour: tags c1..c8');
   const errs: Array<[string, number, RegExp]> = [
     ['a -> b\nc -> b.in', 2, /already has a wire/],
     ['a -> b sideways', 1, /unknown wire option/],

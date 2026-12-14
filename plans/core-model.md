@@ -42,11 +42,6 @@ Control wires come in two complementary kinds, placed on **opposite sides** of t
 
 A flow wire represents the enclosing control context that a value belongs to — much like a value living inside a monad in Haskell:
 
-```
-  error flow   value              list flow   value
-      │          │                    │         │
-```
-
 ```diagram wire-sides
 risky "might fail" -> (err:flow val)
 open uncollect "uncollect list"
@@ -75,14 +70,7 @@ Why put cases on the right instead of treating them as another flow wire on the 
 1. **Polarity.** With an error flow on the left (`error flow | value`), the flow wire represents the *absence* of the value (error happened, so the value is undefined). With a case branch `A`, the case represents when `A`'s value *is* defined. If you forced case `A` to behave like a left-side flow wire, that wire would actually have to mean "not `A`" (i.e., "`B` or `C`") — the complement of `A`.
 2. **Geometry.** Suppose you are iterating over a list, you split each element into cases `A`, `B`, and `C`, and you want to terminate the list early when case `A` occurs. A terminating node needs to connect the list flow wire and the `A` case wire. Look at what happens to the `A` value wire depending on which side the case wire sits on:
 
-```
-Case on the left (broken):           Case on the right (works):
-
-list flow   A case   A value         list flow   A value   A case
-    │          │        │                │          │        │
-    └──────────┘        │                └──────────┼────────┘
-                 (dangles off!)                 (caught between them)
-```
+**Case on the left (broken):** the `A` value dangles off.
 
 ```diagram case-on-left
 u uncollect "uncollect list"
@@ -100,6 +88,8 @@ split.av -> "A value (dangles)"
 ```
 
 ![diagram case-on-left](diagrams/case-on-left.svg)
+
+**Case on the right (works):** the `A` value is caught between them.
 
 ```diagram case-on-right
 u uncollect "uncollect list"
@@ -142,14 +132,6 @@ There are two kinds of barriers:
 
 Three async `(flow, value)` pairs enter the barrier. Coming out, the three flow wires have merged into **one** async flow wire on the left, while the three value wires continue straight down as themselves:
 
-```
-  f1  v1     f2  v2     f3  v3
-  │   │      │   │      │   │
-  ├───┼──────┴───┼──────┴───┼──  product barrier (all)
-  │   │          │          │
-  f   v1         v2         v3
-```
-
 ```diagram product-barrier
 barrier all "all" {
   f1:flow -> f:flow
@@ -178,14 +160,6 @@ All three values now sit to the right of the single combined flow `f` — meanin
 ### Alternative barrier (like `Promise.race`)
 
 The same three async `(flow, value)` pairs enter an alternative barrier. Coming out, there is **one** async flow wire on the left (representing that the race has settled), and each value wire continues straight down paired with its own **case wire** on the right:
-
-```
-  f1  v1     f2  v2     f3  v3
-  │   │      │   │      │   │
-  ├───┼──────┴───┼──────┴───┼──  alternative barrier (race)
-  │   │  │       │  │       │  │
-  f   v1 c1      v2 c2      v3 c3
-```
 
 ```diagram alternative-barrier
 barrier race "race" (f1:flow v1 f2:flow v2 f3:flow v3) -> (f:flow w1 c1:case w2 c2:case w3 c3:case) { f1 -> c1, v1 -> w1, f2 -> c2, v2 -> w2, f3 -> c3, v3 -> w3 }
@@ -219,25 +193,6 @@ Three ideas take over the jobs that first-class functions normally do:
 ### 1. Uncollect and collect for iteration
 
 Instead of passing a callback to `map`, you **uncollect** a list into a list flow wire and an element value wire, wire ordinary operations directly onto the element, and **collect** the result back up:
-
-```
-         list
-          │
-     ┌────┴────┐
-     │uncollect│
-     └─┬─────┬─┘
-  list │     │ element
-  flow │     ▼
-       │  ┌─────┐
-       │  │ × 2 │
-       │  └──┬──┘
-       │     │
-     ┌─┴─────┴─┐
-     │ collect │
-     └────┬────┘
-          │
-      doubled list
-```
 
 ```diagram uncollect-collect
 u uncollect

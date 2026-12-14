@@ -437,6 +437,52 @@ export interface ParsedDiagram {
   graph: Graph<string>;
 }
 
+/**
+ * Gives every flow and every case its own colour. A wire is one identity end
+ * to end, and so is a link through a node (a commute keeps its two flows
+ * apart; a diagonal or a collect's pass-through keeps a wire's colour);
+ * links into one output share it, which is how a join's two flows become one;
+ * a link that turns a flow into a case (a race) keeps its colour too.
+ * Anything else is a new identity: each uncollect's flow, each case of a
+ * split. Identities take colour tags c1..c8 in order of first appearance
+ * (c-other past eight), added to the port's kind ("flow" -> "flow c2").
+ */
+function colourIdentities(nodes: Map<string, NodeBuild>, edges: Edge[]) {
+  const base = (k?: string) => (k === 'flow' || k === 'case' ? k : undefined);
+  const parent = new Map<string, string>();
+  const find = (x: string): string => {
+    const p = parent.get(x) ?? x;
+    if (p === x) return x;
+    const r = find(p);
+    parent.set(x, r);
+    return r;
+  };
+  const kindOf = (node: string, port: string) => {
+    const nb = nodes.get(node)!;
+    return base([...nb.inputs, ...nb.outputs].find((q) => q.id === port)?.kind);
+  };
+  // A link may change a wire's kind and keep its identity (a race's flow becoming its case).
+  const union = (n1: string, p1: string, n2: string, p2: string) => {
+    if (!kindOf(n1, p1) || !kindOf(n2, p2)) return;
+    parent.set(find(`${n1}.${p1}`), find(`${n2}.${p2}`));
+  };
+  for (const e of edges) union(e.from.node, e.from.port, e.to.node, e.to.port);
+  for (const nb of nodes.values()) {
+    const links: Array<[string, string]> = nb.symbol?.links ?? nb.bracket?.through ?? nb.barrier?.linked?.links ??
+      (nb.barrier?.columns ?? []).flatMap((c) => (c.input && c.output ? [[c.input.id, c.output.id] as [string, string]] : []));
+    for (const [a, b] of links) union(nb.id, a, nb.id, b);
+  }
+  const slot = new Map<string, string>();
+  for (const nb of [...nodes.values()].sort((a, b) => a.line - b.line))
+    for (const p of [...nb.inputs, ...nb.outputs]) {
+      if (!base(p.kind)) continue;
+      const r = find(`${nb.id}.${p.id}`);
+      if (!slot.has(r)) slot.set(r, slot.size < 8 ? `c${slot.size + 1}` : 'c-other');
+    }
+  for (const nb of nodes.values())
+    for (const p of [...nb.inputs, ...nb.outputs]) if (base(p.kind)) p.kind = `${p.kind} ${slot.get(find(`${nb.id}.${p.id}`))}`;
+}
+
 /** Parses diagram text into a graph rendered with text nodes and barriers. Throws DiagramError. */
 export function parseDiagram(text: string): ParsedDiagram {
   const stmts = parse(text);
@@ -624,6 +670,8 @@ export function parseDiagram(text: string): ParsedDiagram {
       for (let i = 0; i + 1 < st.refs.length; i++) constraints.push({ left: ref(st.refs[i]), right: ref(st.refs[i + 1]) });
     }
   }
+
+  colourIdentities(nodes, edges);
 
   const graphNodes: GraphNode<string>[] = [...nodes.values()]
     .sort((a, b) => a.line - b.line)

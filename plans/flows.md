@@ -19,15 +19,6 @@ The four basic ("natural") flow operations are:
 
 **Join** is monadic `join`. It takes two nested flow wires — an outer flow and an inner flow — and produces a single combined flow wire. Crucially, **no value wires participate**: the values keep flowing untouched to the right.
 
-```
-  outer   inner   value
-    │       │       │
-    └───┬───┘       │
-      join          │
-        │           │
-    combined      value
-```
-
 ```diagram join
 j join
 "outer flow" -> j.outer
@@ -46,15 +37,6 @@ Join works in two ways:
 ### Sequencing commute (pure flow operation)
 
 **Sequencing commute** is monadic `sequence`. Like join, it operates purely on flow wires with no value wires participating, reordering two nested flows:
-
-```
-  list    option   value
-    │        │       │
-    └───┬────┘       │
-     commute         │
-    ┌───┴────┐       │
-  option   list    value
-```
 
 ```diagram commute
 c commute

@@ -31,8 +31,45 @@
 .mn-svg .cut-stub.kind-flow text { fill: #1f7a68; }
 .mn-svg .cut-stub.kind-case rect { stroke: #7a4fb0; }
 .mn-svg .cut-stub.kind-case text { fill: #7a4fb0; }
-.mn-svg .thread path { fill: none; stroke: #d9822b; stroke-width: 2; stroke-dasharray: 2 4; stroke-linecap: round; }
-.mn-svg .thread .thread-end { fill: #d9822b; }
-.mn-svg .thread-label-bg { fill: #fff4e8; stroke: #d9822b; stroke-width: 1; }
-.mn-svg .thread-label { font-size: 11px; fill: #a35a12; text-anchor: middle; dominant-baseline: central; }
-</style><defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#555"/></marker></defs><rect class="background" width="100%" height="100%"/><g class="wires"><g class="wire kind-flow" data-wire="wire:label1.out" data-source="label1" data-sinks="c"><path d="M59.1,38 L59.1,48.1 Q59.1,52 63,52 L63,52 Q66.9,52 66.9,55.9 L66.9,66"/></g><g class="wire kind-flow" data-wire="wire:label2.out" data-source="label2" data-sinks="c"><path d="M173.1,38 L173.1,45 Q173.1,52 166.1,52 L97.9,52 Q90.9,52 90.9,59 L90.9,66"/></g><g class="wire kind-flow" data-wire="wire:c.inner'" data-source="c" data-sinks="label3"><path d="M66.9,100 L66.9,128"/></g><g class="wire kind-flow" data-wire="wire:c.outer'" data-source="c" data-sinks="label4"><path d="M90.9,100 L90.9,107 Q90.9,114 97.9,114 L173.9,114 Q180.9,114 180.9,121 L180.9,128"/></g><g class="wire" data-wire="wire:label5.out" data-source="label5" data-sinks="label6"><path d="M271.5,38 L271.5,128"/></g></g><g class="nodes"><g class="node symbol" data-node="c"><rect class="symbol-bg" x="51.9" y="66" width="54" height="34" rx="6"/><g class="wire kind-flow"><path d="M66.9,66 C66.9,74.5 72.9,83 78.9,83"/></g><g class="wire kind-flow"><path d="M78.9,83 C84.9,83 90.9,91.5 90.9,100"/></g><g class="wire kind-flow"><path d="M90.9,66 C90.9,74.5 84.9,83 78.9,83"/></g><g class="wire kind-flow"><path d="M78.9,83 C72.9,83 66.9,91.5 66.9,100"/></g><text class="symbol-label" x="108.9" y="83">commute</text><circle class="port kind-flow" data-port="outer" cx="66.9" cy="66" r="2.5"/><circle class="port kind-flow" data-port="inner" cx="90.9" cy="66" r="2.5"/><circle class="port kind-flow" data-port="inner'" cx="66.9" cy="100" r="2.5"/><circle class="port kind-flow" data-port="outer'" cx="90.9" cy="100" r="2.5"/></g><g class="node wire-label source" data-node="label1"><text class="wire-label-text" x="59.1" y="29">list flow</text></g><g class="node wire-label source" data-node="label2"><text class="wire-label-text" x="173.1" y="29">option flow</text></g><g class="node wire-label sink" data-node="label3"><text class="wire-label-text" x="66.9" y="137">option flow</text></g><g class="node wire-label sink" data-node="label4"><text class="wire-label-text" x="180.9" y="137">list flow</text></g><g class="node wire-label source" data-node="label5"><text class="wire-label-text" x="271.5" y="29">value</text></g><g class="node wire-label sink" data-node="label6"><text class="wire-label-text" x="271.5" y="137">value</text></g></g><g class="threads"></g></svg>
+.mn-svg .thread path { fill: none; stroke: #8a8a8a; stroke-width: 2; stroke-dasharray: 2 4; stroke-linecap: round; }
+.mn-svg .thread .thread-end { fill: #8a8a8a; }
+.mn-svg .thread-label-bg { fill: #f3f3f1; stroke: #8a8a8a; stroke-width: 1; }
+.mn-svg .thread-label { font-size: 11px; fill: #444; text-anchor: middle; dominant-baseline: central; }
+/* Identity colours: kind tags c1..c8 (validated categorical palette, fixed order); c-other past eight. */
+.mn-svg .wire.kind-c1 path { stroke: #257de0; }
+.mn-svg .wire.kind-c1 .junction, .mn-svg .port.kind-c1 { fill: #257de0; }
+.mn-svg .pass-through.kind-c1, .mn-svg .cut-stub.kind-c1 rect { stroke: #257de0; }
+.mn-svg .cut-stub.kind-c1 text { fill: #444; }
+.mn-svg .wire.kind-c2 path { stroke: #f47230; }
+.mn-svg .wire.kind-c2 .junction, .mn-svg .port.kind-c2 { fill: #f47230; }
+.mn-svg .pass-through.kind-c2, .mn-svg .cut-stub.kind-c2 rect { stroke: #f47230; }
+.mn-svg .cut-stub.kind-c2 text { fill: #444; }
+.mn-svg .wire.kind-c3 path { stroke: #00b894; }
+.mn-svg .wire.kind-c3 .junction, .mn-svg .port.kind-c3 { fill: #00b894; }
+.mn-svg .pass-through.kind-c3, .mn-svg .cut-stub.kind-c3 rect { stroke: #00b894; }
+.mn-svg .cut-stub.kind-c3 text { fill: #444; }
+.mn-svg .wire.kind-c4 path { stroke: #f2a600; }
+.mn-svg .wire.kind-c4 .junction, .mn-svg .port.kind-c4 { fill: #f2a600; }
+.mn-svg .pass-through.kind-c4, .mn-svg .cut-stub.kind-c4 rect { stroke: #f2a600; }
+.mn-svg .cut-stub.kind-c4 text { fill: #444; }
+.mn-svg .wire.kind-c5 path { stroke: #ee7fac; }
+.mn-svg .wire.kind-c5 .junction, .mn-svg .port.kind-c5 { fill: #ee7fac; }
+.mn-svg .pass-through.kind-c5, .mn-svg .cut-stub.kind-c5 rect { stroke: #ee7fac; }
+.mn-svg .cut-stub.kind-c5 text { fill: #444; }
+.mn-svg .wire.kind-c6 path { stroke: #008a17; }
+.mn-svg .wire.kind-c6 .junction, .mn-svg .port.kind-c6 { fill: #008a17; }
+.mn-svg .pass-through.kind-c6, .mn-svg .cut-stub.kind-c6 rect { stroke: #008a17; }
+.mn-svg .cut-stub.kind-c6 text { fill: #444; }
+.mn-svg .wire.kind-c7 path { stroke: #6a4ce2; }
+.mn-svg .wire.kind-c7 .junction, .mn-svg .port.kind-c7 { fill: #6a4ce2; }
+.mn-svg .pass-through.kind-c7, .mn-svg .cut-stub.kind-c7 rect { stroke: #6a4ce2; }
+.mn-svg .cut-stub.kind-c7 text { fill: #444; }
+.mn-svg .wire.kind-c8 path { stroke: #ec4647; }
+.mn-svg .wire.kind-c8 .junction, .mn-svg .port.kind-c8 { fill: #ec4647; }
+.mn-svg .pass-through.kind-c8, .mn-svg .cut-stub.kind-c8 rect { stroke: #ec4647; }
+.mn-svg .cut-stub.kind-c8 text { fill: #444; }
+.mn-svg .wire.kind-c-other path { stroke: #5b6670; }
+.mn-svg .wire.kind-c-other .junction, .mn-svg .port.kind-c-other { fill: #5b6670; }
+.mn-svg .pass-through.kind-c-other, .mn-svg .cut-stub.kind-c-other rect { stroke: #5b6670; }
+.mn-svg .cut-stub.kind-c-other text { fill: #444; }
+</style><defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#555"/></marker></defs><rect class="background" width="100%" height="100%"/><g class="wires"><g class="wire kind-flow kind-c1" data-wire="wire:label1.out" data-source="label1" data-sinks="c"><path d="M59.1,38 L59.1,48.1 Q59.1,52 63,52 L63,52 Q66.9,52 66.9,55.9 L66.9,66"/></g><g class="wire kind-flow kind-c2" data-wire="wire:label2.out" data-source="label2" data-sinks="c"><path d="M173.1,38 L173.1,45 Q173.1,52 166.1,52 L97.9,52 Q90.9,52 90.9,59 L90.9,66"/></g><g class="wire kind-flow kind-c2" data-wire="wire:c.inner'" data-source="c" data-sinks="label3"><path d="M66.9,100 L66.9,128"/></g><g class="wire kind-flow kind-c1" data-wire="wire:c.outer'" data-source="c" data-sinks="label4"><path d="M90.9,100 L90.9,107 Q90.9,114 97.9,114 L173.9,114 Q180.9,114 180.9,121 L180.9,128"/></g><g class="wire" data-wire="wire:label5.out" data-source="label5" data-sinks="label6"><path d="M271.5,38 L271.5,128"/></g></g><g class="nodes"><g class="node symbol" data-node="c"><rect class="symbol-bg" x="51.9" y="66" width="54" height="34" rx="6"/><g class="wire kind-flow kind-c1"><path d="M66.9,66 C66.9,74.5 72.9,83 78.9,83"/></g><g class="wire kind-flow kind-c1"><path d="M78.9,83 C84.9,83 90.9,91.5 90.9,100"/></g><g class="wire kind-flow kind-c2"><path d="M90.9,66 C90.9,74.5 84.9,83 78.9,83"/></g><g class="wire kind-flow kind-c2"><path d="M78.9,83 C72.9,83 66.9,91.5 66.9,100"/></g><text class="symbol-label" x="108.9" y="83">commute</text><circle class="port kind-flow kind-c1" data-port="outer" cx="66.9" cy="66" r="2.5"/><circle class="port kind-flow kind-c2" data-port="inner" cx="90.9" cy="66" r="2.5"/><circle class="port kind-flow kind-c2" data-port="inner'" cx="66.9" cy="100" r="2.5"/><circle class="port kind-flow kind-c1" data-port="outer'" cx="90.9" cy="100" r="2.5"/></g><g class="node wire-label source" data-node="label1"><text class="wire-label-text" x="59.1" y="29">list flow</text></g><g class="node wire-label source" data-node="label2"><text class="wire-label-text" x="173.1" y="29">option flow</text></g><g class="node wire-label sink" data-node="label3"><text class="wire-label-text" x="66.9" y="137">option flow</text></g><g class="node wire-label sink" data-node="label4"><text class="wire-label-text" x="180.9" y="137">list flow</text></g><g class="node wire-label source" data-node="label5"><text class="wire-label-text" x="271.5" y="29">value</text></g><g class="node wire-label sink" data-node="label6"><text class="wire-label-text" x="271.5" y="137">value</text></g></g><g class="threads"></g></svg>

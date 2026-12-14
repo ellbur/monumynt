@@ -108,7 +108,15 @@ barrier k "collect" (f:flow v c:case) -> (list c':case) { f -> list, v -> list, 
 ```
 The tool keeps as many links straight as it can (they share a column, as in the block form). When there's a choice, it keeps the links whose kind doesn't change straight, so values go straight down while a flow turning into a case crosses. The rest cross between two bars. One shape is drawn specially: if a single link crosses and every other port passes straight through between its two ends, there are no bars. That wire itself turns into a 45° segment and carries the others across, and each carried wire is marked where it passes through (the stop-at above). Two links into one output merge (the collect above). A port with no link starts or ends at the barrier, like the fresh flow coming out of a race.
 
-**Threads** are dotted lines between two ports, or a port and a wire: `f.out ~~ wire g.out "same element"`. Add `:kind` for the colour. A bare node name works when the node has one obvious port.
+**Colours: one per flow, one per case.** Every flow and every case gets its own colour, so separate identities are visible: in a commute or a nesting, the two flows differ. The rules:
+- A wire keeps one colour end to end, and so does a link through a node. A commute keeps its two flows apart; a diagonal or a collect's pass-through keeps a wire's colour; a race's flow keeps its colour as it becomes its case.
+- Links into one output share a colour, which is how a **join** makes its two flows one.
+- Everything else is new: each uncollect's flow, each case output of a split.
+- Colours come from a fixed palette of eight, checked for colour-blind separation, given out in order of first appearance and never reused. Past eight, identities fall back to a slate grey. Flows are drawn thick and cases thinner, so the kind still shows when colours are close.
+
+The tool doesn't know a list flow from an option flow, so every join merges colours. A cross-kind join (a filter) would also come out as one colour.
+
+**Threads** are dotted grey lines between two ports, or a port and a wire: `f.out ~~ wire g.out "same element"`. Add `:kind` for the colour. A bare node name works when the node has one obvious port.
 
 **Order.** `order a < b < c` keeps those nodes left-to-right wherever they share a level; `order wire f.out < g` orders a wire.
 
