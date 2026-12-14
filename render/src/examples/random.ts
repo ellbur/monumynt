@@ -29,7 +29,7 @@ export function randomGraph(seed: number, size: number): Graph<string> {
     const ins = Array.from({ length: nIn }, (_, j) => `i${j}`);
     const os = Array.from({ length: nOut }, (_, j) => (j === 0 && rand() < 0.3 ? `o${j}:flow` : `o${j}`));
     nodes.push(textNode(id, `node ${i}`, { inputs: ins, outputs: os }));
-    for (let j = 0; j < nIn; j++) if (outs.length) edges.push({ from: pick(outs), to: { node: id, port: `i${j}` } });
+    for (let j = 0; j < nIn; j++) if (outs.length) edges.push({ from: pick(outs), to: { node: id, port: `i${j}` }, cut: rand() < 0.1 });
     for (const o of os) outs.push({ node: id, port: o.split(':')[0] });
   }
   // a couple of back edges into fresh-ish targets

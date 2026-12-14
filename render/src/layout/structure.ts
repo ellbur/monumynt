@@ -1,7 +1,7 @@
 // Internal structures: nets (wires), back-edge detection, columns of
 // elastic nodes.
 
-import type { Edge, Graph, GraphNode, NodeId, PortId, PortRef } from '../model.js';
+import type { CutStubInfo, Edge, Graph, GraphNode, NodeId, PortId, PortRef } from '../model.js';
 
 export const portKey = (r: PortRef) => `${r.node}\u0000${r.port}`;
 
@@ -13,6 +13,8 @@ export interface Net {
   kind?: string;
   weight: number;
   back: boolean;
+  /** For the wire from a sink stub to its sink: the wire that was cut. */
+  cutFrom?: PortRef;
 }
 
 export interface Column {
@@ -31,6 +33,8 @@ export interface NodeInfo<R> {
   inPorts: Set<PortId>;
   outPorts: Set<PortId>;
   portKind: Map<PortId, string | undefined>;
+  /** Set for stub nodes added for cut edges. */
+  cut?: CutStubInfo;
 }
 
 export interface Structure<R> {
@@ -38,10 +42,19 @@ export interface Structure<R> {
   nodeOrder: NodeId[];
   nets: Net[];
   netBySource: Map<string, Net>;
+  /** Required [upper, lower] node pairs: a cut edge's sink stays below its source. */
+  separations: Array<[NodeId, NodeId]>;
   warnings: string[];
 }
 
-export function buildStructure<R>(graph: Graph<R>): Structure<R> {
+export interface StructureOptions {
+  labelCharWidth: number;
+}
+
+/** How strongly stubs keep to the port they belong to. */
+const STUB_WEIGHT = 4;
+
+export function buildStructure<R>(graph: Graph<R>, o: StructureOptions): Structure<R> {
   const warnings: string[] = [];
   const nodes = new Map<NodeId, NodeInfo<R>>();
   for (const n of graph.nodes) {
@@ -106,12 +119,68 @@ export function buildStructure<R>(graph: Graph<R>): Structure<R> {
 
   const back = findBackEdges(graph, nodes);
 
+  // Cuts: every cut edge leaving a port shares one source stub (one label);
+  // each cut edge gets its own sink stub. The edge itself is replaced by
+  // port -> source stub and sink stub -> sink, both ordinary forward edges.
+  const nodeOrder = graph.nodes.map((n) => n.id);
+  const separations: Array<[NodeId, NodeId]> = [];
+  const edges: Array<{ e: Edge; back: boolean; weight: number; cutFrom?: PortRef }> = [];
+  const sourceStub = new Map<string, { id: NodeId; label: string }>();
+  let autoLabel = 0, sinkStubs = 0;
+  const addStub = (id: NodeId, info: CutStubInfo, after: NodeId) => {
+    const width = Math.max(26, info.label.length * o.labelCharWidth + 14), height = 18;
+    const port = { id: info.end === 'source' ? 'in' : 'out', x: width / 2, kind: info.kind };
+    const node: GraphNode<R> = {
+      type: 'fixed',
+      id,
+      width,
+      height,
+      inputs: info.end === 'source' ? [port] : [],
+      outputs: info.end === 'sink' ? [port] : [],
+      render: () => {
+        throw new Error('cut stubs are drawn by the Renderer');
+      },
+    };
+    nodes.set(id, {
+      id,
+      node,
+      columns: [],
+      columnOf: new Map(),
+      columnOrder: [],
+      inPorts: new Set(node.inputs.map((p) => p.id)),
+      outPorts: new Set(node.outputs.map((p) => p.id)),
+      portKind: new Map([[port.id, info.kind]]),
+      cut: info,
+    });
+    // Keep stubs next to their node in the initial order.
+    nodeOrder.splice(nodeOrder.indexOf(after) + 1, 0, id);
+  };
+  for (const e of graph.edges) {
+    if (!e.cut) {
+      edges.push({ e, back: back.has(e), weight: e.weight ?? 1 });
+      continue;
+    }
+    const key = portKey(e.from);
+    const kind = nodes.get(e.from.node)!.portKind.get(e.from.port);
+    let src = sourceStub.get(key);
+    if (!src) {
+      const label = typeof e.cut === 'string' ? e.cut : `#${++autoLabel}`;
+      src = { id: `cut-source:${e.from.node}.${e.from.port}`, label };
+      sourceStub.set(key, src);
+      addStub(src.id, { label, end: 'source', wire: e.from, kind }, e.from.node);
+      edges.push({ e: { from: e.from, to: { node: src.id, port: 'in' } }, back: false, weight: STUB_WEIGHT });
+    }
+    const sinkId = `cut-sink:${++sinkStubs}:${e.to.node}.${e.to.port}`;
+    addStub(sinkId, { label: src.label, end: 'sink', wire: e.from, kind }, e.to.node);
+    edges.push({ e: { from: { node: sinkId, port: 'out' }, to: e.to }, back: false, weight: STUB_WEIGHT, cutFrom: e.from });
+    if (!back.has(e)) separations.push([e.from.node, e.to.node]);
+  }
+
   // Group edges into nets by source port; back edges get their own nets.
   const nets: Net[] = [];
   const netBySource = new Map<string, Net>();
   const backNets = new Map<string, Net>();
-  for (const e of graph.edges) {
-    const isBack = back.has(e);
+  for (const { e, back: isBack, weight, cutFrom } of edges) {
     const key = portKey(e.from);
     const table = isBack ? backNets : netBySource;
     let net = table.get(key);
@@ -121,17 +190,18 @@ export function buildStructure<R>(graph: Graph<R>): Structure<R> {
         source: e.from,
         sinks: [],
         kind: nodes.get(e.from.node)!.portKind.get(e.from.port),
-        weight: e.weight ?? 1,
+        weight,
         back: isBack,
+        cutFrom,
       };
       table.set(key, net);
       nets.push(net);
     }
     net.sinks.push(e.to);
-    net.weight = Math.max(net.weight, e.weight ?? 1);
+    net.weight = Math.max(net.weight, weight);
   }
 
-  return { nodes, nodeOrder: graph.nodes.map((n) => n.id), nets, netBySource, warnings };
+  return { nodes, nodeOrder, nets, netBySource, separations, warnings };
 }
 
 /** Edges marked back, plus a DFS-based choice of back edges for unmarked cycles. */

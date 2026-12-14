@@ -6,7 +6,7 @@
 // Others can be added freely -- a node is anything with a size, ports,
 // and a render function.
 
-import type { ElasticNode, FixedNode, PlacedNode, PlacedThread, PlacedWire, Point, Renderer } from '../model.js';
+import type { CutStubInfo, ElasticNode, FixedNode, PlacedNode, PlacedThread, PlacedWire, Point, Renderer } from '../model.js';
 
 export const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const n = (v: number) => (Math.round(v * 10) / 10).toString();
@@ -126,7 +126,7 @@ export function roundedPath(ps: Point[], radius = 7): string {
 
 export function renderWire(w: PlacedWire): string {
   return (
-    `<g class="wire${cls(w.kind)}${w.back ? ' back' : ''}" data-wire="${esc(w.id)}" data-source="${esc(w.source.node)}" data-sinks="${esc([...new Set(w.sinks.map((k) => k.node))].join(' '))}">` +
+    `<g class="wire${cls(w.kind)}${w.back ? ' back' : ''}" data-wire="${esc(w.id)}" data-source="${esc(w.source.node)}" data-sinks="${esc([...new Set(w.sinks.map((k) => k.node))].join(' '))}"${w.cutFrom ? ` data-cut-from="${esc(`wire:${w.cutFrom.node}.${w.cutFrom.port}`)}"` : ''}>` +
     w.paths.map((p) => `<path d="${roundedPath(p)}"${w.back ? ' marker-end="url(#arrow)"' : ''}/>`).join('') +
     w.junctions.map((j) => `<circle class="junction" cx="${n(j.x)}" cy="${n(j.y)}" r="3"/>`).join('') +
     `</g>`
@@ -152,6 +152,16 @@ export function renderThread(t: PlacedThread): string {
   );
 }
 
+export function renderCutStub(p: PlacedNode & { cut: CutStubInfo }): string {
+  const c = p.cut;
+  return (
+    `<g class="cut-stub ${c.end}${cls(c.kind)}" data-node="${esc(p.id)}" data-cut="${esc(c.label)}" data-wire="${esc(`wire:${c.wire.node}.${c.wire.port}`)}">` +
+    `<rect x="${n(p.x)}" y="${n(p.y)}" width="${n(p.width)}" height="${n(p.height)}" rx="${n(p.height / 2)}"/>` +
+    `<text x="${n(p.x + p.width / 2)}" y="${n(p.y + p.height / 2)}">${esc(c.label)}</text>` +
+    `</g>`
+  );
+}
+
 export const STYLESHEET = `
 .mn-svg { font-family: ui-monospace, Menlo, Consolas, monospace; }
 .mn-svg .background { fill: #fbfbfa; }
@@ -173,6 +183,12 @@ export const STYLESHEET = `
 .mn-svg .wire.kind-flow .junction { fill: #1f7a68; r: 4; }
 .mn-svg .wire.kind-case path { stroke: #7a4fb0; stroke-width: 2.4; }
 .mn-svg .wire.kind-case .junction { fill: #7a4fb0; }
+.mn-svg .cut-stub rect { fill: #fff; stroke: #555; stroke-width: 1.4; stroke-dasharray: 3 2; }
+.mn-svg .cut-stub text { font-size: 11px; fill: #444; text-anchor: middle; dominant-baseline: central; }
+.mn-svg .cut-stub.kind-flow rect { stroke: #1f7a68; stroke-width: 2; }
+.mn-svg .cut-stub.kind-flow text { fill: #1f7a68; }
+.mn-svg .cut-stub.kind-case rect { stroke: #7a4fb0; }
+.mn-svg .cut-stub.kind-case text { fill: #7a4fb0; }
 .mn-svg .thread path { fill: none; stroke: #d9822b; stroke-width: 2; stroke-dasharray: 2 4; stroke-linecap: round; }
 .mn-svg .thread .thread-end { fill: #d9822b; }
 .mn-svg .thread-label-bg { fill: #fff4e8; stroke: #d9822b; stroke-width: 1; }
@@ -181,6 +197,7 @@ export const STYLESHEET = `
 
 export const svgRenderer: Renderer<string> = {
   wire: renderWire,
+  cutStub: renderCutStub,
   thread: renderThread,
   assemble: (parts, size) =>
     `<svg xmlns="http://www.w3.org/2000/svg" class="mn-svg" width="${n(size.width)}" height="${n(size.height)}" viewBox="0 0 ${n(size.width)} ${n(size.height)}">` +

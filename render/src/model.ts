@@ -105,6 +105,15 @@ export interface Edge {
    * back edges automatically.
    */
   back?: boolean;
+  /**
+   * Draw this edge as a cut: instead of a line all the way, a labelled stub
+   * just below the source port and a matching stub just above the sink.
+   * All cut edges from one output port share one source stub and one
+   * label. `true` gets an automatic label (#1, #2, ...); a string is used
+   * as the label. The sink still sits below the source (unless the edge is
+   * also `back`), but the two ends no longer pull toward each other.
+   */
+  cut?: boolean | string;
   /** How strongly this edge wants to be straight (default 1). */
   weight?: number;
 }
@@ -167,6 +176,17 @@ export interface PlacedNode {
   height: number;
   inputs: PlacedPort[];
   outputs: PlacedPort[];
+  /** Set on the stub nodes the layout adds for cut edges. */
+  cut?: CutStubInfo;
+}
+
+export interface CutStubInfo {
+  label: string;
+  /** 'source': the stub under the source port; 'sink': the stub above a sink. */
+  end: 'source' | 'sink';
+  /** The wire (source port) that was cut. */
+  wire: PortRef;
+  kind?: string;
 }
 
 /**
@@ -180,6 +200,8 @@ export interface PlacedWire {
   sinks: PortRef[];
   kind?: string;
   back: boolean;
+  /** For the stretch from a sink stub to its sink: the source port of the wire that was cut. */
+  cutFrom?: PortRef;
   paths: Point[][];
   junctions: Point[];
 }
@@ -216,6 +238,8 @@ export interface LayoutResult {
 
 export interface Renderer<R> {
   wire: (wire: PlacedWire) => R;
+  /** Draws the stubs of cut edges (placed nodes with `cut` set). */
+  cutStub: (stub: PlacedNode & { cut: CutStubInfo }) => R;
   thread: (thread: PlacedThread) => R;
   assemble: (parts: { wires: R[]; nodes: R[]; threads: R[] }, size: { width: number; height: number }) => R;
 }
@@ -225,7 +249,7 @@ export function render<R>(graph: Graph<R>, layout: LayoutResult, renderer: Rende
   return renderer.assemble(
     {
       wires: layout.wires.map(renderer.wire),
-      nodes: layout.nodes.map((p) => byId.get(p.id)!.render(p)),
+      nodes: layout.nodes.map((p) => (p.cut ? renderer.cutStub(p as PlacedNode & { cut: CutStubInfo }) : byId.get(p.id)!.render(p))),
       threads: layout.threads.map(renderer.thread),
     },
     { width: layout.width, height: layout.height },

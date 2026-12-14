@@ -30,7 +30,11 @@ for (const ex of examples) {
     const target = ev.target as Element;
     const wire = target.closest('[data-wire]');
     const node = target.closest('[data-node]');
-    if (wire) wire.classList.add('selected');
+    if (wire) {
+      // A cut wire is several pieces: the trunk, its stubs, and the stretches below the sink stubs.
+      const base = wire.getAttribute('data-cut-from') ?? wire.getAttribute('data-wire')!;
+      for (const el of svg.querySelectorAll(`[data-wire="${base}"], [data-cut-from="${base}"]`)) el.classList.add('selected');
+    }
     else if (node) {
       node.classList.add('selected');
       const id = node.getAttribute('data-node')!;

@@ -19,6 +19,7 @@ node scripts/shoot.cjs [prefix]   # screenshots out/*.svg to out/png (uses the p
 - **Fixed node** — a box with a size and port positions: inputs on top, outputs at the bottom, in a fixed left-to-right order. It carries its own `render(placed) => R`, so any node look can be plugged in. `textNode` (src/svg) is the first implementation.
 - **Elastic node (barrier)** — a segment with no fixed width. Its ports sit in *columns*. An input and an output in the same column are one wire passing straight through. The layout chooses where each column goes and how wide the barrier is. Column order is either the listed order or only the pairs you require (`orderedPorts: false` + `order`). That lets, say, two value columns with no required order be swapped to avoid a crossing. A barrier is a single level, below all its inputs.
 - **Edge** — output port → input port. All edges from one output port form **one wire**, drawn as a tree that stays joined until it has to split. `back: true` marks a back edge. It is left out of level assignment and routed up the side with an arrowhead. Unmarked cycles get back edges chosen automatically.
+- **Cut** — `cut: true` (or `cut: 'label'`) on an edge draws it as two labelled stubs instead of a line: one just below the source port, one just above the sink. All cut edges from one port share one source stub and one label (`#1`, `#2`, … by default), and only the cut branches leave the wire's tree, while the rest stays joined. The sink still sits below the source, but the two ends stop pulling toward each other. With `back: true` as well, a back edge is drawn as stubs instead of up the side. Stubs are drawn by the `Renderer` (`cutStub`), not by the nodes.
 - **Ordering constraint** — `left` must be left of `right` on every level where both appear. Either side can be a node or a *wire* (named by its source port), so "this flow wire stays left of that value wire all the way down" can be stated directly. Inside one barrier, a wire constraint becomes a column-order constraint.
 - **Thread** — a dotted connector between two anchors (a port, or a wire), with an optional label. It is drawn on top of the finished layout and does not change it.
 
@@ -35,7 +36,7 @@ node scripts/shoot.cjs [prefix]   # screenshots out/*.svg to out/png (uses the p
 ```
 src/model.ts            input types, output geometry, generic render()
 src/lp.ts               thin builder over javascript-lp-solver
-src/layout/structure.ts wires (nets), back edges, barrier columns
+src/layout/structure.ts wires (nets), back edges, barrier columns, cut stubs
 src/layout/levels.ts    level LP, trunk points, constraints per level, push-down
 src/layout/order.ts     constrained crossing reduction (elements + barrier columns)
 src/layout/xcoord.ts    x-coordinate LP + straightening pass
@@ -48,7 +49,8 @@ scripts/                check.ts (invariants), build-gallery.ts, shoot.cjs
 
 ## Known gaps / next steps
 
-- Back edges always route up the outside of the diagram; long horizontal runs to the side cross everything in their channel.
+- Back edges route up the outside of the diagram unless also marked `cut`; long horizontal runs to the side cross everything in their channel.
+- Cuts are hand-marked only; choosing them automatically (scoring awkward wires and cutting the worst) is not done yet.
 - Threads route around their own endpoint nodes and nodes directly in the way, but not around everything. Labels sit on the side run.
 - Dense graphs (see the random ones) get long full-width horizontal runs. A wire with sinks far apart is still one trunk; splitting a trunk earlier would sometimes be better.
 - Barriers stay where the LP puts them; the straightening pass only moves fixed nodes.

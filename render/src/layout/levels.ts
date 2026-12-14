@@ -52,7 +52,7 @@ export interface LevelGraph {
 }
 
 export function assignLevels<R>(s: Structure<R>, constraints: { left: OrderRef; right: OrderRef }[]): LevelGraph {
-  const separations: Array<[NodeId, NodeId]> = [];
+  const separations: Array<[NodeId, NodeId]> = [...s.separations];
   for (let iter = 0; iter < 50; iter++) {
     const levelOf = solveLevels(s, separations);
     const lg = buildLevelGraph(s, levelOf);

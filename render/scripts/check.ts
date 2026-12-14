@@ -57,6 +57,18 @@ for (const ex of [...examples, ...fuzz]) {
     });
   }
   ok(lay.threads.length === (g.threads ?? []).length, ex.name, 'threads missing');
+  // cuts: one source stub per cut port, one level below it; one sink stub per cut edge, one level above its sink
+  for (const e of g.edges) {
+    if (!e.cut) continue;
+    const srcLevel = byId.get(e.from.node)!.level;
+    const sStub = lay.nodes.find((n) => n.cut?.end === 'source' && n.cut.wire.node === e.from.node && n.cut.wire.port === e.from.port);
+    ok(!!sStub && sStub.level === srcLevel + 1, ex.name, `source stub for ${e.from.node}.${e.from.port} missing or misplaced`);
+    const tw = lay.wires.find((w) => w.cutFrom?.node === e.from.node && w.cutFrom.port === e.from.port && w.sinks.some((k) => k.node === e.to.node && k.port === e.to.port));
+    const tStub = tw && byId.get(tw.source.node);
+    ok(!!tStub?.cut && tStub.level === byId.get(e.to.node)!.level - 1 && tStub.cut.label === sStub?.cut?.label, ex.name, `sink stub for edge to ${e.to.node}.${e.to.port} missing or misplaced`);
+  }
+  const stubs = new Set(lay.nodes.filter((n) => n.cut).map((n) => n.id));
+  for (const w of lay.wires) ok(!w.sinks.some((k) => stubs.has(k.node)) || w.paths.length === w.sinks.length, ex.name, 'stub wire paths');
   const ms = performance.now() - t0;
   if (ms > 500) console.log(`slow: ${ex.name} ${ms.toFixed(0)}ms (${g.nodes.length} nodes)`);
 }

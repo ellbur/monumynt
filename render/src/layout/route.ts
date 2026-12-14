@@ -242,6 +242,7 @@ export function route<R>(
       height: h,
       inputs: info.node.inputs.map((q) => ({ id: q.id, kind: q.kind, x: xr.portX.get(`${id}\u0000${q.id}`)!, y: top })),
       outputs: info.node.outputs.map((q) => ({ id: q.id, kind: q.kind, x: xr.portX.get(`${id}\u0000${q.id}`)!, y: top + h })),
+      ...(info.cut ? { cut: info.cut } : {}),
     };
     nodes.push(p);
     nodeBox.set(id, p);
@@ -340,6 +341,7 @@ export function route<R>(
       sinks: net.sinks,
       kind: net.kind,
       back: net.back,
+      ...(net.cutFrom ? { cutFrom: net.cutFrom } : {}),
       paths: sinkPts.map((p) => tree.path(src, p)),
       junctions: tree.junctions(),
     });

@@ -30,7 +30,7 @@ export const defaultLayoutOptions: LayoutOptions = {
 
 export function layout<R>(graph: Graph<R>, options: Partial<LayoutOptions> = {}): LayoutResult {
   const o = { ...defaultLayoutOptions, ...options };
-  const s = buildStructure(graph);
+  const s = buildStructure(graph, o);
   const lg = assignLevels(s, graph.constraints ?? []);
   const ord = orderLevels(s, lg);
   const xr = assignX(s, lg, ord, o);

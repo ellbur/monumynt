@@ -299,51 +299,9 @@ export const examples: Example[] = [
     },
   },
   ...wireConstraintPair(),
-  {
-    name: 'kitchen-sink',
-    title: 'Everything together',
-    description: 'Nested iteration, a barrier, fan-out across levels, a thread and a back edge in one diagram.',
-    graph: {
-      nodes: [
-        src('cfg', 'config'),
-        src('orders', 'orders'),
-        op('unc', 'uncollect', ['l'], ['f:flow', 'o']),
-        op('price', 'price', ['o', 'cfg'], ['f:flow', 'p']),
-        op('stock', 'stock', ['o'], ['f:flow', 's']),
-        barrier('all', { label: 'all', inputs: ['f1:flow@F', 'p@P', 'f2:flow', 's@S'], outputs: ['f:flow@F', 'p@P', 's@S'] }),
-        op('j', 'join', ['outer:flow', 'inner:flow'], ['f:flow'], 'flowop'),
-        op('line', 'line total', ['p', 's', 'cfg'], ['t']),
-        op('acc', 'running +', ['prev', 't'], ['sum']),
-        op('col', 'collect', ['f:flow', 'v', 'w'], ['l'], 'flowop'),
-        op('rep', 'report', ['l', 'cfg'], ['r', 'retry']),
-        sink('out', 'invoice'),
-      ],
-      edges: [
-        E('orders.out', 'unc.l'),
-        E('unc.o', 'price.o'),
-        E('cfg.out', 'price.cfg'),
-        E('unc.o', 'stock.o'),
-        E('price.f', 'all.f1'),
-        E('price.p', 'all.p'),
-        E('stock.f', 'all.f2'),
-        E('stock.s', 'all.s'),
-        E('unc.f', 'j.outer'),
-        E('all.f', 'j.inner'),
-        E('all.p', 'line.p'),
-        E('all.s', 'line.s'),
-        E('cfg.out', 'line.cfg'),
-        E('line.t', 'acc.t'),
-        E('j.f', 'col.f'),
-        E('line.t', 'col.v'),
-        E('acc.sum', 'col.w'),
-        E('col.l', 'rep.l'),
-        E('cfg.out', 'rep.cfg'),
-        E('rep.r', 'out.in'),
-        E('rep.retry', 'unc.l', { back: true }),
-      ],
-      threads: [{ id: 'prev', from: { wire: ref('acc.sum') }, to: { port: ref('acc.prev') }, label: 'previous' }],
-    },
-  },
+  kitchenSink(false),
+  ...cutExamples(),
+
 ];
 
 function barrierOrderPair(): Example[] {
@@ -415,4 +373,88 @@ function wireConstraintPair(): Example[] {
     },
   });
   return [make(false), make(true)];
+}
+
+function kitchenSink(cuts: boolean): Example {
+  return {
+      name: cuts ? 'kitchen-sink-cuts' : 'kitchen-sink',
+      title: cuts ? 'Everything together, with cuts' : 'Everything together',
+      description: cuts
+        ? 'The same diagram with config’s two far branches cut (one shared label, two sink stubs) and the back edge drawn as a cut instead of a route up the side.'
+        : 'Nested iteration, a barrier, fan-out across levels, a thread and a back edge in one diagram.',
+      graph: {
+        nodes: [
+          src('cfg', 'config'),
+          src('orders', 'orders'),
+          op('unc', 'uncollect', ['l'], ['f:flow', 'o']),
+          op('price', 'price', ['o', 'cfg'], ['f:flow', 'p']),
+          op('stock', 'stock', ['o'], ['f:flow', 's']),
+          barrier('all', { label: 'all', inputs: ['f1:flow@F', 'p@P', 'f2:flow', 's@S'], outputs: ['f:flow@F', 'p@P', 's@S'] }),
+          op('j', 'join', ['outer:flow', 'inner:flow'], ['f:flow'], 'flowop'),
+          op('line', 'line total', ['p', 's', 'cfg'], ['t']),
+          op('acc', 'running +', ['prev', 't'], ['sum']),
+          op('col', 'collect', ['f:flow', 'v', 'w'], ['l'], 'flowop'),
+          op('rep', 'report', ['l', 'cfg'], ['r', 'retry']),
+          sink('out', 'invoice'),
+        ],
+        edges: [
+          E('orders.out', 'unc.l'),
+          E('unc.o', 'price.o'),
+          E('cfg.out', 'price.cfg'),
+          E('unc.o', 'stock.o'),
+          E('price.f', 'all.f1'),
+          E('price.p', 'all.p'),
+          E('stock.f', 'all.f2'),
+          E('stock.s', 'all.s'),
+          E('unc.f', 'j.outer'),
+          E('all.f', 'j.inner'),
+          E('all.p', 'line.p'),
+          E('all.s', 'line.s'),
+          E('cfg.out', 'line.cfg', { cut: cuts }),
+          E('line.t', 'acc.t'),
+          E('j.f', 'col.f'),
+          E('line.t', 'col.v'),
+          E('acc.sum', 'col.w'),
+          E('col.l', 'rep.l'),
+          E('cfg.out', 'rep.cfg', { cut: cuts }),
+          E('rep.r', 'out.in'),
+          E('rep.retry', 'unc.l', { back: true, cut: cuts ? 'retry' : undefined }),
+        ],
+        threads: [{ id: 'prev', from: { wire: ref('acc.sum') }, to: { port: ref('acc.prev') }, label: 'previous' }],
+      },
+    };
+}
+
+function cutExamples(): Example[] {
+  return [
+    {
+      name: 'cut-branch',
+      title: 'Cutting one branch',
+      description: 'The fan-out diagram with only x’s farthest use cut: the nearby branches stay joined to the trunk, the far one becomes a pair of #1 stubs.',
+      graph: {
+        nodes: [
+          src('x', 'x'),
+          src('a0', 'a'),
+          op('f', 'f', ['a', 'b'], ['r']),
+          op('g', 'g', ['a'], ['r']),
+          op('h', 'h', ['a', 'b'], ['r']),
+          op('k', 'k', ['a'], ['r']),
+          op('m', 'm', ['a', 'b'], ['r']),
+          sink('out', 'result'),
+        ],
+        edges: [
+          E('a0.out', 'f.a'),
+          E('x.out', 'f.b'),
+          E('f.r', 'g.a'),
+          E('g.r', 'h.a'),
+          E('x.out', 'h.b'),
+          E('h.r', 'k.a'),
+          E('k.r', 'm.a'),
+          E('x.out', 'm.b', { cut: true }),
+          E('m.r', 'out.in'),
+        ],
+      },
+    },
+    kitchenSink(true),
+  ];
 }
