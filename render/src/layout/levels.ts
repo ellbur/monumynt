@@ -83,14 +83,34 @@ function solveLevels<R>(s: Structure<R>, separations: Array<[NodeId, NodeId]>): 
     }
   }
   for (const [a, b] of separations) lp.atLeast([[L(b), 1], [L(a), -1]], 1);
+  // Pinned nodes: top ones sit at or above everything, bottom ones at or below.
+  const pins = pinned(s);
+  for (const [p, where] of pins)
+    for (const id of s.nodes.keys())
+      if (id !== p && pins.get(id) !== where)
+        lp.atLeast(where === 'top' ? [[L(id), 1], [L(p), -1]] : [[L(p), 1], [L(id), -1]], 0);
+  // ... and all pinned to one edge share a level.
+  for (const where of ['top', 'bottom'] as const) {
+    const same = [...pins].filter(([, w]) => w === where).map(([p]) => p);
+    for (let i = 0; i + 1 < same.length; i++) lp.equal([[L(same[i]), 1], [L(same[i + 1]), -1]], 0);
+  }
   const sol = lp.solve();
   const levelOf = new Map<NodeId, number>();
   if (sol) {
     for (const id of s.nodes.keys()) levelOf.set(id, Math.round(sol.get(L(id)) ?? 0));
     if (respects(s, levelOf, separations)) return normalize(levelOf);
   }
-  // Fallback: longest path from the sources.
-  return normalize(longestPath(s, separations));
+  // Fallback: longest path from the sources, then pinned nodes moved to the edges.
+  const lv = normalize(longestPath(s, separations));
+  const last = Math.max(0, ...lv.values());
+  for (const [p, where] of pins) lv.set(p, where === 'top' ? 0 : last);
+  return lv;
+}
+
+function pinned<R>(s: Structure<R>): Map<NodeId, 'top' | 'bottom'> {
+  const m = new Map<NodeId, 'top' | 'bottom'>();
+  for (const [id, info] of s.nodes) if (info.node.pin) m.set(id, info.node.pin);
+  return m;
 }
 
 function respects<R>(s: Structure<R>, lv: Map<NodeId, number>, sep: Array<[NodeId, NodeId]>) {

@@ -47,6 +47,11 @@ export interface FixedNode<R> {
   height: number;
   inputs: FixedPort[];
   outputs: FixedPort[];
+  /**
+   * Pin to the first level (`top`: a wire coming in from elsewhere) or the
+   * last level (`bottom`: a wire going on elsewhere).
+   */
+  pin?: 'top' | 'bottom';
   render: (placed: PlacedNode) => R;
 }
 
@@ -87,6 +92,11 @@ export interface ElasticNode<R> {
   /** Extra length past the outermost columns on each side (or per side). */
   padding?: number | { left: number; right: number };
   minWidth?: number;
+  /**
+   * Pin to the first level (`top`: a wire coming in from elsewhere) or the
+   * last level (`bottom`: a wire going on elsewhere).
+   */
+  pin?: 'top' | 'bottom';
   render: (placed: PlacedNode) => R;
 }
 

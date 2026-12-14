@@ -16,7 +16,7 @@
 //   order a < b < wire f.out       # left-to-right order
 
 import type { Edge, Graph, GraphNode, OrderConstraint, OrderRef, PortRef, Thread, ThreadAnchor } from '../model.js';
-import { barrier, textNode } from '../svg/index.js';
+import { barrier, textNode, wireLabel } from '../svg/index.js';
 
 export class DiagramError extends Error {
   constructor(public line: number, message: string) {
@@ -31,7 +31,7 @@ export class DiagramError extends Error {
 type Tok = { t: 'id' | 'str' | 'p'; v: string };
 
 const ID = /^[A-Za-z0-9_][A-Za-z0-9_']*/;
-const PUNCT = ['->', '~~', '(', ')', '{', '}', '.', ',', ':', '<'];
+const PUNCT = ['->', '~~', '~', '(', ')', '{', '}', '.', ',', ':', '<'];
 
 function tokenize(text: string, line: number): Tok[] {
   const toks: Tok[] = [];
@@ -123,6 +123,8 @@ interface Endpoint {
   port?: string;
   /** `id "label"` inside a wire labels the node in passing. */
   label?: string;
+  /** A wire-end label (`"text"`, or `~"text"` unpinned) instead of a node. */
+  end?: { text: string; pinned: boolean };
 }
 
 type Stmt =
@@ -168,6 +170,10 @@ function parsePortDecl(L: Line): PortDecl {
 }
 
 function parseEndpoint(L: Line): Endpoint {
+  const free = L.eat('~');
+  const text = L.str();
+  if (text !== undefined) return { node: '', end: { text, pinned: !free } };
+  if (free) L.fail('expected a label after ~');
   const node = L.id('a node');
   if (L.eat('.')) return { node, port: L.id('a port name') };
   return { node, label: L.str() };
@@ -298,6 +304,7 @@ interface NodeBuild {
   inputs: PortDecl[];
   outputs: PortDecl[];
   barrier?: Extract<Stmt, { s: 'barrier' }>;
+  wireLabel?: { text: string; end: 'source' | 'sink'; pin?: 'top' | 'bottom' };
 }
 
 export interface ParsedDiagram {
@@ -383,6 +390,26 @@ export function parseDiagram(text: string): ParsedDiagram {
     return p;
   };
 
+  // Wire-end labels become label nodes of their own, one per mention.
+  let labels = 0;
+  for (const st of stmts) {
+    if (st.s !== 'wire') continue;
+    st.chain.forEach((group, i) => {
+      for (const e of group) {
+        if (!e.end) continue;
+        const end = i === 0 ? 'source' : i === st.chain.length - 1 ? 'sink' : undefined;
+        if (!end) throw new DiagramError(st.line, `a label can only start or end a wire ("${e.end.text}")`);
+        e.node = `label${++labels}`;
+        const port = { id: end === 'source' ? 'out' : 'in' };
+        nodes.set(e.node, {
+          id: e.node, line: st.line, label: e.end.text, isBarrier: false,
+          inputs: end === 'sink' ? [port] : [], outputs: end === 'source' ? [port] : [],
+          wireLabel: { text: e.end.text, end, pin: e.end.pinned ? (end === 'source' ? 'top' : 'bottom') : undefined },
+        });
+      }
+    });
+  }
+
   const edges: Edge[] = [];
   for (const st of stmts) {
     if (st.s !== 'wire') continue;
@@ -409,10 +436,18 @@ export function parseDiagram(text: string): ParsedDiagram {
           if (st.back) e.back = true;
           if (st.cut !== undefined) e.cut = st.cut;
           if (st.weight !== undefined) e.weight = st.weight;
+          if (a.end || b.end) e.cut = false; // a label already marks a loose end
           edges.push(e);
         }
       }
     }
+  }
+
+  // A label starting a wire has no kind of its own: it takes the kind of the port it feeds.
+  for (const e of edges) {
+    const src = nodes.get(e.from.node)!;
+    if (!src.wireLabel || src.outputs[0].kind) continue;
+    src.outputs[0].kind = nodes.get(e.to.node)!.inputs.find((q) => q.id === e.to.port)!.kind;
   }
 
   /** Resolves a thread or order anchor that names a port (or a node with one obvious port). */
@@ -449,6 +484,10 @@ export function parseDiagram(text: string): ParsedDiagram {
   const graphNodes: GraphNode<string>[] = [...nodes.values()]
     .sort((a, b) => a.line - b.line)
     .map((nb) => {
+      if (nb.wireLabel) {
+        const w = nb.wireLabel;
+        return wireLabel(nb.id, w.text, w.end, { kind: (w.end === 'source' ? nb.outputs : nb.inputs)[0].kind, pin: w.pin });
+      }
       if (!nb.barrier) return textNode(nb.id, nb.label, { inputs: nb.inputs, outputs: nb.outputs });
       const b = nb.barrier;
       const cols = b.columns.map((c, i) => `c${i}`);

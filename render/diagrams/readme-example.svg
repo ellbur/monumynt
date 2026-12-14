@@ -11,6 +11,7 @@
 .mn-svg .port.kind-case { fill: #7a4fb0; }
 .mn-svg .barrier-bar { fill: #333; }
 .mn-svg .barrier.alternative .barrier-bar { fill: #7a4fb0; }
+.mn-svg .wire-label-text { font-size: 13px; fill: #444; text-anchor: middle; dominant-baseline: central; }
 .mn-svg .barrier-label { font-size: 11px; fill: #666; text-anchor: end; dominant-baseline: central; font-style: italic; }
 .mn-svg .barrier .port { fill: #fff; stroke: #333; stroke-width: 1; }
 .mn-svg .wire path { fill: none; stroke: #555; stroke-width: 1.6; }

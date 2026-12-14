@@ -50,11 +50,10 @@ A flow wire represents the enclosing control context that a value belongs to —
 ```diagram wire-sides
 risky "might fail" -> (err:flow val)
 open "uncollect list" -> (lf:flow el)
-risky.err -> ef "error flow"
-risky.val -> v "value"
-open.lf -> lf "list flow"
-open.el -> e "element"
-order ef < v < lf < e
+risky.err -> "error flow"
+risky.val -> "value"
+open.lf -> "list flow"
+open.el -> "element"
 ```
 
 ![diagram wire-sides](diagrams/wire-sides.svg)
@@ -87,6 +86,7 @@ list flow   A case   A value         list flow   A value   A case
 ```diagram case-on-left
 u "uncollect list" -> (f:flow e)
 split "case split" (x) -> (ac:case av)
+"list" -> u
 u.e -> split
 barrier stop "stop at A" {
   f:flow -> f2:flow
@@ -94,8 +94,8 @@ barrier stop "stop at A" {
 }
 u.f -> stop.f
 split.ac -> stop.c
-stop.f2 -> rest "list flow"
-split.av -> dangle "A value (dangles)"
+stop.f2 -> "list flow"
+split.av -> "A value (dangles)"
 ```
 
 ![diagram case-on-left](diagrams/case-on-left.svg)
@@ -103,6 +103,7 @@ split.av -> dangle "A value (dangles)"
 ```diagram case-on-right
 u "uncollect list" -> (f:flow e)
 split "case split" (x) -> (av ac:case)
+"list" -> u
 u.e -> split
 barrier stop "stop at A" {
   f:flow -> f2:flow
@@ -112,8 +113,8 @@ barrier stop "stop at A" {
 u.f -> stop.f
 split.av -> stop.v
 split.ac -> stop.c
-stop.f2 -> rest "flow"
-stop.v2 -> caught "A value (caught)"
+stop.f2 -> "flow"
+stop.v2 -> "A value (caught)"
 ```
 
 ![diagram case-on-right](diagrams/case-on-right.svg)
@@ -147,9 +148,6 @@ Three async `(flow, value)` pairs enter the barrier. Coming out, the three flow 
 ```
 
 ```diagram product-barrier
-a1 "async 1" -> (f:flow v)
-a2 "async 2" -> (f:flow v)
-a3 "async 3" -> (f:flow v)
 barrier all "all" {
   f1:flow -> f:flow
   v1 -> w1
@@ -158,17 +156,16 @@ barrier all "all" {
   f3:flow ->
   v3 -> w3
 }
-a1.f -> all.f1
-a1.v -> all.v1
-a2.f -> all.f2
-a2.v -> all.v2
-a3.f -> all.f3
-a3.v -> all.v3
-all.f -> f "f"
-all.w1 -> v1 "v1"
-all.w2 -> v2 "v2"
-all.w3 -> v3 "v3"
-order f < v1 < v2 < v3
+"f1" -> all.f1
+"v1" -> all.v1
+"f2" -> all.f2
+"v2" -> all.v2
+"f3" -> all.f3
+"v3" -> all.v3
+all.f -> "f"
+all.w1 -> "v1"
+all.w2 -> "v2"
+all.w3 -> "v3"
 ```
 
 ![diagram product-barrier](diagrams/product-barrier.svg)
@@ -188,9 +185,6 @@ The same three async `(flow, value)` pairs enter an alternative barrier. Coming 
 ```
 
 ```diagram alternative-barrier
-a1 "async 1" -> (f:flow v)
-a2 "async 2" -> (f:flow v)
-a3 "async 3" -> (f:flow v)
 barrier race "race" {
   f1:flow -> f:flow
   v1 -> w1
@@ -202,20 +196,19 @@ barrier race "race" {
   v3 -> w3
   -> c3:case
 }
-a1.f -> race.f1
-a1.v -> race.v1
-a2.f -> race.f2
-a2.v -> race.v2
-a3.f -> race.f3
-a3.v -> race.v3
-race.f -> f "f"
-race.w1 -> v1 "v1"
-race.c1 -> c1 "c1"
-race.w2 -> v2 "v2"
-race.c2 -> c2 "c2"
-race.w3 -> v3 "v3"
-race.c3 -> c3 "c3"
-order f < v1 < c1 < v2 < c2 < v3 < c3
+"f1" -> race.f1
+"v1" -> race.v1
+"f2" -> race.f2
+"v2" -> race.v2
+"f3" -> race.f3
+"v3" -> race.v3
+race.f -> "f"
+race.w1 -> "v1"
+race.c1 -> "c1"
+race.w2 -> "v2"
+race.c2 -> "c2"
+race.w3 -> "v3"
+race.c3 -> "c3"
 ```
 
 ![diagram alternative-barrier](diagrams/alternative-barrier.svg)
@@ -254,13 +247,12 @@ Instead of passing a callback to `map`, you **uncollect** a list into a list flo
 ```
 
 ```diagram uncollect-collect
-xs "list"
 u "uncollect" (list) -> (flow:flow element)
 c "collect" (flow:flow item) -> (list)
-xs -> u
+"list" -> u
 u.element -> double "× 2" -> c.item
 u.flow -> c.flow
-c -> out "doubled list"
+c -> "doubled list"
 ```
 
 ![diagram uncollect-collect](diagrams/uncollect-collect.svg)

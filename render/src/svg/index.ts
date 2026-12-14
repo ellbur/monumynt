@@ -68,6 +68,40 @@ function portDots(pl: PlacedNode) {
 }
 
 // ---------------------------------------------------------------------------
+// Wire-end label
+// ---------------------------------------------------------------------------
+
+export interface WireLabelOptions {
+  /** Kind of the label's one port (colours nothing itself; the wire's source port does). */
+  kind?: string;
+  /** Pin to the top or bottom edge of the diagram. */
+  pin?: 'top' | 'bottom';
+}
+
+/**
+ * Not an operation: just text marking a loose end of a wire. A `source`
+ * label is where a wire comes in from elsewhere (one output, at the bottom
+ * of the text); a `sink` label is where it goes on elsewhere (one input, on top).
+ */
+export function wireLabel(id: string, text: string, end: 'source' | 'sink', opts: WireLabelOptions = {}): FixedNode<string> {
+  const width = Math.max(16, text.length * CHAR_W + 8);
+  const port = [{ id: end === 'source' ? 'out' : 'in', kind: opts.kind, x: width / 2 }];
+  return {
+    type: 'fixed',
+    id,
+    width,
+    height: 18,
+    inputs: end === 'sink' ? port : [],
+    outputs: end === 'source' ? port : [],
+    pin: opts.pin,
+    render: (pl: PlacedNode) =>
+      `<g class="node wire-label ${end}" data-node="${esc(id)}">` +
+      `<text class="wire-label-text" x="${n(pl.x + pl.width / 2)}" y="${n(pl.y + pl.height / 2)}">${esc(text)}</text>` +
+      `</g>`,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Barrier
 // ---------------------------------------------------------------------------
 
@@ -177,6 +211,7 @@ export const STYLESHEET = `
 .mn-svg .port.kind-case { fill: #7a4fb0; }
 .mn-svg .barrier-bar { fill: #333; }
 .mn-svg .barrier.alternative .barrier-bar { fill: #7a4fb0; }
+.mn-svg .wire-label-text { font-size: 13px; fill: #444; text-anchor: middle; dominant-baseline: central; }
 .mn-svg .barrier-label { font-size: 11px; fill: #666; text-anchor: end; dominant-baseline: central; font-style: italic; }
 .mn-svg .barrier .port { fill: #fff; stroke: #333; stroke-width: 1; }
 .mn-svg .wire path { fill: none; stroke: #555; stroke-width: 1.6; }

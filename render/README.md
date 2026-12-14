@@ -53,6 +53,20 @@ src "items" -> (each)       # outputs only
 - A label can be given in passing: `k "key" -> j.b`.
 - In the middle of a chain, a port name means the input: in `a -> f.x -> b`, the wire to `b` leaves from f's default output.
 
+**Labels on wire ends.** A bare string at either end of a wire is a label: just text, no box, not an operation. It marks a wire that comes in from elsewhere or goes on elsewhere:
+```
+"from the caller" -> f      # comes in from elsewhere: pinned to the top row
+f.err -> "error flow"       # goes on elsewhere: pinned to the bottom row
+"value" -> "value"          # a wire running the full height, beside everything else
+g -> ~"note"                # ~ leaves a label unpinned: it sits right by its wire
+```
+- Each string is its own label; two identical strings are two labels.
+- A label can only start or end a wire, never sit in the middle.
+- A starting label takes the kind (colour) of the port it feeds, unless the wire says `:kind`.
+- Wires to and from labels are never cut automatically, since a label already marks a loose end.
+
+Any node can be pinned like this (`pin: 'top' | 'bottom'` in the model). Every top-pinned node shares the first level, and every bottom-pinned node shares the last.
+
 **Wire options** come after the wire and apply to every hop on the line:
 - `:kind`, e.g. `:case`, `:flow`. The kind is a style tag that sets the colour. It belongs to the *source port*, so it colours that port's whole wire.
 - `back`: a back edge, drawn up the side.

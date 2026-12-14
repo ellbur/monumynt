@@ -23,6 +23,7 @@ const dslTexts: Record<string, string> = {
     'use.out ~~ wire j.c "same row"', 'order use < other',
     'cfg "config"', 'cfg -> use cut "cfg"', 'use -> loop -> use.back back',
   ].join('\n'),
+  labels: `j "join" (o:flow i:flow) -> (f:flow)\n"outer" -> j.o\n"inner" -> j.i\nj -> "combined"\n"value" -> "value"\nj -> ~"free"`,
 };
 const dsl = Object.entries(dslTexts).map(([name, text]) => ({ name: `dsl-${name}`, graph: parseDiagram(text).graph }));
 {
@@ -43,6 +44,12 @@ const dsl = Object.entries(dslTexts).map(([name, text]) => ({ name: `dsl-${name}
   ok(ge.threads!.length === 1 && 'wire' in ge.threads![0].to && ge.threads![0].label === 'same row', T, 'thread to a wire');
   ok(ge.constraints!.length === 1, T, 'order');
   ok(node('barrier', 'k').type === 'fixed' && ge.nodes.indexOf(node('barrier', 'k')) < ge.nodes.indexOf(node('barrier', 'use')), T, 'node order follows the text');
+  const lb = g('labels');
+  const lab = (text: string, pin?: string) => lb.nodes.filter((n) => n.type === 'fixed' && n.pin === pin && n.render({ id: '', level: 0, x: 0, y: 0, width: 0, height: 0, inputs: [], outputs: [] }).includes(`>${text}<`));
+  ok(lab('outer', 'top').length === 1 && lab('combined', 'bottom').length === 1 && lab('free').length === 1, T, 'labels: pinned by default, ~ unpinned');
+  ok(lab('value', 'top').length === 1 && lab('value', 'bottom').length === 1, T, 'labels: each mention is its own label');
+  ok(lb.edges.every((e) => e.cut === false), T, 'labels: wires to and from labels are never cut automatically');
+  ok(lab('outer', 'top')[0].outputs[0].kind === 'flow', T, 'labels: a source label takes the kind of the port it feeds');
   const errs: Array<[string, number, RegExp]> = [
     ['a -> b\nc -> b.in', 2, /already has a wire/],
     ['a -> b sideways', 1, /unknown wire option/],
@@ -53,6 +60,7 @@ const dsl = Object.entries(dslTexts).map(([name, text]) => ({ name: `dsl-${name}
     ['f\nf', 2, /declared twice/],
     ['a ~~ b', 1, /no node a/],
     ['a "unclosed', 1, /unclosed string/],
+    ['a -> "mid" -> b', 1, /only start or end/],
   ];
   for (const [text, line, re] of errs) {
     let e: unknown;
@@ -78,6 +86,10 @@ for (const ex of [...examples, ...dsl, ...fuzz]) {
     ns.sort((a, b) => a.x - b.x);
     for (let i = 0; i + 1 < ns.length; i++) ok(ns[i].x + ns[i].width <= ns[i + 1].x + 0.5, ex.name, `overlap on level ${l}: ${ns[i].id} / ${ns[i + 1].id}`);
   }
+  // pinned nodes sit on the first / last level
+  const lastLevel = Math.max(...lay.nodes.map((n) => n.level));
+  for (const n of g.nodes)
+    if (n.pin) ok(byId.get(n.id)!.level === (n.pin === 'top' ? 0 : lastLevel), ex.name, `${n.id} not pinned to the ${n.pin}`);
   // node ordering constraints hold where both share a level
   for (const c of g.constraints ?? []) {
     if (!('node' in c.left) || !('node' in c.right)) continue;
