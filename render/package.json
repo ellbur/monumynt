@@ -1,0 +1,21 @@
+{
+  "name": "monumynt-render",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "check": "tsx scripts/check.ts",
+    "gallery": "tsx scripts/build-gallery.ts"
+  },
+  "dependencies": {
+    "javascript-lp-solver": "^1.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
+  }
+}

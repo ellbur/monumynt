@@ -1,0 +1,233 @@
+// The generic input to the layout: a directed graph of nodes with ordered
+// ports, plus barriers (elastic nodes), ordering constraints, and threads.
+//
+// Nothing here knows about Monumynt's language constructs. A "kind" on a
+// port is an opaque style tag that the layout carries through to the
+// renderer untouched.
+//
+// Rendering is generic over R, following the old a-visual-language design:
+// each node carries its own render function, so any node look can be
+// plugged in (text boxes are just the first implementation). Wires and
+// threads are rendered by a Renderer<R> supplied at render time.
+
+export type NodeId = string;
+export type PortId = string;
+
+export interface Point {
+  x: number;
+  y: number;
+}
+
+/** A port on a node. Port ids are unique within a node (inputs and outputs together). */
+export interface PortRef {
+  node: NodeId;
+  port: PortId;
+}
+
+// ---------------------------------------------------------------------------
+// Nodes
+// ---------------------------------------------------------------------------
+
+export interface FixedPort {
+  id: PortId;
+  /** Horizontal offset from the node's left edge. */
+  x: number;
+  /** Opaque style tag (e.g. "value", "flow", "case"), passed to the renderer. */
+  kind?: string;
+}
+
+/**
+ * A node with a fixed size and fixed port positions. Inputs sit on the top
+ * edge, outputs on the bottom edge.
+ */
+export interface FixedNode<R> {
+  type: 'fixed';
+  id: NodeId;
+  width: number;
+  height: number;
+  inputs: FixedPort[];
+  outputs: FixedPort[];
+  render: (placed: PlacedNode) => R;
+}
+
+export interface ElasticPort {
+  id: PortId;
+  kind?: string;
+  /**
+   * Ports sharing a column share an x position: an input and an output in
+   * the same column are a wire passing straight through the barrier.
+   * A column holds at most one input and one output. Ports without a column
+   * get a column of their own.
+   */
+  column?: string;
+}
+
+/**
+ * A barrier: a segment that stretches horizontally. The layout chooses its
+ * width and where each column sits along it, and (within the allowed
+ * partial order) the order of the columns. It occupies a single level,
+ * below all of its inputs.
+ */
+export interface ElasticNode<R> {
+  type: 'elastic';
+  id: NodeId;
+  height: number;
+  inputs: ElasticPort[];
+  outputs: ElasticPort[];
+  /**
+   * If true (the default), the listed order of `inputs` is a required
+   * left-to-right order, and likewise for `outputs`. If false, only the
+   * explicit `order` pairs constrain the columns.
+   */
+  orderedPorts?: boolean;
+  /** Extra [left, right] port pairs: left's column must be left of right's. */
+  order?: Array<[PortId, PortId]>;
+  /** Minimum gap between adjacent columns. */
+  columnGap?: number;
+  /** Extra length past the outermost columns on each side (or per side). */
+  padding?: number | { left: number; right: number };
+  minWidth?: number;
+  render: (placed: PlacedNode) => R;
+}
+
+export type GraphNode<R> = FixedNode<R> | ElasticNode<R>;
+
+// ---------------------------------------------------------------------------
+// Edges, constraints, threads
+// ---------------------------------------------------------------------------
+
+export interface Edge {
+  from: PortRef;
+  to: PortRef;
+  /**
+   * A back edge (e.g. a loop) is left out of level assignment and routed
+   * up the side of the diagram. Cycles not marked are found and treated as
+   * back edges automatically.
+   */
+  back?: boolean;
+  /** How strongly this edge wants to be straight (default 1). */
+  weight?: number;
+}
+
+/**
+ * Something that can be ordered horizontally. A wire is named by the
+ * output port it leaves from (all edges from one port are one wire).
+ */
+export type OrderRef = { node: NodeId } | { wire: PortRef };
+
+/**
+ * `left` must be left of `right` on every level where both appear.
+ * Node-vs-node constraints that cannot be met on one level are met by
+ * pushing one node to a lower level.
+ */
+export interface OrderConstraint {
+  left: OrderRef;
+  right: OrderRef;
+}
+
+/** Where a thread attaches: a port, or a wire (named by its source port). */
+export type ThreadAnchor = { port: PortRef } | { wire: PortRef };
+
+/**
+ * A thread: a dotted connector saying two parts of the diagram correspond.
+ * Threads are drawn over the finished layout and do not affect it.
+ */
+export interface Thread {
+  id: string;
+  from: ThreadAnchor;
+  to: ThreadAnchor;
+  label?: string;
+  kind?: string;
+}
+
+export interface Graph<R> {
+  nodes: GraphNode<R>[];
+  edges: Edge[];
+  constraints?: OrderConstraint[];
+  threads?: Thread[];
+}
+
+// ---------------------------------------------------------------------------
+// Layout output (pure geometry, no R)
+// ---------------------------------------------------------------------------
+
+export interface PlacedPort {
+  id: PortId;
+  x: number;
+  y: number;
+  kind?: string;
+}
+
+export interface PlacedNode {
+  id: NodeId;
+  level: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  inputs: PlacedPort[];
+  outputs: PlacedPort[];
+}
+
+/**
+ * One wire: everything leaving one output port. Drawn as a tree: `paths`
+ * holds one polyline per sink, from the source; shared stretches overlap
+ * exactly. `junctions` are the points where the tree branches.
+ */
+export interface PlacedWire {
+  id: string;
+  source: PortRef;
+  sinks: PortRef[];
+  kind?: string;
+  back: boolean;
+  paths: Point[][];
+  junctions: Point[];
+}
+
+export interface PlacedThread {
+  id: string;
+  from: Point;
+  to: Point;
+  /**
+   * The route, from `from` to `to`: it leaves an input port upward, an
+   * output port downward, a wire sideways, and goes around nodes in the
+   * way. Renderers usually round its corners.
+   */
+  path: Point[];
+  labelAt: Point;
+  label?: string;
+  kind?: string;
+}
+
+export interface LayoutResult {
+  width: number;
+  height: number;
+  nodes: PlacedNode[];
+  wires: PlacedWire[];
+  threads: PlacedThread[];
+  /** Diagnostics: constraints that had to be dropped, etc. */
+  warnings: string[];
+  stats: { crossings: number; levels: number };
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+export interface Renderer<R> {
+  wire: (wire: PlacedWire) => R;
+  thread: (thread: PlacedThread) => R;
+  assemble: (parts: { wires: R[]; nodes: R[]; threads: R[] }, size: { width: number; height: number }) => R;
+}
+
+export function render<R>(graph: Graph<R>, layout: LayoutResult, renderer: Renderer<R>): R {
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  return renderer.assemble(
+    {
+      wires: layout.wires.map(renderer.wire),
+      nodes: layout.nodes.map((p) => byId.get(p.id)!.render(p)),
+      threads: layout.threads.map(renderer.thread),
+    },
+    { width: layout.width, height: layout.height },
+  );
+}

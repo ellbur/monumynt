@@ -1,0 +1,194 @@
+// SVG implementation of the generic rendering interface, with R = string
+// (works the same in the browser and in Node). Elements carry ids and
+// data attributes so they can be picked out for clicking and animation.
+//
+// Node builders: textNode (a labelled box) and barrier (a stretchy bar).
+// Others can be added freely -- a node is anything with a size, ports,
+// and a render function.
+
+import type { ElasticNode, FixedNode, PlacedNode, PlacedThread, PlacedWire, Point, Renderer } from '../model.js';
+
+export const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const n = (v: number) => (Math.round(v * 10) / 10).toString();
+const cls = (kind?: string) => (kind ? ` kind-${esc(kind)}` : '');
+
+// ---------------------------------------------------------------------------
+// Port shorthand: "name", "name:kind", "name:kind@column", "name@column"
+// ---------------------------------------------------------------------------
+
+export type PortSpec = string | { id: string; kind?: string; column?: string };
+
+export function parsePort(p: PortSpec): { id: string; kind?: string; column?: string } {
+  if (typeof p !== 'string') return p;
+  const m = /^([^:@]+)(?::([^@]+))?(?:@(.+))?$/.exec(p);
+  if (!m) throw new Error(`bad port spec ${p}`);
+  return { id: m[1], kind: m[2], column: m[3] };
+}
+
+// ---------------------------------------------------------------------------
+// Text node
+// ---------------------------------------------------------------------------
+
+export const CHAR_W = 7.8; // 13px monospace
+const PORT_SPACING = 18;
+
+export interface TextNodeOptions {
+  inputs?: PortSpec[];
+  outputs?: PortSpec[];
+  /** Extra CSS class for styling (e.g. "source", "sink", "io"). */
+  className?: string;
+}
+
+export function textNode(id: string, label: string, opts: TextNodeOptions = {}): FixedNode<string> {
+  const ins = (opts.inputs ?? []).map(parsePort);
+  const outs = (opts.outputs ?? []).map(parsePort);
+  const width = Math.max(40, label.length * CHAR_W + 24, Math.max(ins.length, outs.length) * PORT_SPACING + 8);
+  const height = 28;
+  const spread = (k: number, i: number) => (width * (i + 0.5)) / k;
+  return {
+    type: 'fixed',
+    id,
+    width,
+    height,
+    inputs: ins.map((p, i) => ({ id: p.id, kind: p.kind, x: spread(ins.length, i) })),
+    outputs: outs.map((p, i) => ({ id: p.id, kind: p.kind, x: spread(outs.length, i) })),
+    render: (pl: PlacedNode) =>
+      `<g class="node text-node${opts.className ? ' ' + esc(opts.className) : ''}" data-node="${esc(id)}">` +
+      `<rect class="node-box" x="${n(pl.x)}" y="${n(pl.y)}" width="${n(pl.width)}" height="${n(pl.height)}" rx="5"/>` +
+      `<text class="node-label" x="${n(pl.x + pl.width / 2)}" y="${n(pl.y + pl.height / 2)}">${esc(label)}</text>` +
+      portDots(pl) +
+      `</g>`,
+  };
+}
+
+function portDots(pl: PlacedNode) {
+  return [...pl.inputs, ...pl.outputs]
+    .map((p) => `<circle class="port${cls(p.kind)}" data-port="${esc(p.id)}" cx="${n(p.x)}" cy="${n(p.y)}" r="2.5"/>`)
+    .join('');
+}
+
+// ---------------------------------------------------------------------------
+// Barrier
+// ---------------------------------------------------------------------------
+
+export interface BarrierOptions {
+  inputs: PortSpec[];
+  outputs: PortSpec[];
+  orderedPorts?: boolean;
+  order?: Array<[string, string]>;
+  label?: string;
+  className?: string;
+}
+
+export function barrier(id: string, opts: BarrierOptions): ElasticNode<string> {
+  const height = 6;
+  const labelW = opts.label ? opts.label.length * 6.6 + 8 : 0;
+  return {
+    type: 'elastic',
+    id,
+    height,
+    padding: { left: 10, right: 10 + labelW },
+    inputs: opts.inputs.map(parsePort),
+    outputs: opts.outputs.map(parsePort),
+    orderedPorts: opts.orderedPorts,
+    order: opts.order,
+    render: (pl: PlacedNode) =>
+      `<g class="node barrier${opts.className ? ' ' + esc(opts.className) : ''}" data-node="${esc(id)}">` +
+      `<rect class="barrier-bar" x="${n(pl.x)}" y="${n(pl.y)}" width="${n(pl.width)}" height="${n(pl.height)}" rx="3"/>` +
+      (opts.label
+        ? `<text class="barrier-label" x="${n(pl.x + pl.width - 4)}" y="${n(pl.y - 7)}">${esc(opts.label)}</text>`
+        : '') +
+      portDots(pl) +
+      `</g>`,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Wires and threads
+// ---------------------------------------------------------------------------
+
+/** Polyline with rounded corners. */
+export function roundedPath(ps: Point[], radius = 7): string {
+  if (ps.length === 0) return '';
+  let d = `M${n(ps[0].x)},${n(ps[0].y)}`;
+  for (let i = 1; i < ps.length - 1; i++) {
+    const a = ps[i - 1], b = ps[i], c = ps[i + 1];
+    const l1 = Math.hypot(b.x - a.x, b.y - a.y), l2 = Math.hypot(c.x - b.x, c.y - b.y);
+    const r = Math.min(radius, l1 / 2, l2 / 2);
+    const p1 = { x: b.x + ((a.x - b.x) / l1) * r, y: b.y + ((a.y - b.y) / l1) * r };
+    const p2 = { x: b.x + ((c.x - b.x) / l2) * r, y: b.y + ((c.y - b.y) / l2) * r };
+    d += ` L${n(p1.x)},${n(p1.y)} Q${n(b.x)},${n(b.y)} ${n(p2.x)},${n(p2.y)}`;
+  }
+  const last = ps[ps.length - 1];
+  d += ` L${n(last.x)},${n(last.y)}`;
+  return d;
+}
+
+export function renderWire(w: PlacedWire): string {
+  return (
+    `<g class="wire${cls(w.kind)}${w.back ? ' back' : ''}" data-wire="${esc(w.id)}" data-source="${esc(w.source.node)}" data-sinks="${esc([...new Set(w.sinks.map((k) => k.node))].join(' '))}">` +
+    w.paths.map((p) => `<path d="${roundedPath(p)}"${w.back ? ' marker-end="url(#arrow)"' : ''}/>`).join('') +
+    w.junctions.map((j) => `<circle class="junction" cx="${n(j.x)}" cy="${n(j.y)}" r="3"/>`).join('') +
+    `</g>`
+  );
+}
+
+export function renderThread(t: PlacedThread): string {
+  const a = t.from, b = t.to;
+  const mid = t.labelAt;
+  let label = '';
+  if (t.label) {
+    const w = t.label.length * 6.6 + 10;
+    label =
+      `<rect class="thread-label-bg" x="${n(mid.x - w / 2)}" y="${n(mid.y - 9)}" width="${n(w)}" height="18" rx="9"/>` +
+      `<text class="thread-label" x="${n(mid.x)}" y="${n(mid.y)}">${esc(t.label)}</text>`;
+  }
+  return (
+    `<g class="thread${cls(t.kind)}" data-thread="${esc(t.id)}">` +
+    `<path d="${roundedPath(t.path, 12)}"/>` +
+    `<circle class="thread-end" cx="${n(a.x)}" cy="${n(a.y)}" r="3"/><circle class="thread-end" cx="${n(b.x)}" cy="${n(b.y)}" r="3"/>` +
+    label +
+    `</g>`
+  );
+}
+
+export const STYLESHEET = `
+.mn-svg { font-family: ui-monospace, Menlo, Consolas, monospace; }
+.mn-svg .background { fill: #fbfbfa; }
+.mn-svg .node-box { fill: #fff; stroke: #333; stroke-width: 1.2; }
+.mn-svg .source .node-box { fill: #f2f6fb; }
+.mn-svg .sink .node-box { fill: #f6f2fb; }
+.mn-svg .flowop .node-box { fill: #eaf5f1; }
+.mn-svg .node-label { font-size: 13px; fill: #222; text-anchor: middle; dominant-baseline: central; }
+.mn-svg .port { fill: #555; }
+.mn-svg .port.kind-flow { fill: #1f7a68; }
+.mn-svg .port.kind-case { fill: #7a4fb0; }
+.mn-svg .barrier-bar { fill: #333; }
+.mn-svg .barrier.alternative .barrier-bar { fill: #7a4fb0; }
+.mn-svg .barrier-label { font-size: 11px; fill: #666; text-anchor: end; font-style: italic; }
+.mn-svg .barrier .port { fill: #fff; stroke: #333; stroke-width: 1; }
+.mn-svg .wire path { fill: none; stroke: #555; stroke-width: 1.6; }
+.mn-svg .wire .junction { fill: #555; }
+.mn-svg .wire.kind-flow path { stroke: #1f7a68; stroke-width: 3.2; }
+.mn-svg .wire.kind-flow .junction { fill: #1f7a68; r: 4; }
+.mn-svg .wire.kind-case path { stroke: #7a4fb0; stroke-width: 2.4; }
+.mn-svg .wire.kind-case .junction { fill: #7a4fb0; }
+.mn-svg .thread path { fill: none; stroke: #d9822b; stroke-width: 2; stroke-dasharray: 2 4; stroke-linecap: round; }
+.mn-svg .thread .thread-end { fill: #d9822b; }
+.mn-svg .thread-label-bg { fill: #fff4e8; stroke: #d9822b; stroke-width: 1; }
+.mn-svg .thread-label { font-size: 11px; fill: #a35a12; text-anchor: middle; dominant-baseline: central; }
+`;
+
+export const svgRenderer: Renderer<string> = {
+  wire: renderWire,
+  thread: renderThread,
+  assemble: (parts, size) =>
+    `<svg xmlns="http://www.w3.org/2000/svg" class="mn-svg" width="${n(size.width)}" height="${n(size.height)}" viewBox="0 0 ${n(size.width)} ${n(size.height)}">` +
+    `<style>${STYLESHEET}</style>` +
+    `<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#555"/></marker></defs>` +
+    `<rect class="background" width="100%" height="100%"/>` +
+    `<g class="wires">${parts.wires.join('')}</g>` +
+    `<g class="nodes">${parts.nodes.join('')}</g>` +
+    `<g class="threads">${parts.threads.join('')}</g>` +
+    `</svg>`,
+};
