@@ -108,9 +108,13 @@ export interface OrderOptions {
   starts: number;
   /** Refine by sifting (each element tried at every allowed position) as well as adjacent swaps. */
   sifting: boolean;
+  /** How an element's partners' positions combine into its sort key. */
+  average: 'mean' | 'median';
+  /** Direction of the first sweep: from the sources down, or from the sinks up. */
+  firstSweep: 'down' | 'up';
 }
 
-export const defaultOrderOptions: OrderOptions = { starts: 8, sifting: false };
+export const defaultOrderOptions: OrderOptions = { starts: 8, sifting: false, average: 'mean', firstSweep: 'down' };
 
 let currentOpts: OrderOptions = defaultOrderOptions;
 
@@ -176,7 +180,7 @@ function sweepAndRefine<R>(
   let best = snapshot(ord);
   let bestC = ctx.totalCrossings(linksBelow);
   for (let iter = 0; iter < 24 && bestC > 0; iter++) {
-    const down = iter % 2 === 0;
+    const down = (iter % 2 === 0) === (currentOpts.firstSweep === 'down');
     const range = down ? [...Array(lg.numLevels).keys()].slice(1) : [...Array(lg.numLevels).keys()].reverse().slice(1);
     for (const l of range) ctx.reorderLevel(l, down ? linksAbove[l] : linksBelow[l], down, colPairs);
     const c = ctx.totalCrossings(linksBelow);
@@ -361,7 +365,7 @@ class OrderContext<R> {
       const base = this.index.get(id)!;
       const key = (c: string) => {
         const t = targets.get(c);
-        return t ? mean(t) : base + (cols.indexOf(c) + 0.5) / cols.length;
+        return t ? avg(t) : base + (cols.indexOf(c) + 0.5) / cols.length;
       };
       const keys = new Map(cols.map((c) => [c, key(c)]));
       this.ord.columns.set(node, constrainedSort(cols, colPairs.get(node)!, (c) => keys.get(c)!));
@@ -374,13 +378,18 @@ class OrderContext<R> {
       if (!targets.has(p.elem)) targets.set(p.elem, []);
       targets.get(p.elem)!.push(this.pos(far(lk)) - this.frac(p) + 0.5);
     }
-    const keys = new Map(lv.map((id) => [id, targets.has(id) ? mean(targets.get(id)!) : this.index.get(id)! + 0.5]));
+    const keys = new Map(lv.map((id) => [id, targets.has(id) ? avg(targets.get(id)!) : this.index.get(id)! + 0.5]));
     this.ord.levels[l] = constrainedSort(lv, this.lg.levelConstraints[l], (id) => keys.get(id)!);
     this.reindex(l);
   }
 }
 
 const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+const median = (xs: number[]) => {
+  const v = [...xs].sort((a, b) => a - b), h = v.length >> 1;
+  return v.length % 2 ? v[h] : (v[h - 1] + v[h]) / 2;
+};
+const avg = (xs: number[]) => (currentOpts.average === 'median' ? median(xs) : mean(xs));
 
 /**
  * Topological sort of `items` under [left, right] pairs, always taking the
