@@ -82,7 +82,9 @@ export interface BarrierOptions {
 
 export function barrier(id: string, opts: BarrierOptions): ElasticNode<string> {
   const height = 6;
-  const labelW = opts.label ? opts.label.length * 6.6 + 8 : 0;
+  // The label sits beside the bar's right end, inside the barrier's own box
+  // (reserved as right padding), so the layout keeps wires away from it.
+  const labelW = opts.label ? opts.label.length * 6.6 + 6 : 0;
   return {
     type: 'elastic',
     id,
@@ -94,9 +96,9 @@ export function barrier(id: string, opts: BarrierOptions): ElasticNode<string> {
     order: opts.order,
     render: (pl: PlacedNode) =>
       `<g class="node barrier${opts.className ? ' ' + esc(opts.className) : ''}" data-node="${esc(id)}">` +
-      `<rect class="barrier-bar" x="${n(pl.x)}" y="${n(pl.y)}" width="${n(pl.width)}" height="${n(pl.height)}" rx="3"/>` +
+      `<rect class="barrier-bar" x="${n(pl.x)}" y="${n(pl.y)}" width="${n(pl.width - labelW)}" height="${n(pl.height)}" rx="3"/>` +
       (opts.label
-        ? `<text class="barrier-label" x="${n(pl.x + pl.width - 4)}" y="${n(pl.y - 7)}">${esc(opts.label)}</text>`
+        ? `<text class="barrier-label" x="${n(pl.x + pl.width)}" y="${n(pl.y + pl.height / 2)}">${esc(opts.label)}</text>`
         : '') +
       portDots(pl) +
       `</g>`,
@@ -175,7 +177,7 @@ export const STYLESHEET = `
 .mn-svg .port.kind-case { fill: #7a4fb0; }
 .mn-svg .barrier-bar { fill: #333; }
 .mn-svg .barrier.alternative .barrier-bar { fill: #7a4fb0; }
-.mn-svg .barrier-label { font-size: 11px; fill: #666; text-anchor: end; font-style: italic; }
+.mn-svg .barrier-label { font-size: 11px; fill: #666; text-anchor: end; dominant-baseline: central; font-style: italic; }
 .mn-svg .barrier .port { fill: #fff; stroke: #333; stroke-width: 1; }
 .mn-svg .wire path { fill: none; stroke: #555; stroke-width: 1.6; }
 .mn-svg .wire .junction { fill: #555; }
