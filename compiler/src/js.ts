@@ -1,0 +1,158 @@
+// A small JavaScript syntax tree and printer: just what the compiler emits.
+// The printer adds brackets only where precedence needs them, so
+// `(a + b) * c` and `a + b * c` both come out as a person would write them.
+
+import type { BinaryOperator, Json, UnaryOperator } from './program.js';
+
+export type Expr =
+  | { t: 'id'; name: string }
+  | { t: 'lit'; value: Json }
+  | { t: 'binary'; op: BinaryOperator; left: Expr; right: Expr }
+  | { t: 'unary'; op: UnaryOperator; arg: Expr }
+  | { t: 'call'; callee: Expr; args: Expr[] }
+  | { t: 'member'; object: Expr; name: string }
+  | { t: 'index'; object: Expr; index: Expr }
+  | { t: 'array'; items: Expr[] }
+  | { t: 'object'; props: Array<[string, Expr]> };
+
+export type Stmt =
+  | { t: 'const'; name: string; init: Expr }
+  | { t: 'forOf'; name: string; iterable: Expr; body: Stmt[] }
+  | { t: 'expr'; expr: Expr }
+  | { t: 'return'; expr: Expr }
+  | { t: 'function'; name: string; params: string[]; body: Stmt[] };
+
+export const id = (name: string): Expr => ({ t: 'id', name });
+export const lit = (value: Json): Expr => ({ t: 'lit', value });
+/** `a.b.c` from the dotted path "a.b.c". */
+export const path = (dotted: string): Expr => {
+  const [first, ...rest] = dotted.split('.');
+  return rest.reduce<Expr>((object, name) => ({ t: 'member', object, name }), id(first));
+};
+
+// Precedence: higher binds tighter.
+const BINARY: Record<BinaryOperator, number> = {
+  '??': 1, '||': 2, '&&': 3,
+  '===': 8, '!==': 8,
+  '<': 9, '<=': 9, '>': 9, '>=': 9,
+  '+': 11, '-': 11,
+  '*': 12, '/': 12, '%': 12,
+  '**': 13,
+};
+const UNARY = 14;
+const POSTFIX = 17; // calls, member access
+const PRIMARY = 18;
+
+function precedence(e: Expr): number {
+  switch (e.t) {
+    case 'binary':
+      return BINARY[e.op];
+    case 'unary':
+      return UNARY;
+    case 'call':
+    case 'member':
+    case 'index':
+      return POSTFIX;
+    case 'lit':
+      return typeof e.value === 'number' && (e.value < 0 || Object.is(e.value, -0)) ? UNARY : PRIMARY;
+    default:
+      return PRIMARY;
+  }
+}
+
+const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+function string(s: string): string {
+  const body = JSON.stringify(s).slice(1, -1).replace(/\\"/g, '"').replace(/'/g, "\\'");
+  return `'${body}'`;
+}
+
+function json(v: Json): string {
+  if (typeof v === 'string') return string(v);
+  if (Array.isArray(v)) return `[${v.map(json).join(', ')}]`;
+  if (v !== null && typeof v === 'object') {
+    const props = Object.entries(v).map(([k, x]) => `${IDENT.test(k) ? k : string(k)}: ${json(x)}`);
+    return props.length ? `{ ${props.join(', ')} }` : '{}';
+  }
+  return Object.is(v, -0) ? '-0' : String(v);
+}
+
+/** `e`, in brackets if it binds more loosely than `min`. */
+function at(e: Expr, min: number): string {
+  const s = expr(e);
+  return precedence(e) < min ? `(${s})` : s;
+}
+
+export function expr(e: Expr): string {
+  switch (e.t) {
+    case 'id':
+      return e.name;
+    case 'lit':
+      return json(e.value);
+    case 'binary': {
+      const p = BINARY[e.op];
+      // `??` may not sit beside `||` or `&&` without brackets, on either side.
+      const mixes = (c: Expr) => c.t === 'binary' && (e.op === '??') !== (c.op === '??') && [e.op, c.op].every((o) => o === '??' || o === '||' || o === '&&');
+      const side = (c: Expr, min: number) => (mixes(c) ? `(${expr(c)})` : at(c, min));
+      // `**` groups to the right and refuses a unary operator on its left.
+      const left = e.op === '**' ? side(e.left, POSTFIX) : side(e.left, p);
+      const right = e.op === '**' ? side(e.right, p) : side(e.right, p + 1);
+      return `${left} ${e.op} ${right}`;
+    }
+    case 'unary': {
+      const arg = at(e.arg, UNARY);
+      return `${e.op}${e.op === '-' && arg.startsWith('-') ? ' ' : ''}${arg}`; // never `--x`
+    }
+    case 'call':
+      return `${at(e.callee, POSTFIX)}(${e.args.map(expr).join(', ')})`;
+    case 'member':
+      return IDENT.test(e.name) ? `${target(e.object)}.${e.name}` : `${target(e.object)}[${string(e.name)}]`;
+    case 'index':
+      return `${target(e.object)}[${expr(e.index)}]`;
+    case 'array':
+      return `[${e.items.map(expr).join(', ')}]`;
+    case 'object': {
+      const props = e.props.map(([k, v]) => {
+        if (v.t === 'id' && v.name === k) return k;
+        return `${IDENT.test(k) ? k : string(k)}: ${expr(v)}`;
+      });
+      return props.length ? `{ ${props.join(', ')} }` : '{}';
+    }
+  }
+}
+
+/** The thing a `.name`, `[i]` hangs off: a bare number needs brackets (`(3).toFixed()`). */
+function target(e: Expr): string {
+  if (e.t === 'lit' && typeof e.value === 'number') return `(${expr(e)})`;
+  return at(e, POSTFIX);
+}
+
+function statement(s: Stmt, indent: string, out: string[]) {
+  switch (s.t) {
+    case 'const':
+      out.push(`${indent}const ${s.name} = ${expr(s.init)};`);
+      break;
+    case 'expr':
+      out.push(`${indent}${expr(s.expr)};`);
+      break;
+    case 'return':
+      out.push(`${indent}return ${expr(s.expr)};`);
+      break;
+    case 'forOf':
+      out.push(`${indent}for (const ${s.name} of ${expr(s.iterable)}) {`);
+      for (const b of s.body) statement(b, indent + '  ', out);
+      out.push(`${indent}}`);
+      break;
+    case 'function':
+      out.push(`${indent}function ${s.name}(${s.params.join(', ')}) {`);
+      for (const b of s.body) statement(b, indent + '  ', out);
+      out.push(`${indent}}`);
+      break;
+  }
+}
+
+export function print(s: Stmt): string {
+  const out: string[] = [];
+  statement(s, '', out);
+  return out.join('\n') + '\n';
+}

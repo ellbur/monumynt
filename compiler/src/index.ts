@@ -1,0 +1,14 @@
+// Monumynt compiler: a program encoding and two transforms.
+//
+//   Builder / Program   the encoding (build.ts, program.ts)
+//   check / analyze     is it well formed; which flows is each wire inside (analyze.ts)
+//   toDiagram           program -> diagram text for render/ (diagram.ts)
+//   compile             program -> JavaScript source (compile.ts)
+//   interpret           the reference meaning, to test the compiler against (interpret.ts)
+
+export * from './program.js';
+export { Builder, type Arg, type Flow, type Value } from './build.js';
+export { analyze, check, ProgramError, type Analysis, type FlowId, type FlowWire, type Problem } from './analyze.js';
+export { toDiagram, type DiagramOptions } from './diagram.js';
+export { compile, compileToAst } from './compile.js';
+export { interpret, type Externs } from './interpret.js';

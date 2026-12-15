@@ -1,0 +1,159 @@
+// Program -> diagram, written in the diagram syntax of render/ (see
+// render/README.md, "Diagram syntax"). The text can be pasted into a design
+// doc as a ```diagram block, or turned into SVG with render/'s parser and
+// layout (scripts/examples.ts does that).
+//
+// Each node becomes one drawn node and each output port one wire:
+//
+//   input       a label at the top of its wire
+//   output      a label at the bottom of its wire
+//   const       a small box, or folded into the op that uses it ("× 9")
+//   op          a box
+//   uncollect   an opening bracket: the flow leaves from its left leg
+//   collect     a closing bracket
+//   join        the join symbol
+//
+// Left to right carries meaning in the language: a flow wire sits left of
+// the values in it. The `order` lines at the end ask the layout for that.
+
+import { analyze, isPrefix } from './analyze.js';
+import { argName, inputRefs, outputPorts, refKey, type BinaryOperator, type Json, type Node, type NodeOf, type Program, type Ref } from './program.js';
+
+const SYMBOL: Partial<Record<BinaryOperator, string>> = { '*': '×', '/': '÷', '-': '−', '===': '=', '!==': '≠', '<=': '≤', '>=': '≥' };
+
+const quote = (s: string) => `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+const show = (v: Json) => (typeof v === 'string' ? `'${v}'` : JSON.stringify(v));
+
+export interface DiagramOptions {
+  /** Ask the layout to keep each flow wire left of the values in it (default true). */
+  order?: boolean;
+}
+
+export function toDiagram(program: Program, options: DiagramOptions = {}): string {
+  const a = analyze(program);
+  const lines: string[] = [];
+
+  // Every place a wire ends: node inputs first, then program outputs.
+  const uses = new Map<string, Array<{ node: Node; input: string }>>();
+  for (const n of program.nodes)
+    for (const i of inputRefs(n)) {
+      const k = refKey(i.ref);
+      if (!uses.has(k)) uses.set(k, []);
+      uses.get(k)!.push({ node: n, input: i.name });
+    }
+  const outputsOf = (r: Ref) => program.outputs.filter((o) => refKey(o.value) === refKey(r));
+
+  // Node ids are used as they are when the syntax allows, so the diagram text reads like the program.
+  const WORDS = new Set(['barrier', 'order', 'wire', 'unordered']);
+  const ids = new Map<string, string>();
+  const taken = new Set<string>();
+  for (const n of program.nodes) {
+    let id = /^[A-Za-z0-9_]+$/.test(n.id) && !WORDS.has(n.id) ? n.id : `n${ids.size + 1}`;
+    while (taken.has(id)) id += '_';
+    taken.add(id);
+    ids.set(n.id, id);
+  }
+  const id = (n: string) => ids.get(n)!;
+
+  // A plain constant that feeds one op is written into that op's label instead of being drawn.
+  const folded = (r: Ref): Json | undefined => {
+    const n = a.node(r.node);
+    if (n.kind !== 'const' || n.name || (n.value !== null && typeof n.value === 'object')) return undefined;
+    const ends = uses.get(refKey(r)) ?? [];
+    return ends.length === 1 && ends[0].node.kind === 'op' && outputsOf(r).length === 0 ? n.value : undefined;
+  };
+  const isFolded = (r: Ref) => folded(r) !== undefined;
+
+  const opLabel = (n: NodeOf<'op'>): string => {
+    // each argument as it shows in the label: its folded constant, or nothing (a wire comes in)
+    const args = n.args.map((r) => (isFolded(r) ? show(folded(r)!) : undefined));
+    const list = (xs: Array<string | undefined>) => (xs.some((x) => x !== undefined) ? xs.map((x) => x ?? '·').join(', ') : '');
+    switch (n.op.kind) {
+      case 'binary':
+        return [args[0], SYMBOL[n.op.operator] ?? n.op.operator, args[1]].filter((x) => x !== undefined).join(' ');
+      case 'unary':
+        return n.op.operator === '-' ? '−' : 'not';
+      case 'call':
+        return list(args) ? `${n.op.fn}(${list(args)})` : n.op.fn;
+      case 'method':
+        return `.${n.op.name}(${list(args.slice(1))})`;
+      case 'field':
+        return `.${n.op.name}`;
+      case 'index':
+        return args[1] !== undefined ? `[${args[1]}]` : '[ ]';
+      case 'array':
+        return '[…]';
+      case 'object':
+        return `{ ${n.op.keys.join(', ')} }`;
+    }
+  };
+
+  // -- Nodes ----------------------------------------------------------------
+  for (const n of program.nodes) {
+    switch (n.kind) {
+      case 'input':
+        break; // a label on its wire
+      case 'const':
+        if (!isFolded({ node: n.id, port: 'out' })) lines.push(`${id(n.id)} ${quote(show(n.value))} -> (out)`);
+        break;
+      case 'op': {
+        const ports = n.args.flatMap((r, i) => (isFolded(r) ? [] : [argName(i)]));
+        lines.push(`${id(n.id)} ${quote(opLabel(n))} (${ports.join(' ')}) -> (out)`);
+        break;
+      }
+      case 'uncollect':
+        // Opened within another flow: that flow wire comes in at the left and ends here.
+        if (n.within) lines.push(`${id(n.id)} "uncollect" (within:flow in) -> (flow:flow el) { in -> flow, in -> el }`);
+        else lines.push(`${id(n.id)} uncollect`);
+        break;
+      case 'collect':
+        lines.push(`${id(n.id)} collect`);
+        break;
+      case 'join':
+        lines.push(`${id(n.id)} join`);
+        break;
+    }
+  }
+
+  // -- Wires: one line per output port, to everything it feeds ---------------
+  for (const n of program.nodes)
+    for (const { port } of outputPorts(n)) {
+      const r = { node: n.id, port };
+      if (isFolded(r)) continue;
+      const ends = [
+        ...(uses.get(refKey(r)) ?? []).map((u) => `${id(u.node.id)}.${u.input}`),
+        ...outputsOf(r).map((o) => quote(o.name)),
+      ];
+      if (ends.length === 0) continue;
+      const from = n.kind === 'input' ? quote(n.name) : `${id(n.id)}.${port}`;
+      lines.push(`${from} -> ${ends.join(', ')}`);
+    }
+
+  // -- Left to right: a flow wire, then what is inside it --------------------
+  if (options.order ?? true) {
+    const drawn = (n: Node) => n.kind !== 'input' && !(n.kind === 'const' && isFolded({ node: n.id, port: 'out' }));
+    /** The flow stack a node sits in: where its statement would go. */
+    const home = (n: Node): string[] => {
+      switch (n.kind) {
+        case 'uncollect':
+          return a.flowWire({ node: n.id, port: 'flow' }).stack.slice(0, -1);
+        case 'join':
+          return a.flowWire(n.outer).stack;
+        default:
+          return a.stack({ node: n.id, port: 'out' });
+      }
+    };
+    for (const u of program.nodes) {
+      if (u.kind !== 'uncollect') continue;
+      const stack = a.flowWire({ node: u.id, port: 'flow' }).stack;
+      // The op and const boxes inside this flow, and the flows opened inside it, stay right of its wire.
+      for (const n of program.nodes) {
+        if (n === u || !drawn(n) || !isPrefix(stack, home(n))) continue;
+        if (n.kind === 'op' || n.kind === 'const') lines.push(`order wire ${id(u.id)}.flow < ${id(n.id)}`);
+        if (n.kind === 'uncollect') lines.push(`order wire ${id(u.id)}.flow < wire ${id(n.id)}.flow`);
+      }
+    }
+  }
+
+  return lines.join('\n') + '\n';
+}

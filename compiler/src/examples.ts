@@ -1,0 +1,271 @@
+// Example programs: each one small, each showing one thing about how a
+// diagram becomes JavaScript. They are the test suite's main input
+// (test/examples.test.ts) and the source of EXAMPLES.md.
+
+import { Builder } from './build.js';
+import type { Externs } from './interpret.js';
+import type { Json, Program } from './program.js';
+
+export interface Example {
+  title: string;
+  /** What the example shows, in plain words. */
+  about: string;
+  program: Program;
+  /** A sample run: these inputs must give this result. */
+  inputs: Record<string, Json>;
+  result: Json;
+  /** The JavaScript the compiler is expected to produce, exactly. */
+  js: string;
+}
+
+/** Functions the examples call that JavaScript does not have built in. */
+export const externs: Externs = {
+  sum: (xs: number[]) => xs.reduce((a, b) => a + b, 0),
+};
+
+function fahrenheit(): Example {
+  const b = new Builder('fahrenheit');
+  const temp = b.uncollect(b.input('temps'));
+  const f = b.binary('+', b.binary('/', b.binary('*', temp.el, 9), 5), 32);
+  return {
+    title: 'One list in, one list out',
+    about:
+      'The uncollect becomes the loop and the collect becomes the list being filled. ' +
+      'The three arithmetic nodes are each used once, so they are written as one expression where the value is needed.',
+    program: b.finish({ result: b.collect(temp.flow, f) }),
+    inputs: { temps: [0, 100, -40, 20] },
+    result: [32, 212, -40, 68],
+    js: `
+function fahrenheit(temps) {
+  const result = [];
+  for (const temp of temps) {
+    result.push(temp * 9 / 5 + 32);
+  }
+  return result;
+}
+`,
+  };
+}
+
+function shout(): Example {
+  const b = new Builder('shout');
+  const word = b.uncollect(b.input('words'));
+  return {
+    title: 'One flow, collected twice',
+    about: 'Two collects read the same flow. The diagram has one uncollect, so the code has one loop, with a push for each collect.',
+    program: b.finish({
+      loud: b.collect(word.flow, b.method(word.el, 'toUpperCase')),
+      lengths: b.collect(word.flow, b.field(word.el, 'length')),
+    }),
+    inputs: { words: ['tea', 'biscuit'] },
+    result: { loud: ['TEA', 'BISCUIT'], lengths: [3, 7] },
+    js: `
+function shout(words) {
+  const loud = [];
+  const lengths = [];
+  for (const word of words) {
+    loud.push(word.toUpperCase());
+    lengths.push(word.length);
+  }
+  return { loud, lengths };
+}
+`,
+  };
+}
+
+function rectangles(): Example {
+  const b = new Builder('rectangles');
+  const shape = b.uncollect(b.input('shapes'));
+  const area = b.binary('*', b.field(shape.el, 'width'), b.field(shape.el, 'height'), { name: 'area' });
+  return {
+    title: 'A wire with two ends',
+    about: 'The area wire goes to two places, so it gets a name and is worked out once per element. Wires with one end stay unnamed.',
+    program: b.finish({
+      areas: b.collect(shape.flow, area),
+      roomy: b.collect(shape.flow, b.binary('>', area, b.input('limit'))),
+    }),
+    inputs: { shapes: [{ width: 2, height: 3 }, { width: 5, height: 4 }], limit: 10 },
+    result: { areas: [6, 20], roomy: [false, true] },
+    js: `
+function rectangles(shapes, limit) {
+  const areas = [];
+  const roomy = [];
+  for (const shape of shapes) {
+    const area = shape.width * shape.height;
+    areas.push(area);
+    roomy.push(area > limit);
+  }
+  return { areas, roomy };
+}
+`,
+  };
+}
+
+function withTax(): Example {
+  const b = new Builder('withTax');
+  const prices = b.input('prices');
+  const factor = b.binary('+', 1, b.binary('/', b.input('taxPercent'), 100), { name: 'factor' });
+  const price = b.uncollect(prices);
+  return {
+    title: 'Outside the flow means outside the loop',
+    about:
+      'The tax factor is made from inputs alone. In the diagram it does not sit to the right of the flow wire, so in the code it is worked out once, before the loop. ' +
+      'Because it is used from inside the loop, it is a `const` of its own rather than being written where it is used.',
+    program: b.finish({ result: b.collect(price.flow, b.binary('*', price.el, factor)) }),
+    inputs: { prices: [10, 250], taxPercent: 20 },
+    result: [12, 300],
+    js: `
+function withTax(prices, taxPercent) {
+  const factor = 1 + taxPercent / 100;
+  const result = [];
+  for (const price of prices) {
+    result.push(price * factor);
+  }
+  return result;
+}
+`,
+  };
+}
+
+function squareTable(): Example {
+  const b = new Builder('squareTable');
+  const row = b.uncollect(b.input('rows'));
+  const cell = b.uncollect(row.el, { name: 'cell' });
+  const squares = b.collect(cell.flow, b.binary('*', cell.el, cell.el), { name: 'squares' });
+  return {
+    title: 'A flow inside a flow',
+    about:
+      'Each row is itself a list, opened inside the flow of rows. The inner collect closes the inner flow, giving one list per row. ' +
+      'That list is a value in the outer flow, and the outer collect gathers it.',
+    program: b.finish({ result: b.collect(row.flow, squares) }),
+    inputs: { rows: [[1, 2], [3], []] },
+    result: [[1, 4], [9], []],
+    js: `
+function squareTable(rows) {
+  const result = [];
+  for (const row of rows) {
+    const squares = [];
+    for (const cell of row) {
+      squares.push(cell * cell);
+    }
+    result.push(squares);
+  }
+  return result;
+}
+`,
+  };
+}
+
+function tagIndex(): Example {
+  const b = new Builder('tagIndex');
+  const post = b.uncollect(b.input('posts'));
+  const tag = b.uncollect(b.field(post.el, 'tags'));
+  const both = b.join(post.flow, tag.flow);
+  return {
+    title: 'Join: two flows become one',
+    about:
+      'Joining the flow of posts with the flow of each post\'s tags gives one flow, and collecting it gives one flat list. ' +
+      'The list is declared outside both loops and filled in the inner one. The title belongs to the outer flow only, so it is read once per post, not once per tag.',
+    program: b.finish({ result: b.collect(both, b.object({ tag: tag.el, title: b.field(post.el, 'title') })) }),
+    inputs: { posts: [{ title: 'Soup', tags: ['food', 'winter'] }, { title: 'Skis', tags: ['winter'] }] },
+    result: [{ tag: 'food', title: 'Soup' }, { tag: 'winter', title: 'Soup' }, { tag: 'winter', title: 'Skis' }],
+    js: `
+function tagIndex(posts) {
+  const result = [];
+  for (const post of posts) {
+    const title = post.title;
+    for (const tag of post.tags) {
+      result.push({ tag, title });
+    }
+  }
+  return result;
+}
+`,
+  };
+}
+
+function menu(): Example {
+  const b = new Builder('menu');
+  const size = b.uncollect(b.input('sizes'));
+  const drink = b.uncollect(b.input('drinks'), { within: size.flow });
+  return {
+    title: 'Two unrelated lists',
+    about:
+      'Sizes and drinks know nothing about each other, so the program has to say which loop is the inner one: ' +
+      'the drinks are opened within the flow of sizes. Without that the program is a time-travel program, and the compiler refuses it.',
+    program: b.finish({ result: b.collect(b.join(size.flow, drink.flow), b.object({ size: size.el, drink: drink.el })) }),
+    inputs: { sizes: ['small', 'large'], drinks: ['tea', 'cocoa'] },
+    result: [{ size: 'small', drink: 'tea' }, { size: 'small', drink: 'cocoa' }, { size: 'large', drink: 'tea' }, { size: 'large', drink: 'cocoa' }],
+    js: `
+function menu(sizes, drinks) {
+  const result = [];
+  for (const size of sizes) {
+    for (const drink of drinks) {
+      result.push({ size, drink });
+    }
+  }
+  return result;
+}
+`,
+  };
+}
+
+function teamTotals(): Example {
+  const b = new Builder('teamTotals');
+  const team = b.uncollect(b.input('teams'));
+  const member = b.uncollect(b.field(team.el, 'members'));
+  const scores = b.collect(member.flow, b.field(member.el, 'score'), { name: 'scores' });
+  return {
+    title: 'A collected list used in the outer flow',
+    about: 'The inner loop has to finish before its list can be summed, so the statements in the outer loop body are ordered: list, inner loop, then the push that uses the sum.',
+    program: b.finish({ result: b.collect(team.flow, b.call('sum', [scores])) }),
+    inputs: { teams: [{ members: [{ score: 3 }, { score: 4 }] }, { members: [] }, { members: [{ score: 10 }] }] },
+    result: [7, 0, 10],
+    js: `
+function teamTotals(teams) {
+  const result = [];
+  for (const team of teams) {
+    const scores = [];
+    for (const member of team.members) {
+      scores.push(member.score);
+    }
+    result.push(sum(scores));
+  }
+  return result;
+}
+`,
+  };
+}
+
+function costShares(): Example {
+  const b = new Builder('costShares');
+  const order = b.uncollect(b.input('orders'));
+  const cost = b.binary('*', b.field(order.el, 'price'), b.field(order.el, 'quantity'));
+  const costs = b.collect(order.flow, cost, { name: 'costs' });
+  const total = b.call('sum', [costs], { name: 'total' });
+  return {
+    title: 'A collect that feeds back into its own flow',
+    about:
+      'Each order\'s share needs the total, and the total needs every order\'s cost. One loop cannot do both: the list of costs is not finished until the loop ends. ' +
+      'So the flow is walked twice. The second pass works out each cost again rather than reading it back from the list.',
+    program: b.finish({ result: b.collect(order.flow, b.binary('/', cost, total)) }),
+    inputs: { orders: [{ price: 2, quantity: 3 }, { price: 10, quantity: 1 }, { price: 1, quantity: 4 }] },
+    result: [0.3, 0.5, 0.2],
+    js: `
+function costShares(orders) {
+  const costs = [];
+  for (const order of orders) {
+    costs.push(order.price * order.quantity);
+  }
+  const total = sum(costs);
+  const result = [];
+  for (const order of orders) {
+    result.push(order.price * order.quantity / total);
+  }
+  return result;
+}
+`,
+  };
+}
+
+export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), squareTable(), tagIndex(), menu(), teamTotals(), costShares()];

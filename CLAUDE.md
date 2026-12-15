@@ -10,6 +10,8 @@ This is an experimental sandbox for a visual flow-based programming language. De
 
 **Rendering now has a home:** `render/` is a TypeScript package (its own `npm` setup, independent of the ReScript build) for generic diagram layout + SVG rendering — see `render/README.md`. Run `npm run check` there after changing it. **Figures in design docs** are written as ```` ```diagram ```` blocks in a small text syntax (described in `render/README.md`, "Diagram syntax"). After adding or editing one, run `npm run diagrams` in `render/`: it renders each block to `diagrams/<name>.svg` next to the doc and keeps an image link under the block.
 
+**The new compiler has a home:** `compiler/` is a TypeScript package (its own `npm` setup, like `render/`) that is replacing the ReScript compiler under `src/` — see `compiler/README.md`. It holds a plain-data encoding of programs, a program → diagram transform (emitting `render/`'s diagram syntax), and a program → JavaScript compiler that aims for idiomatic code shaped like the diagram (an uncollect is a `for` loop, a collect is a list and a `push`), deciding where each statement goes from the flows its wires are inside. It covers the list flow only so far. Run `npm test` there after changing it, and `npm run examples` to regenerate `compiler/EXAMPLES.md` (diagram + compiled code for each example program). There is no textual program syntax and none is wanted for now: programs are written with the builder.
+
 `README.md` (root) has the project overview and possible next steps; consult it and `plans/README.md` before proposing big additions.
 
 ## Commands
@@ -57,6 +59,8 @@ Key pieces of `Codegen.res`:
 `Pipeline.compile(p)` returns witnesses as data, or per-output compiled IIFEs; a not-yet-written emitter raises `Codegen.Todo` (a compiler gap, surfaced to the caller).
 
 ## Conventions
+
+- **Never a function named `double` that multiplies by 2** (the user's standing rule, 2026-12-15). Not in examples, tests, docs or diagrams. Pick an example with some content to it instead.
 
 - **Sharing is opt-in via ReScript-level binding.** Two calls to `Build.lit(b, int_(5))` produce two distinct nodes (different ids, no sharing). To share, bind the handle once and reuse its ref: `let x = Build.lit(b, int_(5)); Build.app(b, f, [x.value, x.value])`.
 - **One node = one binding per accessible scope**, including `Lit`s. A shared `Lit` whose payload is non-trivial (e.g. `Math.PI`) evaluates exactly once (Lits are memoised at the empty context). Trivial literals like `5` also get bound — this is uniform and worth the noise. The caveat: a node that depends on a per-iteration value re-emits inside each consuming collect's thunk, so sharing across sibling collects' loops is not preserved (see `plans/lazy-compile-design.md`).
