@@ -39,7 +39,8 @@
 // nothing. A JavaScript exception is not part of the language: only cost
 // decides what has to wait, so arithmetic and field reads never do.
 
-import { analyze, isIdentifier, type Analysis, type FlowId } from './analyze.js';
+import { analyze, type Analysis, type FlowId } from './analyze.js';
+import { isIdentifier } from './ops.js';
 import * as js from './js.js';
 import { inputRefs, refKey, type Node, type NodeId, type NodeOf, type Program, type Ref } from './program.js';
 import { nothingMade, replay, type Split } from './store.js';

@@ -1,0 +1,261 @@
+// The intermediate language: a small lazy language that sits between the
+// diagram and the JavaScript. (intermediate-language.md is the design.)
+//
+// The diagram side (front.ts) says what a program means in it and decides
+// nothing about when anything runs. The back end (compile.ts) reads only
+// this, and knows nothing about flows or wires.
+//
+// A function here is plain data. Written out, "each order's share of the
+// total cost" looks like this (the notation is only for reading; il-print.ts
+// makes it):
+//
+//   costShares(orders):
+//     costs, result <- loop order in orders:
+//         cost = order.price * order.quantity
+//         yield costs: cost
+//         yield result: cost / total
+//     total = sum(costs)
+//     return result
+//
+// Three rules give it its meaning.
+//
+//   1. No order. The entries of a block can be written in any order.
+//   2. Only if needed, and once. A definition is worked out only if something
+//      needs its value, and at most once per step of the block it is written
+//      in. So where it is written says how widely it is shared.
+//   3. A list is needed whole, and alone. Needing a list needs every value
+//      yielded to it, and not the other lists the same loop fills.
+//
+// So the example cannot be run top to bottom, and does not have to be: the
+// loop mentions `total`, which needs `costs`, which the same loop fills.
+// Nothing waits on itself, and that is all that is asked.
+
+import type { Json, Op } from './ops.js';
+
+export type Id = string;
+
+/** A value where it is used: something with an id, or a constant written in place. */
+export type Val = { ref: Id } | { lit: Json };
+
+/** What a definition works out: an op on its arguments, or a constant. */
+export type Work = Op | { kind: 'const'; value: Json };
+
+export interface Fn {
+  name: string;
+  params: Param[];
+  body: Block;
+  /** What the function hands back. One result is returned as it is; several as an object of them by name. */
+  results: Result[];
+}
+
+export interface Param {
+  id: Id;
+  name: string;
+}
+
+export interface Result {
+  name: string;
+  value: Val;
+}
+
+/**
+ * The function body, or the body of a loop. The order of the entries means
+ * nothing (rule 1). The back end keeps to it where it is free to, so that
+ * the JavaScript comes out in the order the program was written.
+ */
+export type Block = Entry[];
+
+export type Entry = Def | Loop | Yield;
+
+/** `name = op(args)`. `name` is only a hint for the JavaScript: the id is what refers to it. */
+export interface Def {
+  kind: 'def';
+  id: Id;
+  name?: string;
+  op: Work;
+  args: Val[];
+}
+
+/**
+ * `fills <- loop name in over:` and then the body, run once per entry of
+ * `over`. A reference to the loop's id, inside the body, is the entry of the
+ * current step.
+ *
+ * `fills` are the things this loop builds up. Each one belongs to the block
+ * the loop is written in: there it is one value, finished when the loop is.
+ */
+export interface Loop {
+  kind: 'loop';
+  id: Id;
+  name?: string;
+  over: Val;
+  fills: Fill[];
+  body: Block;
+}
+
+/**
+ * How yielded values are gathered:
+ *   list   every value, in order
+ *   sum    a running total, starting from 0
+ */
+export type How = 'list' | 'sum';
+
+export interface Fill {
+  id: Id;
+  name?: string;
+  how: How;
+}
+
+/**
+ * `yield to: value`, once per step of the block it is written in. `to` is a
+ * fill of this loop or of a loop further out. Yielding to a loop further out
+ * is how two loops fill one list between them (in the diagram, a join).
+ * For now each fill has exactly one yield.
+ */
+export interface Yield {
+  kind: 'yield';
+  to: Id;
+  value: Val;
+}
+
+// -- The same thing as a table -------------------------------------------------
+//
+// The back end rewrites functions and asks a lot of questions about them, and
+// both are easier on a flat list where each thing says where it is written.
+
+/** A block, named by the loops around it, outermost first. The function body is `[]`. */
+export type Path = Id[];
+
+export type Item =
+  | { kind: 'param'; id: Id; name: string }
+  | { kind: 'def'; id: Id; name?: string; op: Work; args: Val[]; in: Path }
+  | { kind: 'loop'; id: Id; name?: string; over: Val; in: Path }
+  /**
+   * A fill together with its yield. `site` is the block the yield is written
+   * in; the loop that declares the fill is `site[outside]`, so the fill
+   * belongs to the block `site.slice(0, outside)` and the loops from
+   * `outside` on are the ones that fill it.
+   */
+  | { kind: 'fill'; id: Id; name?: string; how: How; site: Path; outside: number; value: Val };
+
+export type ItemOf<K extends Item['kind']> = Extract<Item, { kind: K }>;
+
+/** A function as a table. The order of `items` is the order things were written in, and means nothing. */
+export interface Flat {
+  name: string;
+  items: Item[];
+  results: Result[];
+}
+
+const named = (name: string | undefined) => (name === undefined ? {} : { name });
+
+export function flatten(fn: Fn): Flat {
+  const fills = new Map<Id, { fill: Fill; loop: Id; outside: number }>();
+  const scan = (block: Block, path: Path) => {
+    for (const e of block) {
+      if (e.kind !== 'loop') continue;
+      for (const fill of e.fills) {
+        if (fills.has(fill.id)) throw new Error(`${fill.id} is declared twice`);
+        fills.set(fill.id, { fill, loop: e.id, outside: path.length });
+      }
+      scan(e.body, [...path, e.id]);
+    }
+  };
+  scan(fn.body, []);
+
+  const items: Item[] = fn.params.map((p) => ({ kind: 'param', id: p.id, name: p.name }));
+  const yielded = new Set<Id>();
+  const walk = (block: Block, path: Path) => {
+    for (const e of block) {
+      if (e.kind === 'def') items.push({ kind: 'def', id: e.id, ...named(e.name), op: e.op, args: e.args, in: path });
+      else if (e.kind === 'loop') {
+        items.push({ kind: 'loop', id: e.id, ...named(e.name), over: e.over, in: path });
+        walk(e.body, [...path, e.id]);
+      } else {
+        const to = fills.get(e.to);
+        if (!to) throw new Error(`a yield names ${e.to}, which no loop declares`);
+        if (path[to.outside] !== to.loop) throw new Error(`the yield to ${e.to} is not inside the loop that declares it`);
+        if (yielded.has(e.to)) throw new Error(`${e.to} has two yields`);
+        yielded.add(e.to);
+        items.push({ kind: 'fill', id: e.to, ...named(to.fill.name), how: to.fill.how, site: path, outside: to.outside, value: e.value });
+      }
+    }
+  };
+  walk(fn.body, []);
+  for (const id of fills.keys()) if (!yielded.has(id)) throw new Error(`${id} has no yield`);
+  return { name: fn.name, items, results: fn.results };
+}
+
+export function nest(flat: Flat): Fn {
+  const blocks = new Map<string, Block>();
+  const block = (path: Path): Block => {
+    const key = path.join(' ');
+    if (!blocks.has(key)) blocks.set(key, []);
+    return blocks.get(key)!;
+  };
+  const loops = new Map<Id, Loop>();
+  for (const i of flat.items) if (i.kind === 'loop') loops.set(i.id, { kind: 'loop', id: i.id, ...named(i.name), over: i.over, fills: [], body: block([...i.in, i.id]) });
+  const params: Param[] = [];
+  for (const i of flat.items) {
+    if (i.kind === 'param') params.push({ id: i.id, name: i.name });
+    else if (i.kind === 'def') block(i.in).push({ kind: 'def', id: i.id, ...named(i.name), op: i.op, args: i.args });
+    else if (i.kind === 'loop') block(i.in).push(loops.get(i.id)!);
+    else {
+      loops.get(i.site[i.outside])!.fills.push({ id: i.id, ...named(i.name), how: i.how });
+      block(i.site).push({ kind: 'yield', to: i.id, value: i.value });
+    }
+  }
+  return { name: flat.name, params, body: block([]), results: flat.results };
+}
+
+/** Answers about a table: what an id is, and which block a value lives in. */
+export interface Table {
+  fn: Flat;
+  item(id: Id): Item;
+  /** Where the item comes in the written order. */
+  position(id: Id): number;
+  loop(id: Id): ItemOf<'loop'>;
+  /**
+   * The block a value belongs to. A definition: where it is written. The
+   * entry of a loop: that loop's body. A fill: the block its loop is written
+   * in. A parameter or a constant: the function body.
+   */
+  path(v: Val): Path;
+  depth(v: Val): number;
+}
+
+export function table(fn: Flat): Table {
+  const items = new Map<Id, Item>();
+  const positions = new Map<Id, number>();
+  fn.items.forEach((item, at) => {
+    if (items.has(item.id)) throw new Error(`two things have the id ${item.id}`);
+    items.set(item.id, item);
+    positions.set(item.id, at);
+  });
+  const item = (id: Id) => items.get(id) ?? fail(`table has no ${id}`);
+  const path = (v: Val): Path => {
+    if ('lit' in v) return [];
+    const i = item(v.ref);
+    return i.kind === 'param' ? [] : i.kind === 'def' ? i.in : i.kind === 'loop' ? [...i.in, i.id] : i.site.slice(0, i.outside);
+  };
+  return { fn, item, position: (id) => positions.get(id) ?? fail(`table has no ${id}`), loop: (id) => item(id) as ItemOf<'loop'>, path, depth: (v) => path(v).length };
+}
+
+const fail = (message: string): never => {
+  throw new Error(message);
+};
+
+/** The values an item reads. */
+export const reads = (i: Item): Val[] => (i.kind === 'def' ? i.args : i.kind === 'loop' ? [i.over] : i.kind === 'fill' ? [i.value] : []);
+
+/** Everything an item cannot exist without: what it reads, and the loops it runs in or is filled by. */
+export function needs(i: Item): Id[] {
+  const ids = reads(i).flatMap((v) => ('ref' in v ? [v.ref] : []));
+  if (i.kind === 'fill') return [...i.site.slice(-1), ...ids];
+  if (i.kind === 'loop') return [...i.in.slice(-1), ...ids];
+  return ids;
+}
+
+export const isPrefix = (a: readonly string[], b: readonly string[]) => a.length <= b.length && a.every((x, i) => x === b[i]);
+
+export const sameVal = (a: Val, b: Val) => ('ref' in a ? 'ref' in b && a.ref === b.ref : 'lit' in b && JSON.stringify(a.lit) === JSON.stringify(b.lit));

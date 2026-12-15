@@ -7,57 +7,10 @@
 // where statements go, and this makes none.
 
 import { analyze, type FlowId } from './analyze.js';
-import type { Json, NodeOf, Op, Program, Ref } from './program.js';
+import { apply, type Externs, type Json } from './ops.js';
+import type { NodeOf, Program, Ref } from './program.js';
 
-/** Functions that `call` ops may name, beyond JavaScript's globals. */
-export type Externs = Record<string, unknown>;
-
-function apply(op: Op, args: any[], externs: Externs): any {
-  switch (op.kind) {
-    case 'binary': {
-      const [a, b] = args;
-      switch (op.operator) {
-        case '+': return a + b;
-        case '-': return a - b;
-        case '*': return a * b;
-        case '/': return a / b;
-        case '%': return a % b;
-        case '**': return a ** b;
-        case '===': return a === b;
-        case '!==': return a !== b;
-        case '<': return a < b;
-        case '<=': return a <= b;
-        case '>': return a > b;
-        case '>=': return a >= b;
-        case '&&': return a && b;
-        case '||': return a || b;
-        case '??': return a ?? b;
-      }
-    }
-    case 'unary':
-      return op.operator === '-' ? -args[0] : !args[0];
-    case 'call': {
-      const [first, ...rest] = op.fn.split('.');
-      let owner: any = undefined;
-      let fn: any = first in externs ? externs[first] : (globalThis as any)[first];
-      for (const name of rest) {
-        owner = fn;
-        fn = fn[name];
-      }
-      return fn.apply(owner, args);
-    }
-    case 'method':
-      return args[0][op.name](...args.slice(1));
-    case 'field':
-      return args[0][op.name];
-    case 'index':
-      return args[0][args[1]];
-    case 'array':
-      return [...args];
-    case 'object':
-      return Object.fromEntries(op.keys.map((k, i) => [k, args[i]]));
-  }
-}
+export type { Externs };
 
 /** Runs a program on the given inputs and returns its outputs by name. */
 export function interpret(

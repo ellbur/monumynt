@@ -17,24 +17,8 @@ export interface Ref {
   port: string;
 }
 
-export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-
-export type BinaryOperator = '+' | '-' | '*' | '/' | '%' | '**' | '===' | '!==' | '<' | '<=' | '>' | '>=' | '&&' | '||' | '??';
-export type UnaryOperator = '-' | '!';
-
-/**
- * A pure operation on values, described by the JavaScript it stands for.
- * `a`, `b`, ... are the node's arguments in order.
- */
-export type Op =
-  | { kind: 'binary'; operator: BinaryOperator } //  a + b
-  | { kind: 'unary'; operator: UnaryOperator } //    -a
-  | { kind: 'call'; fn: string } //                  fn(a, b, ...); fn is a name or a dotted path such as Math.max
-  | { kind: 'method'; name: string } //              a.name(b, ...)
-  | { kind: 'field'; name: string } //               a.name
-  | { kind: 'index' } //                             a[b]
-  | { kind: 'array' } //                             [a, b, ...]
-  | { kind: 'object'; keys: string[] }; //           { key1: a, key2: b, ... }
+export type { BinaryOperator, Json, Op, UnaryOperator } from './ops.js';
+import type { Json, Op } from './ops.js';
 
 /** The kinds of flow. Only lists so far. */
 export type FlowKind = 'list';

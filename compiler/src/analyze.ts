@@ -10,6 +10,7 @@
 // This is also where a program is checked. Problems come back as data
 // (`check`), or thrown together as one ProgramError (`analyze`).
 
+import { isIdentifier } from './ops.js';
 import { inputRefs, outputPorts, refKey, type Node, type NodeId, type NodeOf, type Program, type Ref } from './program.js';
 
 /** A flow is named by the uncollect node that opened it. */
@@ -53,8 +54,6 @@ export interface Analysis {
 
 export const isPrefix = (a: readonly string[], b: readonly string[]) => a.length <= b.length && a.every((x, i) => x === b[i]);
 
-const IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-export const isIdentifier = (s: string) => IDENT.test(s);
 
 interface Result {
   analysis: Analysis;

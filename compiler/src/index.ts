@@ -12,3 +12,6 @@ export { analyze, check, ProgramError, type Analysis, type FlowId, type FlowWire
 export { toDiagram, type DiagramOptions } from './diagram.js';
 export { compile, compileDetails, compileToAst, lower } from './compile.js';
 export { interpret, type Externs } from './interpret.js';
+export { toIL } from './front.js';
+export { flatten, nest, type Block, type Def, type Entry, type Fill, type Flat, type Fn, type How, type Id, type Item, type Loop, type Val, type Work, type Yield } from './il.js';
+export { interpretIL } from './il-interpret.js';

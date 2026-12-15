@@ -15,7 +15,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { analyze, check, compile, compileDetails, inputRefs, interpret, lower, type Node, type Program, type Ref } from '../src/index.js';
+import { analyze, check, compile, compileDetails, inputRefs, interpret, interpretIL, lower, toIL, type Node, type Program, type Ref } from '../src/index.js';
 import { externs } from '../src/examples.js';
 import { run } from '../src/run.js';
 
@@ -214,10 +214,14 @@ test('1000 random programs: compiled code agrees with the interpreter, and each 
   let loops = 0, passes = 0, nested = 0, saved = 0, guards = 0, cells = 0, exact = 0, eager = 0;
   for (let seed = 1; seed <= count; seed++) {
     const program = randomProgram(seed, 6 + (seed % 20) + (seed > 1000 ? seed % 37 : 0));
-    const meaning = interpret(program, inputs, externs);
+    const asked = new Set<string>(), askedIL = new Set<string>();
+    const meaning = interpret(program, inputs, externs, (node, step) => asked.add(`${node}@${step}`));
     const expected = program.outputs.length === 1 ? meaning[program.outputs[0].name] : meaning;
     let source = '';
     try {
+      // the intermediate language says the same thing the diagram does, and asks for the same steps of the same nodes
+      assert.deepEqual(interpretIL(toIL(program), inputs, externs, (id, step) => askedIL.add(`${id}@${step}`)), meaning, 'the intermediate language means something else');
+      assert.deepEqual([...askedIL].sort(), [...asked].sort(), 'the intermediate language asks for different steps');
       source = compile(program);
       assert.deepEqual(run(program, inputs, externs), expected);
       // the program as rewritten for its second passes still means the same

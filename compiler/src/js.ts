@@ -2,7 +2,7 @@
 // The printer adds brackets only where precedence needs them, so
 // `(a + b) * c` and `a + b * c` both come out as a person would write them.
 
-import type { BinaryOperator, Json, UnaryOperator } from './program.js';
+import type { BinaryOperator, Json, UnaryOperator } from './ops.js';
 
 export type Expr =
   | { t: 'id'; name: string }

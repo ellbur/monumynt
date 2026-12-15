@@ -1,0 +1,114 @@
+// The meaning of the intermediate language, written the obvious way: a
+// value is worked out when something asks for it, and remembered for the
+// step of the block it is written in. This is the three rules of il.ts and
+// nothing else. It makes no choices about how many loops there are or what
+// runs before what, which is what the back end is checked against.
+
+import type { Block, Fill, Fn, Id, Loop, Val, Yield, Def } from './il.js';
+import { apply, type Externs, type Json } from './ops.js';
+
+/** One step of one loop (or the single "step" of the function body). */
+interface Frame {
+  parent?: Frame;
+  depth: number;
+  /** The entry of the loop for this step, and where it comes in the list. */
+  entry?: any;
+  at?: number;
+  /** Values already worked out for this step. */
+  values: Map<Id, any>;
+  /** The steps of each loop written in this block, once its list has been read. */
+  steps: Map<Id, Frame[]>;
+}
+
+type Where =
+  | { kind: 'param'; name: string }
+  | { kind: 'def'; def: Def; depth: number }
+  | { kind: 'entry'; depth: number }
+  /** `loops` are the loops from the one that declares the fill down to the one its yield is written in. */
+  | { kind: 'fill'; fill: Fill; depth: number; loops: Loop[]; value: Val };
+
+const WORKING = Symbol('working');
+
+/** Runs a function on the given inputs and returns its results by name. */
+export function interpretIL(
+  fn: Fn,
+  inputs: Record<string, Json>,
+  externs: Externs = {},
+  /** Told each time a definition is worked out, and in which step: `step` is the position in each loop around it, outermost first. */
+  watch?: (id: Id, step: string) => void,
+): Record<string, any> {
+  const where = new Map<Id, Where>();
+  for (const p of fn.params) where.set(p.id, { kind: 'param', name: p.name });
+  const declared = new Map<Id, { fill: Fill; depth: number }>();
+  const yields: Array<{ y: Yield; path: Loop[] }> = [];
+  const index = (block: Block, path: Loop[]) => {
+    for (const e of block) {
+      if (e.kind === 'def') where.set(e.id, { kind: 'def', def: e, depth: path.length });
+      else if (e.kind === 'yield') yields.push({ y: e, path });
+      else {
+        where.set(e.id, { kind: 'entry', depth: path.length + 1 });
+        for (const fill of e.fills) declared.set(fill.id, { fill, depth: path.length });
+        index(e.body, [...path, e]);
+      }
+    }
+  };
+  index(fn.body, []);
+  for (const { y, path } of yields) {
+    const d = declared.get(y.to);
+    if (!d) throw new Error(`a yield names ${y.to}, which no loop declares`);
+    where.set(y.to, { kind: 'fill', fill: d.fill, depth: d.depth, loops: path.slice(d.depth), value: y.value });
+  }
+
+  const up = (frame: Frame, depth: number): Frame => {
+    while (frame.depth > depth) frame = frame.parent!;
+    return frame;
+  };
+  const stepOf = (frame: Frame): string => (frame.parent ? [...(frame.parent.parent ? [stepOf(frame.parent)] : []), frame.at].join(',') : '');
+
+  /** The steps a loop takes in one step of the block it is written in. Reading its list does not run its body. */
+  const stepsOf = (loop: Loop, frame: Frame): Frame[] => {
+    let steps = frame.steps.get(loop.id);
+    if (!steps) {
+      steps = [...value(loop.over, frame)].map((entry, at) => ({ parent: frame, depth: frame.depth + 1, entry, at, values: new Map(), steps: new Map() }));
+      frame.steps.set(loop.id, steps);
+    }
+    return steps;
+  };
+
+  const value = (v: Val, from: Frame): any => {
+    if ('lit' in v) return v.lit;
+    const w = where.get(v.ref);
+    if (!w) throw new Error(`nothing has the id ${v.ref}`);
+    if (w.kind === 'param') return inputs[w.name];
+    if (w.kind === 'entry') return up(from, w.depth).entry;
+    const frame = up(from, w.depth);
+    if (frame.values.has(v.ref)) {
+      const had = frame.values.get(v.ref);
+      if (had === WORKING) throw new Error(`${v.ref} waits on itself`);
+      return had;
+    }
+    frame.values.set(v.ref, WORKING);
+    let result: any;
+    if (w.kind === 'def') {
+      const { op, args } = w.def;
+      if (op.kind === 'const') result = op.value;
+      else {
+        watch?.(v.ref, stepOf(frame));
+        result = apply(op, args.map((a) => value(a, frame)), externs);
+      }
+    } else {
+      const list: any[] = [];
+      const walk = (i: number, f: Frame) => {
+        if (i === w.loops.length) return void list.push(value(w.value, f));
+        for (const step of stepsOf(w.loops[i], f)) walk(i + 1, step);
+      };
+      walk(0, frame);
+      result = w.fill.how === 'sum' ? list.reduce((total, x) => total + x, 0) : list;
+    }
+    frame.values.set(v.ref, result);
+    return result;
+  };
+
+  const top: Frame = { depth: 0, values: new Map(), steps: new Map() };
+  return Object.fromEntries(fn.results.map((r) => [r.name, value(r.value, top)]));
+}
