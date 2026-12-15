@@ -88,7 +88,7 @@ The target is code a person would write, shaped like the diagram:
 
 The rules, in the order they matter:
 
-1. **A statement goes in the loops of its flow stack, and no deeper.** Something worked out from inputs alone stays outside every loop, even if its only use is inside one. Something that belongs to the outer flow stays in the outer loop body. This is what the diagram shows: the value is not to the right of the inner flow wire.
+1. **A statement goes in the loops of its flow stack, and no deeper.** Something worked out from inputs alone stays outside every loop, even if its only use is inside one. Something that belongs to the outer flow stays in the outer loop body. This is what the diagram shows: the value is not to the right of the inner flow wire. (If it is costly and only the loop needs it, it also waits for the loop: see "A value runs only if it is needed".)
 2. **Inside one body, each statement comes after what it uses**, and as close to its use as that allows. So a list sits right above its loop.
 3. **Used once, written in place.** An unnamed op with exactly one use, in the same body, is written inside the expression that uses it. Two uses, or a name given by the author, or a use from inside a deeper loop, and it becomes a `const`.
 4. **One uncollect, one loop.** Collects that read the same flow share its loop: one `for`, several pushes.
@@ -130,6 +130,46 @@ How it is done (`src/store.ts`): before any code is written, the *program* is re
 
 Sometimes two different flows wait on each other: the loop over `xs` needs a total from the loop over `ys`, which needs a different list from the loop over `xs`. Loops are therefore scheduled one at a time: a collect is ready when every list it waits for is finished, and each round one flow gets a loop holding all its ready collects (a flow whose collects are all ready, if there is one).
 
+## A value runs only if it is needed
+
+The diagram has no order of statements. It says what feeds what, and nothing about when. So the meaning is: a node runs if something needs its value, and otherwise it does not run. Rule 1 puts a value that sits outside a flow before the loop, and that alone would break this:
+
+```js
+const rates = loadRates(region);     // a slow call
+for (const order of orders) { ... rates ... }
+```
+
+With no orders, nothing needs the rates, and the call must not be made. The list says in advance whether the loop will take a step, so the code asks it:
+
+```js
+const result = [];
+if (orders.length > 0) {
+  const rates = loadRates(region);
+  for (const order of orders) {
+    result.push(order.price * (1 + rates[order.band]));
+  }
+}
+```
+
+How this is kept tidy:
+
+- **One block per loop, not one per value.** Everything that only this loop needs goes in the same `if`: several calls, the cheap steps between them, even a whole other loop whose list is only used here.
+- **Only costly things make a block.** A call (other than `Math.`) or a loop is costly. Arithmetic, field reads, and building lists or records are not: they cost nothing, and nobody can tell whether they ran, so `const factor = 1 + taxPercent / 100;` stays in front of its loop as before. (A JavaScript exception does not count as "telling": errors are not part of the language yet, and only its own error handling will have to be respected.)
+- **Needed anyway means no waiting.** If the value is also an output, or used by something that always runs, it is worked out where rule 1 puts it.
+- **The same inside a loop.** A call per post that only the post's tags need waits in `if (tags.length > 0)` inside the loop over posts.
+
+One `if` cannot always say it. A value used by two unrelated loops, or only by a loop inside a loop, is needed under a condition no single list can answer in advance. Such a value becomes a **`once` cell**:
+
+```js
+const table = once(() => loadTable(region));
+for (const name of names) { byName.push(table()[name]); }
+for (const code of codes) { byCode.push(table()[code]); }
+```
+
+`table()` works the value out the first time it is asked and hands back the same value after that. `once` is a small helper, written above the function when the function uses it. This is always right, and it is the fallback, not the first choice: it is the look the `if` block exists to avoid.
+
+**What is not handled yet.** A *loop* cannot be put in a `once` cell. So a loop whose lists are needed only under a condition an `if` cannot state (say, only by a loop inside a loop) still runs every time. The same goes for a first loop that saves values its second loop uses only on some steps. The compiler knows when it has done this and says so: `compileDetails(program).eager` lists the nodes. It is empty for every example here.
+
 ## Choices worth a second look
 
 These are decisions the code had to make that the design docs do not settle.
@@ -139,14 +179,16 @@ These are decisions the code had to make that the design docs do not settle.
 - **The saved structure is a list of records, walked by the second loop itself.** Two others were considered. Parallel lists read by a shared counter (`costs[i]`, `names[i]`) need an index, which the diagram does not have. A list of functions to call later ("the rest of this step") hides the second loop's body inside the first. The list of records is the closest to "the same steps again, with the old values in view".
 - **Saved values use memory for the whole list.** That is the price of not recomputing, and it is the same price a person pays writing this by hand.
 - **`within` is how nesting is stated.** The docs say one uncollect must be "identified as descending from" the other but not how. Here it is a flow wire into the uncollect, drawn as a dotted line from the parent flow. It may not be the right picture.
-- **Ops are assumed pure and safe to run.** Hoisting means an op can run even when the loop it feeds runs zero times.
+- **Which ops are costly is a fixed guess.** Calls and method calls are, except `Math.` functions; nothing else is. A program cannot yet say "this call is cheap" or "this field read is slow".
+- **A `once` cell is used where a sharper `if` might exist.** In the grid example the total waits in a cell, because it is needed only if some row has a cell. The flat list `all` happens to be non-empty in exactly that case, so `if (all.length > 0)` would do. Spotting that in general needs the idea of two sets of loops taking the same steps, which so far is only used in a small way.
+- **Blocks are per loop.** A first loop and its second loop over saved values take the same steps, so their two `if` blocks could be one. They are not merged yet.
 - **Names.** A node's `name` becomes its variable. An unnamed output takes the output's name, an element is the singular of its list (`temp` for `temps`) or `item`, a field read takes the field's name, a list is `list`, anything else is `t1`, `t2`, ...
 
 ## How it is checked
 
 - Every example states the exact JavaScript expected and a sample run.
 - `src/interpret.ts` is a second, deliberately naive implementation: it reads each output by walking back along the wires and runs a collect's loops afresh every time it is asked. It shares nothing and places nothing.
-- `test/random.test.ts` builds 1000 seeded random programs and requires three things of each. Compiled code and interpreter agree. The program as rewritten for its second loops still means the same (`lower`, run through the interpreter). And no arithmetic node runs more often than its place in the diagram says, once per step of the flows it is inside, which is what catches a value being worked out twice. The sample is checked to contain nested loops, flows that need a second loop, and saved lists. (`COUNT=30000 npm test` runs more, with larger programs.)
+- `test/random.test.ts` builds 1000 seeded random programs and requires three things of each. Compiled code and interpreter agree. The program as rewritten for its second loops still means the same (`lower`, run through the interpreter). And each node runs exactly when it is needed: every arithmetic node is turned into a counting call, the interpreter (which only works a value out when asked) reports the steps in which each one is needed, and the compiled code must run each exactly that many times. That one count catches a value worked out twice, and a value worked out when nothing needed it. Where the compiler reports `eager` nodes the exact count is not required, only "never more than once per step". The inputs include an empty list. The sample is checked to contain nested loops, second loops, saved lists, `if` blocks and `once` cells, and to be mostly exact. (`COUNT=20000 npm test` runs more, with larger programs.)
 
 ## Layout of the code
 

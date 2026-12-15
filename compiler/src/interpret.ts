@@ -60,8 +60,16 @@ function apply(op: Op, args: any[], externs: Externs): any {
 }
 
 /** Runs a program on the given inputs and returns its outputs by name. */
-export function interpret(program: Program, inputs: Record<string, Json>, externs: Externs = {}): Record<string, any> {
+export function interpret(
+  program: Program,
+  inputs: Record<string, Json>,
+  externs: Externs = {},
+  /** Told each time an op is worked out, and in which step of its flows: `step` is the position in each, outermost first. */
+  watch?: (node: string, step: string) => void,
+): Record<string, any> {
   const a = analyze(program);
+  /** Where each open flow has got to, kept beside its current element. */
+  const positions = new WeakMap<Map<FlowId, any>, Map<FlowId, number>>();
 
   /** The value on a wire, given the current element of each flow it is inside. */
   const value = (r: Ref, elements: Map<FlowId, any>): any => {
@@ -72,6 +80,7 @@ export function interpret(program: Program, inputs: Record<string, Json>, extern
       case 'const':
         return n.value;
       case 'op':
+        watch?.(n.id, a.stack(r).map((f) => positions.get(elements)?.get(f)).join(','));
         return apply(n.op, n.args.map((x) => value(x, elements)), externs);
       case 'uncollect':
         return elements.get(n.id);
@@ -89,7 +98,12 @@ export function interpret(program: Program, inputs: Record<string, Json>, extern
     const walk = (i: number, els: Map<FlowId, any>) => {
       if (i === wire.stack.length) return void out.push(value(k.value, els));
       const flow = wire.stack[i];
-      for (const el of value(a.uncollect(flow).source, els)) walk(i + 1, new Map(els).set(flow, el));
+      let at = 0;
+      for (const el of value(a.uncollect(flow).source, els)) {
+        const inner = new Map(els).set(flow, el);
+        positions.set(inner, new Map(positions.get(els)).set(flow, at++));
+        walk(i + 1, inner);
+      }
     };
     walk(wire.outside, elements);
     return out;

@@ -13,12 +13,15 @@ export type Expr =
   | { t: 'member'; object: Expr; name: string }
   | { t: 'index'; object: Expr; index: Expr }
   | { t: 'array'; items: Expr[] }
-  | { t: 'object'; props: Array<[string, Expr]> };
+  | { t: 'object'; props: Array<[string, Expr]> }
+  /** `() => body` */
+  | { t: 'arrow'; body: Expr };
 
 export type Stmt =
   | { t: 'const'; name: string; init: Expr }
   /** `binding` is a name, or a pattern such as `{ order, cost }`. */
   | { t: 'forOf'; binding: string; iterable: Expr; body: Stmt[] }
+  | { t: 'if'; test: Expr; body: Stmt[] }
   | { t: 'expr'; expr: Expr }
   | { t: 'return'; expr: Expr }
   | { t: 'function'; name: string; params: string[]; body: Stmt[] };
@@ -54,6 +57,8 @@ function precedence(e: Expr): number {
     case 'member':
     case 'index':
       return POSTFIX;
+    case 'arrow':
+      return 0;
     case 'lit':
       return typeof e.value === 'number' && (e.value < 0 || Object.is(e.value, -0)) ? UNARY : PRIMARY;
     default:
@@ -112,6 +117,8 @@ export function expr(e: Expr): string {
       return `${target(e.object)}[${expr(e.index)}]`;
     case 'array':
       return `[${e.items.map(expr).join(', ')}]`;
+    case 'arrow':
+      return `() => ${e.body.t === 'object' ? `(${expr(e.body)})` : expr(e.body)}`;
     case 'object': {
       const props = e.props.map(([k, v]) => {
         if (v.t === 'id' && v.name === k) return k;
@@ -141,6 +148,11 @@ function statement(s: Stmt, indent: string, out: string[]) {
       break;
     case 'forOf':
       out.push(`${indent}for (const ${s.binding} of ${expr(s.iterable)}) {`);
+      for (const b of s.body) statement(b, indent + '  ', out);
+      out.push(`${indent}}`);
+      break;
+    case 'if':
+      out.push(`${indent}if (${expr(s.test)}) {`);
       for (const b of s.body) statement(b, indent + '  ', out);
       out.push(`${indent}}`);
       break;

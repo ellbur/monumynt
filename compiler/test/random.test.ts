@@ -15,7 +15,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { analyze, check, compile, inputRefs, interpret, lower, type Node, type Program, type Ref } from '../src/index.js';
+import { analyze, check, compile, compileDetails, inputRefs, interpret, lower, type Node, type Program, type Ref } from '../src/index.js';
 import { externs } from '../src/examples.js';
 import { run } from '../src/run.js';
 
@@ -36,7 +36,7 @@ interface Typed {
   depth: number;
 }
 
-const inputs = { xs: [1, 2, 3], ys: [4, 5], grid: [[1, 2], [3], [], [4, 5, 6]], k: 10 };
+const inputs = { xs: [1, 2, 3], ys: [4, 5], grid: [[1, 2], [3], [], [4, 5, 6]], k: 10, none: [] };
 
 function randomProgram(seed: number, size: number): Program {
   const rand = rng(seed);
@@ -48,8 +48,9 @@ function randomProgram(seed: number, size: number): Program {
     { id: 'ys', kind: 'input', name: 'ys' },
     { id: 'grid', kind: 'input', name: 'grid' },
     { id: 'k', kind: 'input', name: 'k' },
+    { id: 'none', kind: 'input', name: 'none' }, // an empty list: loops over it take no steps
   ];
-  const values: Typed[] = [{ ref: out('xs'), depth: 1 }, { ref: out('ys'), depth: 1 }, { ref: out('grid'), depth: 2 }, { ref: out('k'), depth: 0 }];
+  const values: Typed[] = [{ ref: out('xs'), depth: 1 }, { ref: out('ys'), depth: 1 }, { ref: out('grid'), depth: 2 }, { ref: out('k'), depth: 0 }, { ref: out('none'), depth: 1 }];
   const flows: Ref[] = [];
   const of = (depth: (d: number) => boolean) => values.filter((v) => depth(v.depth));
 
@@ -58,7 +59,7 @@ function randomProgram(seed: number, size: number): Program {
   /** Mostly the newest few, so programs grow on from what was just made instead of starting over. */
   const recent = <T>(xs: T[]): T => (rand() < 0.6 ? pick(xs.slice(-4)) : pick(xs));
 
-  for (let i = 0; nodes.length < size + 4 && i < size * 20; i++) {
+  for (let i = 0; nodes.length < size + 5 && i < size * 20; i++) {
     const id = `n${nodes.length}`;
     const a = analyze({ name: 'p', nodes, outputs: [] });
     let node!: Node, made: Typed | undefined, flow: Ref | undefined;
@@ -208,9 +209,9 @@ function steps(program: Program): Map<string, number> {
   return result;
 }
 
-test('1000 random programs: compiled code agrees with the interpreter, and works nothing out twice', () => {
+test('1000 random programs: compiled code agrees with the interpreter, and each node runs exactly when it is needed', () => {
   const count = Number(process.env.COUNT ?? 1000);
-  let loops = 0, passes = 0, nested = 0, saved = 0;
+  let loops = 0, passes = 0, nested = 0, saved = 0, guards = 0, cells = 0, exact = 0, eager = 0;
   for (let seed = 1; seed <= count; seed++) {
     const program = randomProgram(seed, 6 + (seed % 20) + (seed > 1000 ? seed % 37 : 0));
     const meaning = interpret(program, inputs, externs);
@@ -224,10 +225,29 @@ test('1000 random programs: compiled code agrees with the interpreter, and works
       assert.deepEqual(interpret(lowered.program, inputs, externs), meaning, 'the rewritten program means something else');
       if (lowered.rewrites) passes++;
       if (lowered.saved) saved++;
-      // and nothing runs more often than the diagram says
-      const { tick, count } = ticker(program);
-      assert.deepEqual(run(counting(program), inputs, { ...externs, tick }), expected);
-      for (const [id, limit] of steps(program)) assert.ok((count.get(id) ?? 0) <= limit, `${id} ran ${count.get(id)} times, and its flows take ${limit} steps`);
+
+      // Now with every arithmetic node a call that counts. The interpreter works a node out only
+      // when something asks for its value, so the steps it visits are the steps the node is needed in.
+      const counted = counting(program);
+      const needed = new Map<string, Set<string>>();
+      interpret(counted, inputs, { ...externs, tick: ticker(program).tick }, (node, step) => needed.set(node, (needed.get(node) ?? new Set()).add(step)));
+      const details = compileDetails(counted);
+      source = details.source;
+      const ran = ticker(program);
+      assert.deepEqual(run(counted, inputs, { ...externs, tick: ran.tick }), expected);
+      const limits = steps(program);
+      for (const id of limits.keys()) {
+        const times = ran.count.get(id) ?? 0;
+        // never more than once per step of its flows: nothing is worked out twice
+        assert.ok(times <= limits.get(id)!, `${id} ran ${times} times, and its flows take ${limits.get(id)} steps`);
+        // and, unless the compiler says it could not manage it here, exactly once per step that needs it
+        if (!details.eager.length) assert.equal(times, needed.get(id)?.size ?? 0, `${id} ran ${times} times, and is needed ${needed.get(id)?.size ?? 0} times`);
+      }
+      if (details.eager.length) eager++;
+      else exact++;
+      if (/^\s*if \(/m.test(source)) guards++;
+      if (source.includes('once(() =>')) cells++;
+      source = compile(program);
     } catch (e) {
       throw new Error(`seed ${seed}: ${(e as Error).message}\n${source}\n${JSON.stringify(program)}`);
     }
@@ -236,10 +256,14 @@ test('1000 random programs: compiled code agrees with the interpreter, and works
     const headers = source.split('\n').filter((l) => l.trim().startsWith('for ('));
     if (headers.some((l) => l.startsWith('    '))) nested++;
   }
-  if (process.env.STATS) console.log({ loops, passes, nested, saved });
-  // The sample has to exercise what it claims to: plenty of loops, nested loops, flows with a second pass, and saved lists.
+  if (process.env.STATS) console.log({ loops, passes, nested, saved, guards, cells, exact, eager });
+  // The sample has to exercise what it claims to: plenty of loops, nested loops, flows with a second pass, saved lists,
+  // values that wait in an `if` block, and values that wait in a `once` cell.
   assert.ok(loops > 600, `only ${loops} loops`);
   assert.ok(nested > 80, `only ${nested} programs with a loop inside a loop`);
   assert.ok(passes > 40, `only ${passes} programs with a flow walked in more than one pass`);
   assert.ok(saved > 15, `only ${saved} programs where a second pass reads a list the compiler introduced`);
+  assert.ok(guards > 100, `only ${guards} programs with an \`if\` block`);
+  assert.ok(cells > 20, `only ${cells} programs with a \`once\` cell`);
+  assert.ok(exact > count * 0.6, `only ${exact} programs where every node runs exactly when needed`);
 });

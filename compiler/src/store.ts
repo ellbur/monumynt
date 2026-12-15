@@ -54,6 +54,8 @@ export interface Made {
   aliasOf: Map<NodeId, NodeId>;
   /** An uncollect over a list of one saved value per step, and the node that value came from. */
   elementIs: Map<NodeId, NodeId>;
+  /** Uncollects that walk values a first loop saved (rather than a list the program asked to walk). */
+  reads: Set<NodeId>;
   /** Lists introduced to carry values from one pass to the next. */
   saved: Set<NodeId>;
   /** Per uncollect that walks saved records: the field reads that unpack a record. */
@@ -63,7 +65,7 @@ export interface Made {
   count: number;
 }
 
-export const nothingMade = (): Made => ({ aliasOf: new Map(), elementIs: new Map(), saved: new Set(), fields: new Map(), fieldOf: new Map(), count: 0 });
+export const nothingMade = (): Made => ({ aliasOf: new Map(), elementIs: new Map(), reads: new Set(), saved: new Set(), fields: new Map(), fieldOf: new Map(), count: 0 });
 
 /** How the second pass walks a flow: over the original list again, or over what the first pass saved. */
 type Shape = { kind: 'again' } | { kind: 'saved'; list: Ref; values: Ref[] };
@@ -197,6 +199,7 @@ export function replay(a: Analysis, split: Split, made: Made, nameOf: (n: Node, 
     const within = p ? { node: lateFlow(p), port: 'flow' } : shape.kind === 'again' ? u.within : undefined;
     const source = shape.kind === 'again' ? late(u.source) : p ? late(shape.list) : shape.list;
     add({ id, kind: 'uncollect', flow: u.flow, source, ...(within ? { within } : {}) });
+    if (shape.kind === 'saved' || made.reads.has(h)) made.reads.add(id);
     if (shape.kind === 'again') made.aliasOf.set(id, h); // the same element, under the same name
     else if (shape.values.length === 1) made.elementIs.set(id, shape.values[0].node); // one saved value per step: the element *is* that value
     return id;

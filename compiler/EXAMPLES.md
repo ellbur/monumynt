@@ -84,6 +84,27 @@ function withTax(prices, taxPercent) {
 
 Sample run: `withTax([10, 250], 20)` gives `[12, 300]`.
 
+## A costly value waits until the loop needs it
+
+The table of rates comes from a call, which may be slow. Like the tax factor above, it sits outside the flow, so it is worked out once. But the diagram does not say *when* a node runs, only what it feeds: a node runs if something needs its value. With no orders, nothing needs the rates, so the call must not be made. The list tells us in advance whether the loop will take a step, so the code asks. The tax factor above needs no such care: arithmetic costs nothing, and nobody can tell whether it ran.
+
+![priced](diagrams/priced.svg)
+
+```js
+function priced(region, orders) {
+  const result = [];
+  if (orders.length > 0) {
+    const rates = loadRates(region);
+    for (const order of orders) {
+      result.push(order.price * (1 + rates[order.band]));
+    }
+  }
+  return result;
+}
+```
+
+Sample run: `priced('eu', [{ price: 10, band: 'standard' }, { price: 20, band: 'reduced' }])` gives `[12, 21]`.
+
 ## A flow inside a flow
 
 Each row is itself a list, opened inside the flow of rows. The inner collect closes the inner flow, giving one list per row. That list is a value in the outer flow, and the outer collect gathers it.
@@ -171,7 +192,7 @@ Sample run: `teamTotals([{ members: [{ score: 3 }, { score: 4 }] }, { members: [
 
 ## A collect that feeds back into its own flow
 
-Each order's share needs the total, and the total needs every order's cost. One loop cannot do both: the list of costs is not finished until the loop ends. So there are two loops. The diagram has one cost node per order, so each cost is worked out once: the second loop does not multiply again, it walks the costs the first loop gathered. Here the program already collects exactly the value the second loop needs, so that list is the one it walks.
+Each order's share needs the total, and the total needs every order's cost. One loop cannot do both: the list of costs is not finished until the loop ends. So there are two loops. The diagram has one cost node per order, so each cost is worked out once: the second loop does not multiply again, it walks the costs the first loop gathered. Here the program already collects exactly the value the second loop needs, so that list is the one it walks. The total is a call, and only the second loop needs it, so it waits in an `if` with that loop, like the rates above.
 
 ![costShares](diagrams/costShares.svg)
 
@@ -181,10 +202,12 @@ function costShares(orders) {
   for (const order of orders) {
     costs.push(order.price * order.quantity);
   }
-  const total = sum(costs);
   const result = [];
-  for (const cost of costs) {
-    result.push(cost / total);
+  if (costs.length > 0) {
+    const total = sum(costs);
+    for (const cost of costs) {
+      result.push(cost / total);
+    }
   }
   return result;
 }
@@ -207,10 +230,12 @@ function invoice(orders) {
     costs.push(cost);
     savedOrders.push({ order, cost });
   }
-  const total = sum(costs);
   const result = [];
-  for (const { order, cost } of savedOrders) {
-    result.push({ name: order.name, cost, share: cost / total });
+  if (savedOrders.length > 0) {
+    const total = sum(costs);
+    for (const { order, cost } of savedOrders) {
+      result.push({ name: order.name, cost, share: cost / total });
+    }
   }
   return result;
 }
@@ -220,11 +245,23 @@ Sample run: `invoice([{ name: 'tea', price: 2, quantity: 3 }, { name: 'pot', pri
 
 ## Carrying values across a flow inside a flow
 
-Each cell's size as a share of the whole grid's total, keeping the rows. The total needs every cell of every row, so both loops, outer and inner, have to finish before any share is known. The sizes are saved in the same shape as the loops that made them: a list per row, and a list of those. The second pair of loops walks that, row by row and size by size, so each share lines up with its cell without any counting.
+Each cell's size as a share of the whole grid's total, keeping the rows. The total needs every cell of every row, so both loops, outer and inner, have to finish before any share is known. The sizes are saved in the same shape as the loops that made them: a list per row, and a list of those. The second pair of loops walks that, row by row and size by size, so each share lines up with its cell without any counting. The total is only needed if some row has a cell, and no single list says whether one does. So it is a `once` cell: `total()` works the sum out the first time a share asks for it, and hands back the same number after that.
 
 ![gridShares](diagrams/gridShares.svg)
 
 ```js
+function once(compute) {
+  let ready = false;
+  let value;
+  return () => {
+    if (!ready) {
+      value = compute();
+      ready = true;
+    }
+    return value;
+  };
+}
+
 function gridShares(rows) {
   const all = [];
   const saved = [];
@@ -237,12 +274,12 @@ function gridShares(rows) {
     }
     saved.push(sizes);
   }
-  const total = sum(all);
+  const total = once(() => sum(all));
   const result = [];
   for (const sizes of saved) {
     const shares = [];
     for (const size of sizes) {
-      shares.push(size / total);
+      shares.push(size / total());
     }
     result.push(shares);
   }

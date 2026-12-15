@@ -21,6 +21,8 @@ export interface Example {
 /** Functions the examples call that JavaScript does not have built in. */
 export const externs: Externs = {
   sum: (xs: number[]) => xs.reduce((a, b) => a + b, 0),
+  /** Stands for something slow, like a lookup over the network. */
+  loadRates: (region: string) => ({ eu: { standard: 0.2, reduced: 0.05 }, uk: { standard: 0.2, reduced: 0 } })[region],
 };
 
 function fahrenheit(): Example {
@@ -120,6 +122,35 @@ function withTax(prices, taxPercent) {
   const result = [];
   for (const price of prices) {
     result.push(price * factor);
+  }
+  return result;
+}
+`,
+  };
+}
+
+function priced(): Example {
+  const b = new Builder('priced');
+  const rates = b.call('loadRates', [b.input('region')], { name: 'rates' });
+  const order = b.uncollect(b.input('orders'));
+  const rate = b.index(rates, b.field(order.el, 'band'));
+  return {
+    title: 'A costly value waits until the loop needs it',
+    about:
+      'The table of rates comes from a call, which may be slow. Like the tax factor above, it sits outside the flow, so it is worked out once. ' +
+      'But the diagram does not say *when* a node runs, only what it feeds: a node runs if something needs its value. With no orders, nothing needs the rates, so the call must not be made. ' +
+      'The list tells us in advance whether the loop will take a step, so the code asks. The tax factor above needs no such care: arithmetic costs nothing, and nobody can tell whether it ran.',
+    program: b.finish({ result: b.collect(order.flow, b.binary('*', b.field(order.el, 'price'), b.binary('+', 1, rate))) }),
+    inputs: { orders: [{ price: 10, band: 'standard' }, { price: 20, band: 'reduced' }], region: 'eu' },
+    result: [12, 21],
+    js: `
+function priced(region, orders) {
+  const result = [];
+  if (orders.length > 0) {
+    const rates = loadRates(region);
+    for (const order of orders) {
+      result.push(order.price * (1 + rates[order.band]));
+    }
   }
   return result;
 }
@@ -248,7 +279,8 @@ function costShares(): Example {
     about:
       'Each order\'s share needs the total, and the total needs every order\'s cost. One loop cannot do both: the list of costs is not finished until the loop ends. ' +
       'So there are two loops. The diagram has one cost node per order, so each cost is worked out once: the second loop does not multiply again, it walks the costs the first loop gathered. ' +
-      'Here the program already collects exactly the value the second loop needs, so that list is the one it walks.',
+      'Here the program already collects exactly the value the second loop needs, so that list is the one it walks. ' +
+      'The total is a call, and only the second loop needs it, so it waits in an `if` with that loop, like the rates above.',
     program: b.finish({ result: b.collect(order.flow, b.binary('/', cost, total)) }),
     inputs: { orders: [{ price: 2, quantity: 3 }, { price: 10, quantity: 1 }, { price: 1, quantity: 4 }] },
     result: [0.3, 0.5, 0.2],
@@ -258,10 +290,12 @@ function costShares(orders) {
   for (const order of orders) {
     costs.push(order.price * order.quantity);
   }
-  const total = sum(costs);
   const result = [];
-  for (const cost of costs) {
-    result.push(cost / total);
+  if (costs.length > 0) {
+    const total = sum(costs);
+    for (const cost of costs) {
+      result.push(cost / total);
+    }
   }
   return result;
 }
@@ -293,10 +327,12 @@ function invoice(orders) {
     costs.push(cost);
     savedOrders.push({ order, cost });
   }
-  const total = sum(costs);
   const result = [];
-  for (const { order, cost } of savedOrders) {
-    result.push({ name: order.name, cost, share: cost / total });
+  if (savedOrders.length > 0) {
+    const total = sum(costs);
+    for (const { order, cost } of savedOrders) {
+      result.push({ name: order.name, cost, share: cost / total });
+    }
   }
   return result;
 }
@@ -315,11 +351,24 @@ function gridShares(): Example {
     title: 'Carrying values across a flow inside a flow',
     about:
       'Each cell\'s size as a share of the whole grid\'s total, keeping the rows. The total needs every cell of every row, so both loops, outer and inner, have to finish before any share is known. ' +
-      'The sizes are saved in the same shape as the loops that made them: a list per row, and a list of those. The second pair of loops walks that, row by row and size by size, so each share lines up with its cell without any counting.',
+      'The sizes are saved in the same shape as the loops that made them: a list per row, and a list of those. The second pair of loops walks that, row by row and size by size, so each share lines up with its cell without any counting. ' +
+      'The total is only needed if some row has a cell, and no single list says whether one does. So it is a `once` cell: `total()` works the sum out the first time a share asks for it, and hands back the same number after that.',
     program: b.finish({ result: b.collect(row.flow, shares) }),
     inputs: { rows: [[1, -3], [4], []] },
     result: [[0.125, 0.375], [0.5], []],
     js: `
+function once(compute) {
+  let ready = false;
+  let value;
+  return () => {
+    if (!ready) {
+      value = compute();
+      ready = true;
+    }
+    return value;
+  };
+}
+
 function gridShares(rows) {
   const all = [];
   const saved = [];
@@ -332,12 +381,12 @@ function gridShares(rows) {
     }
     saved.push(sizes);
   }
-  const total = sum(all);
+  const total = once(() => sum(all));
   const result = [];
   for (const sizes of saved) {
     const shares = [];
     for (const size of sizes) {
-      shares.push(size / total);
+      shares.push(size / total());
     }
     result.push(shares);
   }
@@ -347,4 +396,4 @@ function gridShares(rows) {
   };
 }
 
-export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), squareTable(), tagIndex(), menu(), teamTotals(), costShares(), invoice(), gridShares()];
+export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), squareTable(), tagIndex(), menu(), teamTotals(), costShares(), invoice(), gridShares()];

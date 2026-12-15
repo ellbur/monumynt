@@ -2,15 +2,15 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Builder, compile, interpret, lower, type Program } from '../src/index.js';
+import { Builder, compile, compileDetails, interpret, lower, type Program } from '../src/index.js';
 import { examples, externs } from '../src/examples.js';
 import { run } from '../src/run.js';
 
 /** Compiled code must be exactly `js`, and must agree with the interpreter on `inputs`. */
-function expect(program: Program, js: string, inputs: Record<string, any>) {
+function expect(program: Program, js: string, inputs: Record<string, any>, more: Record<string, unknown> = {}) {
   assert.equal(compile(program).trim(), js.trim());
-  const meaning = interpret(program, inputs, externs);
-  assert.deepEqual(run(program, inputs, externs), program.outputs.length === 1 ? meaning[program.outputs[0].name] : meaning);
+  const meaning = interpret(program, inputs, { ...externs, ...more });
+  assert.deepEqual(run(program, inputs, { ...externs, ...more }), program.outputs.length === 1 ? meaning[program.outputs[0].name] : meaning);
 }
 
 test('a node nothing uses is not emitted', () => {
@@ -43,22 +43,26 @@ test('three loops over one flow, each needing the one before; the third reads wh
     b.finish({ result: b.collect(x.flow, b.binary('/', offset, spread)) }),
     `
 function centred(xs) {
-  const copy = [];
-  for (const x of xs) {
-    copy.push(x);
-  }
-  const mean = sum(copy) / xs.length;
   const squares = [];
   const saved = [];
-  for (const x of xs) {
-    const t1 = x - mean;
-    squares.push(t1 * t1);
-    saved.push(t1);
+  if (xs.length > 0) {
+    const copy = [];
+    for (const x of xs) {
+      copy.push(x);
+    }
+    const mean = sum(copy) / xs.length;
+    for (const x of xs) {
+      const t1 = x - mean;
+      squares.push(t1 * t1);
+      saved.push(t1);
+    }
   }
-  const spread = sum(squares);
   const result = [];
-  for (const t1 of saved) {
-    result.push(t1 / spread);
+  if (saved.length > 0) {
+    const spread = sum(squares);
+    for (const t1 of saved) {
+      result.push(t1 / spread);
+    }
   }
   return result;
 }
@@ -84,10 +88,12 @@ function passes(xs) {
     copy.push(x);
     negated.push(-x);
   }
-  const total = sum(copy);
   const shares = [];
-  for (const x of xs) {
-    shares.push(x / total);
+  if (xs.length > 0) {
+    const total = sum(copy);
+    for (const x of xs) {
+      shares.push(x / total);
+    }
   }
   return { negated, shares };
 }
@@ -108,13 +114,15 @@ test('an inner flow gets its second loop inside the outer loop', () => {
 function rowShares(rows) {
   const result = [];
   for (const row of rows) {
-    const sizes = [];
-    for (const cell of row) {
-      sizes.push(Math.abs(cell));
-    }
-    const total = sum(sizes);
-    for (const cell of row) {
-      result.push(cell / total);
+    if (row.length > 0) {
+      const sizes = [];
+      for (const cell of row) {
+        sizes.push(Math.abs(cell));
+      }
+      const total = sum(sizes);
+      for (const cell of row) {
+        result.push(cell / total);
+      }
     }
   }
   return result;
@@ -135,6 +143,18 @@ test('values saved across a flow inside a flow: records per row, each holding th
   expect(
     b.finish({ result: b.collect(row.flow, line) }),
     `
+function once(compute) {
+  let ready = false;
+  let value;
+  return () => {
+    if (!ready) {
+      value = compute();
+      ready = true;
+    }
+    return value;
+  };
+}
+
 function weighted(rows) {
   const all = [];
   const savedRows = [];
@@ -148,12 +168,12 @@ function weighted(rows) {
     }
     savedRows.push({ weight, savedCells });
   }
-  const total = sum(all);
+  const total = once(() => sum(all));
   const result = [];
   for (const { weight, savedCells } of savedRows) {
     const line = [];
     for (const { cell, size } of savedCells) {
-      line.push({ cell, share: size / total, weight });
+      line.push({ cell, share: size / total(), weight });
     }
     result.push(line);
   }
@@ -189,18 +209,22 @@ function levels(xs) {
     const weight = weigh(x);
     weights.push(weight);
   }
-  const total = sum(weights);
   const squares = [];
   const savedWeights = [];
-  for (const weight of weights) {
-    const share = weight / total;
-    squares.push(share * share);
-    savedWeights.push({ weight, share });
+  if (weights.length > 0) {
+    const total = sum(weights);
+    for (const weight of weights) {
+      const share = weight / total;
+      squares.push(share * share);
+      savedWeights.push({ weight, share });
+    }
   }
-  const top = Math.max(sum(squares), 1);
   const result = [];
-  for (const { weight, share } of savedWeights) {
-    result.push([weight, share, share / top]);
+  if (savedWeights.length > 0) {
+    const top = Math.max(sum(squares), 1);
+    for (const { weight, share } of savedWeights) {
+      result.push([weight, share, share / top]);
+    }
   }
   return result;
 }
@@ -222,22 +246,26 @@ test('two flows that each wait for a list from the other: one goes first with pa
     b.finish({ sums, scaled }),
     `
 function knot(xs, ys) {
-  const squares = [];
-  for (const x of xs) {
-    squares.push(x * x);
-  }
   const sums = [];
   const copy = [];
-  for (const y of ys) {
-    for (const square of squares) {
-      sums.push(y + square);
+  if (ys.length > 0) {
+    const squares = [];
+    for (const x of xs) {
+      squares.push(x * x);
     }
-    copy.push(y);
+    for (const y of ys) {
+      for (const square of squares) {
+        sums.push(y + square);
+      }
+      copy.push(y);
+    }
   }
-  const total = sum(copy);
   const scaled = [];
-  for (const x of xs) {
-    scaled.push(x * total);
+  if (xs.length > 0) {
+    const total = sum(copy);
+    for (const x of xs) {
+      scaled.push(x * total);
+    }
   }
   return { sums, scaled };
 }
@@ -262,11 +290,13 @@ test('a list walked by an inner loop is worked out before the outer loop when it
     b.finish({ result: b.collect(b.join(x.flow, y.flow), b.binary('*', x.el, y.el)) }),
     `
 function grid(xs, ys) {
-  const t1 = ys.slice(1);
   const result = [];
-  for (const x of xs) {
-    for (const y of t1) {
-      result.push(x * y);
+  if (xs.length > 0) {
+    const t1 = ys.slice(1);
+    for (const x of xs) {
+      for (const y of t1) {
+        result.push(x * y);
+      }
     }
   }
   return result;
@@ -335,6 +365,159 @@ function one(p, q) {
 `, { p: 2, q: 5 });
 });
 
+// -- Waiting until a value is needed --------------------------------------------
+
+const ONCE = `
+function once(compute) {
+  let ready = false;
+  let value;
+  return () => {
+    if (!ready) {
+      value = compute();
+      ready = true;
+    }
+    return value;
+  };
+}
+`;
+
+test('a call made outside a loop and used only inside it is not made when the loop takes no steps', () => {
+  const priced = examples.find((e) => e.program.name === 'priced')!.program;
+  let calls = 0;
+  const loadRates = () => (calls++, { standard: 0.2 });
+  assert.deepEqual(run(priced, { region: 'eu', orders: [] }, { loadRates }), []);
+  assert.equal(calls, 0);
+  assert.deepEqual(run(priced, { region: 'eu', orders: [{ price: 10, band: 'standard' }, { price: 5, band: 'standard' }] }, { loadRates }), [12, 6]);
+  assert.equal(calls, 1);
+});
+
+test('everything only the loop needs waits in the same block, cheap steps between costly ones included', () => {
+  const b = new Builder('capped');
+  const rates = b.call('loadRates', [b.input('region')], { name: 'rates' });
+  const rate = b.binary('+', 1, b.field(rates, 'standard'), { name: 'rate' });
+  const limit = b.call('Math.ceil', [b.call('priceCap', [rate])], { name: 'limit' });
+  const order = b.uncollect(b.input('orders'));
+  expect(
+    b.finish({ result: b.collect(order.flow, b.call('Math.min', [b.binary('*', b.field(order.el, 'price'), rate), limit])) }),
+    `
+function capped(region, orders) {
+  const result = [];
+  if (orders.length > 0) {
+    const rates = loadRates(region);
+    const rate = 1 + rates.standard;
+    const limit = Math.ceil(priceCap(rate));
+    for (const order of orders) {
+      result.push(Math.min(order.price * rate, limit));
+    }
+  }
+  return result;
+}
+`,
+    { region: 'eu', orders: [{ price: 10 }, { price: 200 }] },
+    { priceCap: (rate: number) => rate * 100 },
+  );
+});
+
+test('a costly value that is needed anyway does not wait', () => {
+  const b = new Builder('both');
+  const rates = b.call('loadRates', [b.input('region')], { name: 'rates' });
+  const order = b.uncollect(b.input('orders'));
+  expect(
+    b.finish({ rates, result: b.collect(order.flow, b.binary('*', b.field(order.el, 'price'), b.field(rates, 'standard'))) }),
+    `
+function both(region, orders) {
+  const rates = loadRates(region);
+  const standard = rates.standard;
+  const result = [];
+  for (const order of orders) {
+    result.push(order.price * standard);
+  }
+  return { rates, result };
+}
+`,
+    { region: 'eu', orders: [{ price: 10 }] },
+  );
+});
+
+test('the same inside a loop: a call per post that only the post\'s tags need', () => {
+  const b = new Builder('tagged');
+  const post = b.uncollect(b.input('posts'));
+  const slug = b.call('slugify', [b.field(post.el, 'title')], { name: 'slug' });
+  const tag = b.uncollect(b.field(post.el, 'tags'), { name: 'tag' });
+  let calls = 0;
+  const slugify = (title: string) => (calls++, title.toLowerCase());
+  const program = b.finish({ result: b.collect(b.join(post.flow, tag.flow), b.binary('+', b.binary('+', slug, '#'), tag.el)) });
+  expect(
+    program,
+    `
+function tagged(posts) {
+  const result = [];
+  for (const post of posts) {
+    const tags = post.tags;
+    if (tags.length > 0) {
+      const slug = slugify(post.title);
+      const t1 = slug + '#';
+      for (const tag of tags) {
+        result.push(t1 + tag);
+      }
+    }
+  }
+  return result;
+}
+`,
+    { posts: [{ title: 'Soup', tags: ['food', 'winter'] }, { title: 'Draft', tags: [] }] },
+    { slugify },
+  );
+  calls = 0;
+  run(program, { posts: [{ title: 'Soup', tags: ['food', 'winter'] }, { title: 'Draft', tags: [] }] }, { slugify });
+  assert.equal(calls, 1); // not for the post without tags
+});
+
+test('needed by two unrelated loops: no one list says when, so the value is a `once` cell', () => {
+  const b = new Builder('labels');
+  const table = b.call('loadTable', [b.input('region')], { name: 'table' });
+  const name = b.uncollect(b.input('names'));
+  const code = b.uncollect(b.input('codes'));
+  const program = b.finish({ byName: b.collect(name.flow, b.index(table, name.el)), byCode: b.collect(code.flow, b.index(table, code.el)) });
+  let calls = 0;
+  const loadTable = () => (calls++, { a: 'Ann', b: 'Bo', x: 'Ten' });
+  expect(
+    program,
+    `${ONCE}
+function labels(region, names, codes) {
+  const table = once(() => loadTable(region));
+  const byName = [];
+  for (const name of names) {
+    byName.push(table()[name]);
+  }
+  const byCode = [];
+  for (const code of codes) {
+    byCode.push(table()[code]);
+  }
+  return { byName, byCode };
+}
+`,
+    { region: 'eu', names: ['a', 'b'], codes: ['x'] },
+    { loadTable },
+  );
+  for (const [names, codes, expected] of [[[], [], 0], [['a'], [], 1], [[], ['x'], 1], [['a', 'b'], ['x'], 1]] as const) {
+    calls = 0;
+    run(program, { region: 'eu', names: [...names], codes: [...codes] }, { loadTable });
+    assert.equal(calls, expected);
+  }
+});
+
+test('what cannot wait yet is reported: a loop whose list only a loop inside a loop needs', () => {
+  const b = new Builder('far');
+  const row = b.uncollect(b.input('rows'));
+  const cell = b.uncollect(row.el, { name: 'cell' });
+  const weight = b.uncollect(b.input('weights'));
+  const scaled = b.collect(weight.flow, b.call('scale', [weight.el]), { name: 'scaled' });
+  const program = b.finish({ result: b.collect(b.join(row.flow, cell.flow), b.binary('*', cell.el, b.field(scaled, 'length'))) });
+  assert.deepEqual(compileDetails(program).eager, [weight.flow.node]);
+  for (const example of examples) assert.deepEqual(compileDetails(example.program).eager, [], example.program.name);
+});
+
 test('names never clash with inputs, called functions, or each other', () => {
   const b = new Builder('names');
   const item = b.input('item');
@@ -343,14 +526,16 @@ test('names never clash with inputs, called functions, or each other', () => {
   const sum = b.call('sum', [b.collect(x.flow, b.binary('+', x.el, item))], { name: 'sum' });
   expect(b.finish({ result: b.collect(y.flow, b.binary('+', y.el, sum)) }), `
 function names(item, data, more) {
-  const list = [];
-  for (const item2 of data) {
-    list.push(item2 + item);
-  }
-  const sum2 = sum(list);
   const result = [];
-  for (const item3 of more) {
-    result.push(item3 + sum2);
+  if (more.length > 0) {
+    const list = [];
+    for (const item3 of data) {
+      list.push(item3 + item);
+    }
+    const sum2 = sum(list);
+    for (const item2 of more) {
+      result.push(item2 + sum2);
+    }
   }
   return result;
 }
