@@ -8,7 +8,7 @@ A program in the core language is a diagram: nodes joined by value wires and flo
 
 So far it covers the **list flow** only: uncollect, collect and join over lists, and pure operations on values. No cases, no option flow, no commute, no early stop, no threads.
 
-[`EXAMPLES.md`](EXAMPLES.md) shows thirteen programs, each as its diagram, in the intermediate language, and as its compiled code. It is the quickest way to see what this does.
+[`EXAMPLES.md`](EXAMPLES.md) shows fourteen programs, each as its diagram, in the intermediate language, and as its compiled code. It is the quickest way to see what this does.
 
 ```
 npm install          # here, and once in ../render (the diagrams are drawn there)
@@ -228,7 +228,7 @@ How this is kept tidy:
 - **Only costly things make a block.** A call (other than `Math.`) or a loop is costly. Arithmetic, field reads, and building lists or records are not: they cost nothing, and nobody can tell whether they ran, so `const factor = 1 + taxPercent / 100;` stays in front of its loop as before. (A JavaScript exception does not count as "telling": errors are not part of the language yet, and only its own error handling will have to be respected.)
 - **Needed anyway means no waiting.** If the value is also an output, or used by something that always runs, it is worked out where rule 1 puts it.
 - **The same inside a loop.** A call per post that only the post's tags need waits in `if (tags.length > 0)` inside the loop over posts.
-- **A loop never waits for another loop that takes the same steps.** Walking a list costs nothing when the list is empty, which is exactly when the `if` would have skipped it. So a first loop is not put inside its second loop's `if`.
+- **A loop never waits for loops that take the same steps.** Walking a list costs nothing when the list is empty, which is exactly when the `if` would have skipped it. So a first loop is not put inside its second loop's `if`, and the total of a list read by two loops over that same list is a plain loop in front of them.
 
 One `if` cannot always say it. A value used by two unrelated loops, or only by a loop inside a loop, is needed under a condition no single list can answer in advance. Such a value becomes a **`once` cell**:
 
@@ -240,9 +240,37 @@ for (const code of codes) { byCode.push(table()[code]); }
 
 `table()` works the value out the first time it is asked and hands back the same value after that. `once` is a small helper, written above the function when the function uses it. This is always right, and it is the fallback, not the first choice: it is the look the `if` block exists to avoid.
 
-**What is not handled yet.** A *loop* cannot be put in a `once` cell. So a loop whose lists are needed only under a condition an `if` cannot state (say, only by a loop inside a loop) still runs every time. The same goes for a first loop that saves values its second loop uses only on some steps, and for one `for` that fills two lists of which only one turns out to be wanted. The compiler knows when it has done this and says so: `compileDetails(program).eager` lists the nodes. It is empty for every example here.
+**A whole loop can wait too.** Take each expense as a share of the total budget, month by month. Adding up the budgets is a loop, and its total is needed only if some month has an expense. `if (months.length > 0)` does not say that (a year of empty months needs no total), and nothing else in sight does. So the loop goes in a cell:
 
-Making a sum a running total made this gap easier to fall into. Summing a list that no loop made is now a small loop of its own, and if that total is only needed deep inside other loops, the small loop runs up front whether or not the total is ever read. When `sum` was a call, it waited in a `once` cell. The code is plainer now (`let total = 0; for ... total += x;`) and the guarantee is weaker in that one case. It is reported like the others. The fix is to let a loop wait in a `once` cell; see the open questions in [intermediate-language.md](intermediate-language.md).
+```js
+const total = once(() => {
+  let total = 0;
+  for (const budget of budgets) {
+    total += budget;
+  }
+  return total;
+});
+const result = [];
+for (const month of months) {
+  const shares = [];
+  for (const expense of month) {
+    shares.push(expense / total());
+  }
+  result.push(shares);
+}
+```
+
+The cell is kept as tidy as the `if` block is, by the same rules:
+
+- **What only the waiting loop needs waits inside the cell with it**: a call that fetches its list, another loop whose list only it reads, and an `if (list.length > 0)` for a call it needs on each step.
+- **One loop, one cell.** A loop that hands back two things (a list and its total, say) is one cell returning both, read as `fromWeights().total`.
+- **Only when no `if` will do.** A loop needed by one loop one level down still goes in that loop's `if` block.
+
+Two questions are kept apart to make this work. *When* a value is needed decides whether it waits and how. *Where* it must be written is the narrowest block holding every place that needs it, so a waiting value that reads a list sitting inside an `if` block is written in that block too, next to the list.
+
+**What is not handled yet.** Two cases, both about one `for` doing more than was asked. A first loop that saves values for a second loop works all of them out, even if the second loop uses some only on some steps, or may not run. And one `for` that fills two lists wanted for different reasons fills both when either is asked for. The compiler knows when it has done this and says so: `compileDetails(program).eager` lists the nodes. It is empty for every example here, and for about 97 in 100 random programs.
+
+**An `if` instead of a cell, more often?** A cell is always right but wordy. An `if` is plain but only right when the code can tell in advance, cheaply, whether anything will ask. There are more such cases than the one handled now (for the budgets: `if (months.some((month) => month.length > 0))`), and each has a price. They are laid out, undecided, as the first open question in [intermediate-language.md](intermediate-language.md).
 
 ## Choices worth a second look
 

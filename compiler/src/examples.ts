@@ -316,6 +316,56 @@ function teamTotals(teams) {
   };
 }
 
+function budgetShares(): Example {
+  const b = new Builder('budgetShares');
+  const month = b.uncollect(b.input('months'));
+  const expense = b.uncollect(month.el, { name: 'expense' });
+  const total = b.sum(b.input('budgets'), { name: 'total' });
+  const shares = b.collect(expense.flow, b.binary('/', expense.el, total), { name: 'shares' });
+  return {
+    title: 'A whole loop can wait too',
+    about:
+      'Each expense as a share of the total budget, month by month. Adding up the budgets is a loop of its own, and its total is only needed where an expense is divided by it: two loops down. ' +
+      'With no months, or with months that have no expenses, nothing needs the total, so the adding loop must not run. No one list says when that is: `months.length > 0` would be wrong for a year of empty months. ' +
+      'So the whole loop waits in a `once` cell. The first expense that asks for `total()` runs it, and every later one reads the same number.',
+    program: b.finish({ result: b.collect(month.flow, shares) }),
+    inputs: { months: [[30, 60], [], [10]], budgets: [120, 80] },
+    result: [[0.15, 0.3], [], [0.05]],
+    js: `
+function once(compute) {
+  let ready = false;
+  let value;
+  return () => {
+    if (!ready) {
+      value = compute();
+      ready = true;
+    }
+    return value;
+  };
+}
+
+function budgetShares(months, budgets) {
+  const total = once(() => {
+    let total = 0;
+    for (const budget of budgets) {
+      total += budget;
+    }
+    return total;
+  });
+  const result = [];
+  for (const month of months) {
+    const shares = [];
+    for (const expense of month) {
+      shares.push(expense / total());
+    }
+    result.push(shares);
+  }
+  return result;
+}
+`,
+  };
+}
+
 function costShares(): Example {
   const b = new Builder('costShares');
   const order = b.uncollect(b.input('orders'));
@@ -429,4 +479,4 @@ function gridShares(rows) {
   };
 }
 
-export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), settled(), squareTable(), tagIndex(), menu(), teamTotals(), costShares(), invoice(), gridShares()];
+export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), settled(), squareTable(), tagIndex(), menu(), teamTotals(), budgetShares(), costShares(), invoice(), gridShares()];

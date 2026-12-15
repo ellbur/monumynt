@@ -319,6 +319,58 @@ function teamTotals(teams) {
 
 Sample run: `teamTotals([{ members: [{ score: 3 }, { score: 4 }] }, { members: [] }, { members: [{ score: 10 }] }])` gives `[7, 0, 10]`.
 
+## A whole loop can wait too
+
+Each expense as a share of the total budget, month by month. Adding up the budgets is a loop of its own, and its total is only needed where an expense is divided by it: two loops down. With no months, or with months that have no expenses, nothing needs the total, so the adding loop must not run. No one list says when that is: `months.length > 0` would be wrong for a year of empty months. So the whole loop waits in a `once` cell. The first expense that asks for `total()` runs it, and every later one reads the same number.
+
+![budgetShares](diagrams/budgetShares.svg)
+
+```
+budgetShares(months, budgets):
+  total (sum) <- loop budget in budgets:
+      yield total: budget
+  result <- loop month in months:
+      shares <- loop expense in month:
+          yield shares: expense / total
+      yield result: shares
+  return result
+```
+
+```js
+function once(compute) {
+  let ready = false;
+  let value;
+  return () => {
+    if (!ready) {
+      value = compute();
+      ready = true;
+    }
+    return value;
+  };
+}
+
+function budgetShares(months, budgets) {
+  const total = once(() => {
+    let total = 0;
+    for (const budget of budgets) {
+      total += budget;
+    }
+    return total;
+  });
+  const result = [];
+  for (const month of months) {
+    const shares = [];
+    for (const expense of month) {
+      shares.push(expense / total());
+    }
+    result.push(shares);
+  }
+  return result;
+}
+```
+
+Sample run: `budgetShares([[30, 60], [], [10]], [120, 80])` gives `[[0.15, 0.3], [], [0.05]]`.
+
 ## A collect that feeds back into its own flow
 
 Each order's share needs the total, and the total needs every order's cost. One loop cannot do both: the list of costs is not finished until the loop ends. So there are two loops. The diagram has one cost node per order, so each cost is worked out once: the second loop does not multiply again, it walks the costs the first loop gathered. Here the program already collects exactly the value the second loop needs, so that list is the one it walks. The total is a running sum that the first loop keeps as it goes.

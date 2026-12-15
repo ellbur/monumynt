@@ -22,8 +22,9 @@ export function compile(program: Program): string {
 /**
  * The compiled program, with what the compiler can say about it:
  *   source  the JavaScript, as `compile` returns it
- *   eager   loops and collects (by node id) that run even though their lists
- *           may turn out not to be needed. Empty for most programs.
+ *   eager   collects (by node id) whose lists may be filled, and saved
+ *           values that may be worked out, when nothing turns out to need
+ *           them. Empty for most programs.
  */
 export function compileDetails(program: Program): { source: string; eager: NodeId[] } {
   return compileILDetails(toIL(program));

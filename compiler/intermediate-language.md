@@ -2,7 +2,7 @@
 
 **Status: built (2026-12-15).** This page began as a proposal and is now the record of what was built and why. The compiler goes diagram → intermediate language → JavaScript, and the two halves know nothing about each other.
 
-The notation below is only for reading. Like programs, the intermediate language is plain TypeScript data (`src/il.ts`) with no text form anyone writes; `src/il-print.ts` writes it out, and every listing on this page is its output. [EXAMPLES.md](EXAMPLES.md) shows all thirteen example programs this way.
+The notation below is only for reading. Like programs, the intermediate language is plain TypeScript data (`src/il.ts`) with no text form anyone writes; `src/il-print.ts` writes it out, and every listing on this page is its output. [EXAMPLES.md](EXAMPLES.md) shows all fourteen example programs this way.
 
 ## The problem, in plain terms
 
@@ -233,6 +233,50 @@ What the rule does not reach yet:
 - **Other work that walks a list.** A maximum, a count, a `join` are still opaque calls and still wait in an `if` that may guard nothing. Each could be another kind of fill, or all of them one general kind (a fold with a starting value and a step). That is best decided together with how they are drawn.
 - **Sets of loops with the same steps.** Two loops over one list are recognised, and a loop over a list another loop filled one entry per step. A pair of nested loops that takes the same steps as another pair is not.
 
+### A loop that waits
+
+Each expense as a share of the total budget, month by month:
+
+```
+budgetShares(months, budgets):
+  total (sum) <- loop budget in budgets:
+      yield total: budget
+  result <- loop month in months:
+      shares <- loop expense in month:
+          yield shares: expense / total
+      yield result: shares
+  return result
+```
+
+The total is needed only if some month has an expense. `if (months.length > 0)` does not say that: a year of empty months needs no total. Nothing in this block says it. So the loop waits to be asked:
+
+```js
+const total = once(() => {
+  let total = 0;
+  for (const budget of budgets) {
+    total += budget;
+  }
+  return total;
+});
+const result = [];
+for (const month of months) {
+  const shares = [];
+  for (const expense of month) {
+    shares.push(expense / total());
+  }
+  result.push(shares);
+}
+```
+
+The rules that keep it tidy are the ones the `if` block already had, applied to the cell:
+
+- **What only the waiting loop needs waits with it.** A call that fetches the list it walks is written inside the cell. A call it needs on each step goes in an `if (list.length > 0)` inside the cell. Another loop whose list only this one reads goes inside too. One cell, however much is in it.
+- **One loop, one cell.** A loop that hands back a list and its total is one cell that returns both (`fromWeights().total`).
+- **Only when no `if` will do.** A loop needed by one loop one level down still goes in that loop's `if` block, as before.
+- **A loop needed only by loops that take its own steps does not wait at all**, however many of them there are. The total of `weights`, read by two loops over `weights`, is a plain loop in front of them.
+
+Behind this are two questions the back end now keeps apart. *When* is a value needed: on every step, when one loop takes a step, or under a condition only its users know. That decides whether it waits, and how. *Where* must it be written: in the narrowest block that holds every place that needs it. That is what lets a waiting value read a list that itself sits inside an `if` block: the cell is written in that block, next to the list. Reasons nest for this purpose: a step of a loop only happens where the loop is written, so anything needed "when the inner loop takes a step" is also inside whatever block the inner loop is in.
+
 ## What is borrowed, and what is not
 
 It matters to be exact here, because "lazy languages already do this" is only half true.
@@ -257,14 +301,17 @@ I have read the abstracts and summaries of these papers for this page, not the p
 
 ## How it was built
 
-In four steps, each held steady by the tests: they check the exact JavaScript and the exact number of times each node runs, so a step either leaves the output unchanged or is caught.
+In five steps, each held steady by the tests: they check the exact JavaScript and the exact number of times each node runs, so a step either leaves the output unchanged or is caught.
 
 1. **The intermediate language, its front end, and its interpreter.** Checked against the interpreter that reads the diagram directly: same results, and the same steps asked of the same nodes, on every example and on thousands of random programs.
 2. **Step 1 of the back end** (the second loop) moved onto it.
 3. **Steps 2 to 4** moved onto it, and the old path deleted. After steps 2 and 3 every exact-output test and every example gave the same JavaScript as before, byte for byte, and a sweep of 20,000 random programs gave the same counts to within two programs in each column.
-4. **The rule changed**: sum as a running total, and loops with the same steps. This is the only step that changed the output. It removed the `if` blocks around totals, the `once` cell from the grid example, and the list of costs from the invoice example. It also has a cost, which is the first open question below.
+4. **The rule changed**: sum as a running total, and loops with the same steps. This is the only step that changed the output. It removed the `if` blocks around totals, the `once` cell from the grid example, and the list of costs from the invoice example. It also had a cost: a total that might never be read ran up front. Step 5 paid it back.
+5. **A whole loop can wait in a `once` cell** (decided 2026-12-15: "loops need to be able to go in a once cell when necessary"). See "A loop that waits" above. In a sweep of 20,000 random programs the share the compiler can vouch for as exact went from 86% to 97%.
 
 Two mistakes were caught by the random sweep during step 4, both in what the compiler *reports* rather than in the code it writes. A list and its running total, filled from one value, were each excusing the other ("that value is worked out anyway"). And "the same steps as that loop" was taken to be enough without checking that the other loop runs at all.
+
+Two more were caught during step 5. A first loop was saving values whose only real reader now waited in a cell, so they could be worked out for nothing, and nothing said so (a report mistake again). And a value was written outside the `if` block that held the list it read, which does not run at all. That one came from treating "when is it needed" and "where must it be written" as one question; they are now two (see "A loop that waits").
 
 ## Smaller decisions
 
@@ -276,33 +323,42 @@ Two mistakes were caught by the random sweep during step 4, both in what the com
 
 ## Open questions
 
-1. **A total that may never be read now runs up front.** Take the sum of a list no loop made, needed only deep inside other loops:
+1. **When can an `if` stand in for a `once` cell?** A cell is always right, and it is the wordy form: a helper, a wrapper, and `total()` at every use. An `if` is the plain form, and it is only right when the code can find out, cheaply and in advance, whether anything is going to ask. Today it can in one case: one loop, in the same block, taking a step. (Raised 2026-12-15 with the decision to let loops wait in cells: "in some cases ... it may be possible to replace the once cell with an if, although that won't always be possible". Not decided; the candidates are here so they can be chosen between.)
 
-   ```js
-   let total = 0;
-   for (const weight of weights) {
-     total += weight;
-   }
-   for (const row of rows) {
-     for (const cell of row) { ... cell / total ... }
-   }
-   ```
+   Take the budget example. The total is needed exactly when some month has an expense. Three ways an `if` could say more than it does now:
 
-   If no row has a cell, nothing reads `total`, and the first loop ran for nothing. When `sum` was a call this was `const total = once(() => sum(weights))`, read as `total()`, which is exact. A loop cannot wait in a `once` cell yet, so the plainer code came at the price of the guarantee in this one case. The compiler reports it (`eager`), and in a sweep of 20,000 random programs the share it can vouch for as exact went from about 90% to about 86%. (Most of the reported ones do run exactly on the test inputs: the report is cautious.)
+   - **Ask the whole nest.** "Does any month have an expense" can be asked directly, and it stops at the first month that has one:
 
-   Three ways to go. Let a loop wait in a cell, which is exact and wordy:
-
-   ```js
-   const total = once(() => {
+     ```js
      let total = 0;
-     for (const weight of weights) {
-       total += weight;
+     if (months.some((month) => month.length > 0)) {
+       for (const budget of budgets) {
+         total += budget;
+       }
      }
-     return total;
-   });
-   ```
+     ```
 
-   Or decide that walking a list to add it up is cheap enough to do early, like arithmetic, which keeps the plain code and gives up the guarantee for sums. Or recognise more cases where the wait is not needed at all (the total above is needed exactly when some cell exists, and nothing cheaper says so). The first is the one the guarantee asks for, and it would also close the older gap for loops in general.
+     Exact, and no `total()` anywhere. It works when each inner list is cheap to reach from the outer entry (the entry itself, or a field of it). It does not work when the inner list comes from a call or from another loop: asking in advance would do that work twice. The price is a second look at `months`, and a callback in the output, which the compiler has so far avoided.
+
+   - **Ask several lists.** A value two unrelated loops need (the table of rates in the "two loops need" example) is needed exactly when either list has an entry:
+
+     ```js
+     const charges = [];
+     const credits = [];
+     if (orders.length > 0 || refunds.length > 0) {
+       const rates = loadRates(region);
+       for (const order of orders) { ... }
+       for (const refund of refunds) { ... }
+     }
+     ```
+
+     Exact. It pulls both loops into one block and gets heavy past two or three lists. When the loops take the same steps it is one test, `if (xs.length > 0)`, around both.
+
+   - **Settle for close.** `if (months.length > 0)` is right except when every month is empty. That gives up the guarantee, so it is not on the table unless the work is the kind nobody can observe, which is the next point.
+
+   And one way that needs no `if` at all: **decide a loop of cheap steps is itself cheap.** Adding up numbers makes no calls. By the rule that lets arithmetic run early ("nobody can tell whether it ran"), nobody can tell here either, except by the time it takes. Loops are treated as costly because that time has no bound. This was the alternative to cells, and cells were chosen; it is noted because it is the same question as "settle for close".
+
+   Where no `if` can do it: when whether anything asks depends on values only known along the way. An inner list fetched per step is one case. The larger one is still to come: once a flow can skip steps (case and option flows), "needed" will depend on the data in each step, and finding out in advance means running the loop twice. So the cell stays as the form that is always available, and the question is only how many cases are worth lifting out of it.
 
 2. **Saved lists are needed whole.** By rule 3, a second loop that walks saved values needs all of them, even if it uses some only on some steps. The compiler reports these cases (`compileDetails(program).eager`) rather than getting them exactly right. Is "saved values may be worked out for steps that turn out not to use them" acceptable, given the first loop was working most of them out anyway?
 3. **One `for`, several fills, not all wanted.** A `for` cannot skip one of its pushes. If a loop fills two lists and only one turns out to be needed, the other is filled for nothing. Also reported, not solved. Splitting the loop would fix it at the price of walking twice.

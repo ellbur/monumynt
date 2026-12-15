@@ -25,6 +25,8 @@ export type Stmt =
   /** `binding` is a name, or a pattern such as `{ order, cost }`. */
   | { t: 'forOf'; binding: string; iterable: Expr; body: Stmt[] }
   | { t: 'if'; test: Expr; body: Stmt[] }
+  /** `const name = wrap(() => { body });`: a value worked out by a block of statements, when asked. */
+  | { t: 'cell'; name: string; wrap: string; body: Stmt[] }
   | { t: 'expr'; expr: Expr }
   | { t: 'return'; expr: Expr }
   | { t: 'function'; name: string; params: string[]; body: Stmt[] };
@@ -186,6 +188,11 @@ function statement(s: Stmt, indent: string, out: string[]) {
       out.push(`${indent}if (${expr(s.test)}) {`);
       for (const b of s.body) statement(b, indent + '  ', out);
       out.push(`${indent}}`);
+      break;
+    case 'cell':
+      out.push(`${indent}const ${s.name} = ${s.wrap}(() => {`);
+      for (const b of s.body) statement(b, indent + '  ', out);
+      out.push(`${indent}});`);
       break;
     case 'function':
       out.push(`${indent}function ${s.name}(${s.params.join(', ')}) {`);

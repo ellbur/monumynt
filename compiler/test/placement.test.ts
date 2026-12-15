@@ -477,14 +477,208 @@ function labels(region, names, codes) {
   }
 });
 
-test('what cannot wait yet is reported: a loop whose list only a loop inside a loop needs', () => {
-  const b = new Builder('far');
+test('a loop whose total is only needed two loops down waits in a `once` cell: no one list says when', () => {
+  let calls = 0;
+  const weigh = (w: number) => (calls++, w * 2);
+  const b = new Builder('shares');
+  const row = b.uncollect(b.input('rows'));
+  const cell = b.uncollect(row.el, { name: 'cell' });
+  const weight = b.uncollect(b.input('weights'));
+  const total = b.sum(b.collect(weight.flow, b.call('weigh', [weight.el])), { name: 'total' });
+  const program = b.finish({ result: b.collect(b.join(row.flow, cell.flow), b.binary('/', cell.el, total)) });
+  expect(
+    program,
+    `${ONCE}
+function shares(rows, weights) {
+  const total = once(() => {
+    let total = 0;
+    for (const weight of weights) {
+      total += weigh(weight);
+    }
+    return total;
+  });
+  const result = [];
+  for (const row of rows) {
+    for (const cell of row) {
+      result.push(cell / total());
+    }
+  }
+  return result;
+}
+`,
+    { rows: [[3], [], [6, 9]], weights: [1, 2] },
+    { weigh },
+  );
+  assert.deepEqual(compileDetails(program).eager, []);
+  // rows with no cells in them need no total: `rows.length > 0` would not have been the right test
+  for (const [rows, expected] of [[[], 0], [[[], []], 0], [[[3]], 2], [[[3, 6], [9]], 2]] as [number[][], number][]) {
+    calls = 0;
+    run(program, { rows, weights: [1, 2] }, { weigh });
+    assert.equal(calls, expected);
+  }
+});
+
+test('what only the waiting loop needs waits with it: a call for its list inside the cell, a call per step in an `if` there', () => {
+  const b = new Builder('rated');
+  const row = b.uncollect(b.input('rows'));
+  const cell = b.uncollect(row.el, { name: 'cell' });
+  const weight = b.uncollect(b.call('loadWeights', [b.input('region')], { name: 'weights' }));
+  const rate = b.call('loadRate', [b.input('region')], { name: 'rate' });
+  const total = b.sum(b.collect(weight.flow, b.binary('*', weight.el, rate)), { name: 'total' });
+  const program = b.finish({ result: b.collect(b.join(row.flow, cell.flow), b.binary('/', cell.el, total)) });
+  let weights = 0, rates = 0;
+  const more = { loadWeights: () => (weights++, [1, 3]), loadRate: () => (rates++, 2) };
+  expect(
+    program,
+    `${ONCE}
+function rated(rows, region) {
+  const total = once(() => {
+    const weights = loadWeights(region);
+    let total = 0;
+    if (weights.length > 0) {
+      const rate = loadRate(region);
+      for (const weight of weights) {
+        total += weight * rate;
+      }
+    }
+    return total;
+  });
+  const result = [];
+  for (const row of rows) {
+    for (const cell of row) {
+      result.push(cell / total());
+    }
+  }
+  return result;
+}
+`,
+    { rows: [[8], [16]], region: 'eu' },
+    more,
+  );
+  assert.deepEqual(compileDetails(program).eager, []);
+  for (const [rows, expected] of [[[[]], 0], [[[8], [16, 24]], 1]] as [number[][], number][]) {
+    weights = rates = 0;
+    run(program, { rows, region: 'eu' }, more);
+    assert.deepEqual([weights, rates], [expected, expected]);
+  }
+});
+
+test('one waiting loop, two results: one cell hands back both', () => {
+  const b = new Builder('pair');
+  const row = b.uncollect(b.input('rows'));
+  const cell = b.uncollect(row.el, { name: 'cell' });
+  const weight = b.uncollect(b.input('weights'));
+  const scaled = b.collect(weight.flow, b.call('scale', [weight.el], { name: 'size' }), { name: 'scaled' });
+  const total = b.sum(scaled, { name: 'total' });
+  const program = b.finish({ result: b.collect(b.join(row.flow, cell.flow), b.binary('/', b.binary('*', cell.el, b.field(scaled, 'length')), total)) });
+  expect(
+    program,
+    `${ONCE}
+function pair(rows, weights) {
+  const fromWeights = once(() => {
+    const scaled = [];
+    let total = 0;
+    for (const weight of weights) {
+      const size = scale(weight);
+      scaled.push(size);
+      total += size;
+    }
+    return { scaled, total };
+  });
+  const length = once(() => fromWeights().scaled.length);
+  const result = [];
+  for (const row of rows) {
+    for (const cell of row) {
+      result.push(cell * length() / fromWeights().total);
+    }
+  }
+  return result;
+}
+`,
+    { rows: [[3], [6]], weights: [1, 2] },
+    { scale: (w: number) => w * 10 },
+  );
+  assert.deepEqual(compileDetails(program).eager, []);
+});
+
+test('a loop needed only by loops that take its own steps does not wait, however many they are', () => {
+  const b = new Builder('same');
+  const weights = b.input('weights');
+  const first = b.uncollect(weights), second = b.uncollect(weights);
+  const total = b.sum(weights, { name: 'total' });
+  const program = b.finish({ shares: b.collect(first.flow, b.binary('/', first.el, total)), rest: b.collect(second.flow, b.binary('-', total, second.el)) });
+  expect(
+    program,
+    `
+function same(weights) {
+  let total = 0;
+  for (const weight of weights) {
+    total += weight;
+  }
+  const shares = [];
+  for (const weight2 of weights) {
+    shares.push(weight2 / total);
+  }
+  const rest = [];
+  for (const weight3 of weights) {
+    rest.push(total - weight3);
+  }
+  return { shares, rest };
+}
+`,
+    { weights: [1, 3] },
+  );
+  assert.deepEqual(compileDetails(program).eager, []);
+});
+
+test('what reads a list that waits in a block is written in that block too', () => {
+  const b = new Builder('inside');
+  const y = b.uncollect(b.input('ys'));
+  const count = b.field(b.collect(y.flow, b.call('clean', [y.el]), { name: 'cleaned' }), 'length', { name: 'count' });
+  const again = b.uncollect(b.input('ys'));
+  const spread = b.sum(b.collect(again.flow, b.binary('/', again.el, count)), { name: 'spread' });
+  const x = b.uncollect(b.input('xs'));
+  expect(
+    b.finish({ result: b.collect(x.flow, b.binary('+', b.binary('*', x.el, count), spread)) }),
+    `
+function inside(ys, xs) {
+  const result = [];
+  if (xs.length > 0) {
+    const cleaned = [];
+    for (const y of ys) {
+      cleaned.push(clean(y));
+    }
+    const count = cleaned.length;
+    let spread = 0;
+    for (const y2 of ys) {
+      spread += y2 / count;
+    }
+    for (const x of xs) {
+      result.push(x * count + spread);
+    }
+  }
+  return result;
+}
+`,
+    { ys: [2, 4], xs: [1, 5] },
+    { clean: (v: number) => v },
+  );
+});
+
+test('what cannot wait yet is reported: one loop, two lists wanted for different reasons', () => {
+  const b = new Builder('apart');
   const row = b.uncollect(b.input('rows'));
   const cell = b.uncollect(row.el, { name: 'cell' });
   const weight = b.uncollect(b.input('weights'));
   const scaled = b.collect(weight.flow, b.call('scale', [weight.el]), { name: 'scaled' });
-  const program = b.finish({ result: b.collect(b.join(row.flow, cell.flow), b.binary('*', cell.el, b.field(scaled, 'length'))) });
-  assert.deepEqual(compileDetails(program).eager, [weight.flow.node]);
+  const total = b.sum(b.collect(weight.flow, weight.el), { name: 'total' });
+  const other = b.uncollect(b.input('others'));
+  const program = b.finish({
+    result: b.collect(b.join(row.flow, cell.flow), b.binary('/', cell.el, total)),
+    more: b.collect(other.flow, b.binary('+', other.el, b.field(scaled, 'length'))),
+  });
+  // one `for` fills both, so asking for the total also scales every weight
+  assert.deepEqual(compileDetails(program).eager, [scaled.node]);
   for (const example of examples) assert.deepEqual(compileDetails(example.program).eager, [], example.program.name);
 });
 
@@ -593,11 +787,11 @@ function names(item, data, more) {
   const result = [];
   if (more.length > 0) {
     let sum = 0;
-    for (const item3 of data) {
-      sum += item3 + item;
+    for (const item2 of data) {
+      sum += item2 + item;
     }
-    for (const item2 of more) {
-      result.push(item2 + sum);
+    for (const item3 of more) {
+      result.push(item3 + sum);
     }
   }
   return result;

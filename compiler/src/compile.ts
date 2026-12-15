@@ -34,13 +34,13 @@
 //    loop takes no steps. See "When is a value needed" below: such a value
 //    goes in an `if (list.length > 0)` block with the loop, or, where one
 //    `if` cannot say it, in a `once` cell that works the value out the
-//    first time it is asked for.
+//    first time it is asked for. A whole loop can wait in either, too.
 //
 // Ops are taken to be pure, so leaving one out when nothing uses it changes
 // nothing. A JavaScript exception is not part of the language: only cost
 // decides what has to wait, so arithmetic and field reads never do.
 
-import { flatten, needs, nest, reads, table, type Flat, type Fn, type Id, type Item, type ItemOf, type Path, type Table, type Val } from './il.js';
+import { flatten, needs, nest, reads, sameVal, table, type Flat, type Fn, type Id, type Item, type ItemOf, type Path, type Table, type Val } from './il.js';
 import { printIL } from './il-print.js';
 import * as js from './js.js';
 import { Names } from './names.js';
@@ -86,11 +86,10 @@ interface Unit {
  * When a value is needed, counted per step of the block it is written in:
  *   always     every step
  *   in:<loop>  exactly when that loop, in the same block, takes at least one step
+ *   cell:<loop>  exactly when that loop, which waits in a `once` cell in the same block, runs
  *   lazy       under some other condition, known only where the value is used
  */
-type Need = 'always' | 'lazy' | `in:${string}`;
-
-const both = (x: Need | undefined, y: Need): Need => (x === undefined || x === y ? y : x === 'always' || y === 'always' ? 'always' : 'lazy');
+type Need = 'always' | 'lazy' | `in:${string}` | `cell:${string}`;
 
 /** The helper a `once` cell uses. Emitted before the function when the function has such a cell. */
 const onceHelper = (name: string) => `function ${name}(compute) {
@@ -136,14 +135,18 @@ class Compiler {
   private filling = new Map<Id, Fill[]>();
   private needs = new Map<Id, Need>();
   private strictNeeds = new Map<Id, Need>();
+  private allReasons = new Map<Id, Set<Need>>();
+  private strictReasons = new Map<Id, Set<Need>>();
   private looseFills = new Map<Id, Fill[]>();
   private loopNeeds = new Map<Id, Need>();
   private waits = new Map<Id, boolean>();
   /** Loops whose `for` sits in an `if (list.length > 0)` block. */
   private guarded = new Set<Id>();
+  /** The `once` cell a loop waits in, for a loop with more than one list to hand back: the cell's name. */
+  private cellNames = new Map<Id, string>();
   /** The name of the `once` helper, if the code uses it. */
   private onceName: string | undefined;
-  /** Loops and fills that run even when their list may not be needed: what the two forms cannot yet express. */
+  /** Lists that may be filled, and saved values that may be worked out, when nothing turns out to need them: what the code cannot yet avoid. */
   eager: Id[] = [];
   /** How many times a loop was given a second pass of its own. */
   rewrites = 0;
@@ -280,6 +283,7 @@ class Compiler {
       if ('lit' in v) return js.lit(v.lit);
       const n = t.item(v.ref);
       if (this.isLazy(n.id)) return { t: 'call', callee: js.id(this.nameOf(n)), args: [] }; // a `once` cell: ask it
+      if (n.kind === 'fill' && this.celled(n.site[n.outside])) return this.askCell(n); // filled by a loop that waits in a cell
       const p = producer(v);
       return p && inline(p) ? this.expression(n as Def, value) : js.id(this.nameOf(n));
     };
@@ -287,28 +291,26 @@ class Compiler {
     // 4. Emit, each thing straight after what it depends on. A statement that
     //    waits for a loop to take a step goes in that loop's `if` block.
     const out: js.Stmt[] = [];
-    let into = out;
     const done = new Set<string>();
-    const open = new Set<Id>();
+    /** The blocks being written (`if:<loop>`, `cell:<loop>`), each with its statements so far. */
+    const open = new Map<string, js.Stmt[]>();
     const forOver = new Map<Id, For>([...loops.values()].map((l) => [l.loop, l]));
-    /** The `if` block a unit belongs in, named by the loop the block holds. */
-    const home = (u: Unit) => (u.kind === 'def' ? this.homeOf(u.item.id) : u.kind === 'target' ? this.loopHome(u.loop!) : undefined);
-    /** Whether a unit sits in the block of `loop`, or in a block inside that one. */
-    const within = (u: Unit, loop: Id) => {
-      for (let h = home(u); h !== undefined; h = this.loopHome(h)) if (h === loop) return true;
-      return false;
-    };
+    /** The block a unit belongs in, if not simply this body. */
+    const home = (u: Unit) => (u.kind === 'def' ? this.homeOf(u.item.id) : u.kind === 'target' ? this.loopBlock(u.loop!) : undefined);
+    /** A block is written as a whole, with the loop it belongs to. */
+    const whole = (block: string): void => emitFor(forOver.get(block.slice(block.indexOf(':') + 1))!);
     const emit = (u: Unit) => {
       if (u.kind === 'target') return emitFor(forOf(u));
       if (done.has(u.key)) return;
       const h = home(u);
       if (h !== undefined && !open.has(h)) {
-        emitFor(forOver.get(h)!); // the block is written as a whole, and this is part of it
+        whole(h); // this is part of that block
         if (!done.has(u.key)) throw new Error(`compile: ${u.item.id} was left out of its block`);
         return;
       }
       done.add(u.key);
       dependencies(u).forEach(emit);
+      const into = h === undefined ? out : open.get(h)!;
       if (u.kind === 'push') {
         const k = u.item as Fill;
         if (k.how === 'sum') into.push({ t: 'add', name: this.nameOf(k), value: value(k.value) });
@@ -319,50 +321,45 @@ class Compiler {
         into.push({ t: 'const', name: this.nameOf(u.item), init: this.isLazy(u.item.id) ? { t: 'call', callee: js.id(this.once()), args: [{ t: 'arrow', body: init }] } : init });
       }
     };
-    const emitFor = (l: For) => {
+    const emitFor = (l: For): void => {
       if (done.has(l.key)) return;
-      const outer = this.loopHome(l.loop);
-      if (outer !== undefined && !open.has(outer)) return emitFor(forOver.get(outer)!); // this loop is part of another's block
+      const outer = this.loopBlock(l.loop);
+      if (outer !== undefined && !open.has(outer)) return whole(outer); // this loop is part of another's block
       done.add(l.key);
-      const needs = l.targets.flatMap(dependencies);
-      const guard = this.guarded.has(l.loop);
-      if (guard) {
-        // What the block reaches for from outside is worked out before the `if`, where the rest of the body can see it.
-        const seen = new Set<string>();
-        const hoist = (u: Unit) => {
-          for (const d of u.kind === 'target' ? forOf(u).targets.flatMap(dependencies) : dependencies(u)) {
-            if (!within(d, l.loop)) emit(d);
-            else if (!seen.has(d.key)) {
-              seen.add(d.key);
-              hoist(d);
-            }
-          }
-        };
-        l.targets.forEach(hoist);
-      } else needs.forEach(emit);
+      const around = outer === undefined ? out : open.get(outer)!;
+      // The loop's own blocks: a cell that waits to be asked, and inside it an `if` that waits for a step.
+      const celled = this.celled(l.loop), guard = this.guarded.has(l.loop);
+      const cell = celled ? [] : around;
+      if (celled) open.set(`cell:${l.loop}`, cell);
+      const inside = guard ? [] : cell;
+      if (guard) open.set(`if:${l.loop}`, inside);
+      // What the loop needs. Each thing lands in the block it belongs to: one of these two, or
+      // further out, where the rest of the body can see it.
+      l.targets.flatMap(dependencies).forEach(emit);
       // The fills that begin here: those this loop declares.
-      for (const u of l.targets) {
-        const k = u.item as Fill;
-        if (k.outside !== depth) continue;
-        if (k.how === 'sum') into.push({ t: 'let', name: this.nameOf(k), init: js.lit(0) });
-        else into.push({ t: 'const', name: this.nameOf(k), init: { t: 'array', items: [] } });
+      const fills = l.targets.map((u) => u.item as Fill).filter((k) => k.outside === depth);
+      for (const k of fills) {
+        if (k.how === 'sum') cell.push({ t: 'let', name: this.nameOf(k), init: js.lit(0) });
+        else cell.push({ t: 'const', name: this.nameOf(k), init: { t: 'array', items: [] } });
       }
       // A loop over saved records unpacks them in its header: `for (const { order, cost } of saved)`.
       const fields = this.unpacked.get(l.loop);
       const binding = fields
         ? `{ ${fields.map((f) => [f.key, this.nameOf(t.item(f.def))]).map(([key, name]) => (key === name ? key : `${key}: ${name}`)).join(', ')} }`
         : this.nameOf(t.loop(l.loop));
-      const loop = (): js.Stmt => ({ t: 'forOf', binding, iterable: value(l.source), body: this.body([...path, l.loop], inner(l)) });
-      if (!guard) return void into.push(loop());
-      // `if (list.length > 0) { what only the loop needs; the loop }`
-      const outside = into;
-      into = [];
-      open.add(l.loop);
-      needs.forEach(emit);
-      into.push(loop());
-      outside.push({ t: 'if', test: { t: 'binary', op: '>', left: { t: 'member', object: value(l.source), name: 'length' }, right: js.lit(0) }, body: into });
-      open.delete(l.loop);
-      into = outside;
+      inside.push({ t: 'forOf', binding, iterable: value(l.source), body: this.body([...path, l.loop], inner(l)) });
+      if (guard) {
+        // `if (list.length > 0) { what only the loop needs; the loop }`
+        open.delete(`if:${l.loop}`);
+        cell.push({ t: 'if', test: { t: 'binary', op: '>', left: { t: 'member', object: value(l.source), name: 'length' }, right: js.lit(0) }, body: inside });
+      }
+      if (celled) {
+        // `const total = once(() => { ...; the loop; return total; })`
+        open.delete(`cell:${l.loop}`);
+        const made = fills.map((k) => this.nameOf(k));
+        cell.push({ t: 'return', expr: made.length === 1 ? js.id(made[0]) : { t: 'object', props: made.map((name) => [name, js.id(name)] as [string, js.Expr]) } });
+        around.push({ t: 'cell', name: this.cellName(l.loop), wrap: this.once(), body: cell });
+      }
     };
     for (const v of wanted.values) {
       const p = producer(v);
@@ -398,15 +395,34 @@ class Compiler {
   // once(() => loadRates(region))`, read as `rates()`. The first read works
   // it out and the rest reuse it.
   //
+  // A whole loop can wait in a cell the same way, when its lists are needed
+  // under such a condition:
+  //
+  //   const total = once(() => {
+  //     let total = 0;
+  //     for (const weight of weights) { total += weight; }
+  //     return total;
+  //   });
+  //
+  // What only that loop needs is written inside the cell with it, and an
+  // `if (list.length > 0)` block for the loop goes inside the cell too.
+  //
   // Only costly things ever wait: a call (other than `Math.`) or a loop.
   // Arithmetic, field reads and building lists or records are cheap and
   // nobody can tell whether they ran, so they stay put, unless they need a
   // value that waits, or the block they would join exists anyway.
   //
-  // And a loop does not wait for another loop that takes the same steps
-  // (the second loop over what a first one saved, say). Walking a list is
-  // free exactly when the list is empty, which is exactly when the `if`
-  // would have skipped it.
+  // And a loop does not wait for loops that take the same steps (the second
+  // loop over what a first one saved, say). Walking a list is free exactly
+  // when the list is empty, which is exactly when the `if` would have
+  // skipped it.
+  //
+  // Two questions are kept apart. WHEN a value is needed (`needOf`): every
+  // step, when one loop takes a step, when one waiting loop runs, or under
+  // a condition only its users know ('lazy'). That decides whether it waits
+  // and in which form. WHERE it is written (`homeOf`, `loopBlock`): in the
+  // narrowest block that holds every place needing it. A cell can sit
+  // inside an `if` block, and has to when it reads a list that lives there.
 
   /** Everything the results depend on. */
   private reachable(): Set<Id> {
@@ -430,6 +446,8 @@ class Compiler {
       if (n.kind === 'fill') for (const h of n.site.slice(n.outside)) this.filling.set(h, [...(this.filling.get(h) ?? []), n]);
     }
     this.planned = true;
+    /** Loops that walk what a first loop saved, by what they walk. */
+    const walked = new Map<Id, ItemOf<'loop'>[]>();
     for (const n of this.fn.items) {
       if (!this.live.has(n.id)) continue;
       if (isOp(n)) {
@@ -437,25 +455,42 @@ class Compiler {
         if (need.startsWith('in:') && this.mustWait(n.id)) this.guarded.add(need.slice(3));
       } else if (n.kind === 'loop') {
         const need = this.loopNeed(n.id);
-        const home = this.loopHome(n.id);
-        if (home !== undefined) this.guarded.add(home);
-        // What neither form can say yet: these run whether or not their lists turn out to be needed.
-        if (need === 'lazy') this.eager.push(n.id);
+        if (need.startsWith('in:')) this.guarded.add(need.slice(3));
+        // What cannot be said yet: one `for` serves all of a loop's lists, wanted or not.
         for (const k of this.loose(n.id)) {
           // Not a loss if the value it gathers is worked out on every step anyway, for something
           // that is wanted whenever the loop runs: then the push costs nothing.
           const madeAnyway = 'lit' in k.value || (this.live.has(k.value.ref) && (!isOp(t.item(k.value.ref)) || this.needOf(k.value.ref, true) === 'always'));
           if (!madeAnyway) this.eager.push(k.id);
         }
-        // A loop over saved values makes the first loop work all of them out. That is only right if
-        // every step of this loop uses each one. If a saved value is used only now and then, the
-        // first loop may have worked it out for nothing.
-        if (this.made.reads.has(n.id) && 'ref' in n.over) {
-          const fields = (this.made.fields.get(n.id) ?? []).filter((f) => this.live.has(f.def));
-          const always = fields.length ? fields.every((f) => this.need(f.def) === 'always') : this.needOf(n.id) === 'always';
-          if (!always) this.eager.push(n.over.ref);
-        }
+        if (this.made.reads.has(n.id) && 'ref' in n.over) walked.set(n.over.ref, [...(walked.get(n.over.ref) ?? []), n]);
       }
+    }
+    // A loop over saved values makes the first loop work all of them out. That is only right
+    // if, whenever the first loop runs, some second loop runs too and uses each saved value
+    // on every step. Otherwise the first loop may have worked them out for nothing.
+    for (const [list, readers] of walked) {
+      const usesAll = (r: ItemOf<'loop'>) => {
+        const fields = (this.made.fields.get(r.id) ?? []).filter((f) => this.live.has(f.def));
+        return fields.length ? fields.every((f) => this.needOf(f.def, true) === 'always') : this.needOf(r.id, true) === 'always';
+      };
+      const saved = t.item(list);
+      const first = saved.kind === 'fill' ? saved.site[saved.outside] : undefined;
+      let exact: boolean;
+      if (first !== undefined && this.celled(first) && (this.filling.get(first) ?? []).length === 1) {
+        // the first loop waits until this list is asked for: fine if whoever asks uses it all
+        exact = (this.users.get(list) ?? []).every((u) => u.kind === 'loop' && readers.includes(u) && usesAll(u));
+      } else {
+        exact = readers.some((r) => {
+          if (!usesAll(r)) return false;
+          const runs = this.loopNeed(r.id);
+          if (runs === 'always') return true;
+          if (first === undefined || t.loop(first).in.length !== r.in.length) return false;
+          const firstRuns = this.loopNeed(first);
+          return (runs === firstRuns && runs !== 'lazy') || firstRuns === `cell:${r.id}`;
+        });
+      }
+      if (!exact) this.eager.push(list);
     }
   }
 
@@ -482,15 +517,12 @@ class Compiler {
     let found = this.looseFills.get(loop);
     if (!found) {
       const need = this.loopNeed(loop), depth = this.t.loop(loop).in.length;
-      found = (this.filling.get(loop) ?? []).filter((k) => {
-        if (k.outside !== depth) return false;
-        const own = this.need(k.id);
-        if (own === need) return false;
-        if (!own.startsWith('in:')) return true;
-        // wanted by another loop: fine if that loop takes the same steps as this one, and runs whenever this one does
-        const other = own.slice(3), runs = this.loopNeed(other);
-        return !(this.sameSteps(other) === this.sameSteps(loop) && (runs === 'always' || runs === need));
-      });
+      const fills = (this.filling.get(loop) ?? []).filter((k) => k.outside === depth);
+      // A loop in a cell runs when any one of its lists is asked for. Then nothing is filled for
+      // nothing only if asking for one is asking for all: one list, or several fed the same values.
+      const asOne = fills.every((k) => JSON.stringify(k.site) === JSON.stringify(fills[0].site) && sameVal(k.value, fills[0].value));
+      // Otherwise a list is wanted every time the loop runs if what makes the loop run is that list.
+      found = fills.filter((k) => (need === 'lazy' ? !asOne : this.pull(loop, k) !== need));
       this.looseFills.set(loop, found);
     }
     return found;
@@ -511,37 +543,155 @@ class Compiler {
    */
   private needOf(id: Id, strictly = false): Need {
     const cache = strictly ? this.strictNeeds : this.needs;
-    const had = cache.get(id);
-    if (had) return had;
-    const depth = this.t.depth({ ref: id });
-    // A use in the same block passes its own need on. A use one loop down, on every step of that loop,
-    // means "when that loop takes a step". Anything else is only known at the use.
-    const from = (path: Path, user: () => Need): Need => (path.length === depth ? user() : path.length === depth + 1 && user() === 'always' ? `in:${path[depth]}` : 'lazy');
-    let need: Need | undefined;
-    if (this.fn.results.some((r) => 'ref' in r.value && r.value.ref === id)) need = 'always';
-    for (const m of this.users.get(id) ?? []) {
-      if (m.kind === 'def') need = both(need, from(m.in, () => this.needOf(m.id, strictly)));
-      else if (m.kind === 'fill') {
-        if (strictly && this.loose(m.site[m.outside]).includes(m)) continue;
-        need = both(need, from(m.site, () => 'always'));
-      } else if (m.kind === 'loop') need = both(need, from(m.in, () => this.loopNeed(m.id)));
-    }
+    let need = cache.get(id);
+    if (need) return need;
+    for (const one of this.reasons(id, strictly)) need = this.both(need, one);
     need ??= strictly ? 'lazy' : 'always';
     cache.set(id, need);
     return need;
   }
 
+  /** Each separate reason a value is needed, before `needOf` adds them up into one answer. */
+  private reasons(id: Id, strictly = false): Set<Need> {
+    const cache = strictly ? this.strictReasons : this.allReasons;
+    const had = cache.get(id);
+    if (had) return had;
+    const found = new Set<Need>();
+    cache.set(id, found);
+    const depth = this.t.depth({ ref: id });
+    // A use in the same block passes its own reasons on. A use one loop down, on every step of that loop,
+    // means "when that loop takes a step". Anything else is only known at the use.
+    const from = (path: Path, reasons: () => Iterable<Need>, need: () => Need) => {
+      if (path.length === depth) for (const one of reasons()) found.add(one);
+      else found.add(path.length === depth + 1 && need() === 'always' ? `in:${path[depth]}` : 'lazy');
+    };
+    if (this.fn.results.some((r) => 'ref' in r.value && r.value.ref === id)) found.add('always');
+    for (const m of this.users.get(id) ?? []) {
+      if (m.kind === 'def') from(m.in, () => this.reasons(m.id, strictly), () => this.needOf(m.id, strictly));
+      else if (m.kind === 'fill') {
+        if (strictly && this.loose(m.site[m.outside]).includes(m)) continue;
+        from(m.site, () => ['always'], () => 'always');
+      } else if (m.kind === 'loop') from(m.in, () => [this.runs(m.id)], () => this.runs(m.id));
+    }
+    return found;
+  }
+
   /** When a loop is needed, per step of the block it is written in: when any of its lists is. */
   private loopNeed(loop: Id): Need {
-    const had = this.loopNeeds.get(loop);
-    if (had) return had;
-    const depth = this.t.loop(loop).in.length;
-    let need: Need | undefined;
-    // a list that belongs further out is being filled for an outer loop: that is why this block runs at all
-    for (const k of this.filling.get(loop) ?? []) need = both(need, k.outside < depth ? 'always' : this.need(k.id));
+    let need = this.loopNeeds.get(loop);
+    if (need) return need;
+    for (const one of this.pulls(loop)) need = this.both(need, one);
     need ??= 'always';
     this.loopNeeds.set(loop, need);
     return need;
+  }
+
+  /** Each separate reason a loop runs: the reasons its lists are needed. */
+  private pulls(loop: Id): Need[] {
+    const depth = this.t.loop(loop).in.length;
+    // a list that belongs further out is being filled for an outer loop: that is why this block runs at all
+    return (this.filling.get(loop) ?? []).flatMap((k) => (k.outside < depth ? ['always' as Need] : this.pulled(loop, k)));
+  }
+
+  /**
+   * The reasons one of a loop's lists makes the loop run: the reasons the
+   * list is needed. Except that a loop never waits for a step of another
+   * loop that takes the same steps (the second loop over what a first one
+   * saved, say). Walking a list costs nothing when the list is empty, so
+   * when that one takes no steps, neither does this. It just runs whenever
+   * that one does.
+   */
+  private pulled(loop: Id, k: Fill): Need[] {
+    return [...this.reasons(k.id)].map((one) => {
+      const other = one.startsWith('in:') ? one.slice(3) : undefined;
+      return other !== undefined && this.sameSteps(other) === this.sameSteps(loop) ? this.runs(other) : one;
+    });
+  }
+
+  /** When one of a loop's lists makes the loop run. */
+  private pull(loop: Id, k: Fill): Need {
+    let need: Need | undefined;
+    for (const one of this.pulled(loop, k)) need = this.both(need, one);
+    return need ?? 'always';
+  }
+
+  // Reasons nest. A step of a loop only happens where that loop is written:
+  // if the loop itself waits for a step of another, so does everything that
+  // waits for it. `above` climbs that chain one link at a time.
+
+  /** What a reason itself waits on, if anything. */
+  private above(one: Need): Need | undefined {
+    const next = one.startsWith('in:') ? this.runs(one.slice(3)) : one.startsWith('cell:') ? this.where(one.slice(5)) : undefined;
+    return next === 'always' || next === 'lazy' ? undefined : next;
+  }
+
+  /** A reason, then what it waits on, and so on outward. */
+  private chain(one: Need): Need[] {
+    const found: Need[] = [];
+    for (let at: Need | undefined = one === 'always' || one === 'lazy' ? undefined : one; at; at = this.above(at)) found.push(at);
+    return found;
+  }
+
+  /** Two reasons as one: "when either holds". If one can only hold when the other does, that is the other. */
+  private both(x: Need | undefined, y: Need): Need {
+    if (x === undefined || x === y) return y;
+    if (x === 'always' || y === 'always') return 'always';
+    if (this.chain(x).includes(y)) return y;
+    if (this.chain(y).includes(x)) return x;
+    return 'lazy';
+  }
+
+  /**
+   * The narrowest single reason that holds whenever any of these does:
+   * 'always' if there is none. Something needed for these reasons can be
+   * written in that reason's block (and has to be, if it reads something
+   * that lives there), even when it must still wait there to be asked.
+   */
+  private around(reasons: Iterable<Need>): Need {
+    let common: Need[] | undefined;
+    for (const one of reasons) {
+      const chain = this.chain(one);
+      common = common ? common.filter((c) => chain.includes(c)) : chain;
+      if (!common.length) return 'always';
+    }
+    return common?.[0] ?? 'always';
+  }
+
+  /** The reason whose block a loop is written in. For a loop that does not wait in a cell, that is simply when it runs. */
+  private where(loop: Id): Need {
+    return this.around(this.pulls(loop));
+  }
+
+  /** When a loop runs, as something others can wait for with it: a loop in a cell runs when the cell is asked. */
+  private runs(loop: Id): Need {
+    const need = this.loopNeed(loop);
+    return need === 'lazy' ? `cell:${loop}` : need;
+  }
+
+  /** Whether a loop waits in a `once` cell: its lists are needed under a condition no `if` here can test. */
+  private celled(loop: Id): boolean {
+    return this.planned && this.loopNeed(loop) === 'lazy';
+  }
+
+  /** The name of the cell a loop waits in: the list's own name if the loop fills one list, else a name for them all. */
+  private cellName(loop: Id): string {
+    let name = this.cellNames.get(loop);
+    if (!name) {
+      const fills = this.filling.get(loop) ?? [];
+      const over = this.t.loop(loop).over;
+      const source = 'ref' in over ? this.t.item(over.ref) : undefined;
+      const of = source && this.names.has(source) ? this.nameOf(source) : undefined;
+      name = fills.length === 1 ? this.nameOf(fills[0]) : this.names.fresh(of ? `from${of[0].toUpperCase()}${of.slice(1)}` : 'results');
+      this.cellNames.set(loop, name);
+    }
+    return name;
+  }
+
+  /** Reads a list filled by a loop that waits in a cell: `total()`, or `fromOrders().total` when the cell hands back several. */
+  private askCell(k: Fill): js.Expr {
+    const loop = k.site[k.outside];
+    const asked: js.Expr = { t: 'call', callee: js.id(this.cellName(loop)), args: [] };
+    return (this.filling.get(loop) ?? []).length === 1 ? asked : { t: 'member', object: asked, name: this.nameOf(k) };
   }
 
   /** Whether a definition has to wait until it is needed: it is costly, or it needs something that waits. */
@@ -552,7 +702,12 @@ class Compiler {
     let waits = false;
     if (isOp(n) && this.need(id) !== 'always') {
       const costly = n.op.kind === 'method' || (n.op.kind === 'call' && !n.op.fn.startsWith('Math.'));
-      const waiting = (v: Val) => 'ref' in v && this.t.item(v.ref).kind !== 'loop' && (this.t.depth(v) === n.in.length ? this.mustWait(v.ref) : this.isLazy(v.ref));
+      const waiting = (v: Val) => {
+        if (!('ref' in v)) return false;
+        const m = this.t.item(v.ref);
+        if (m.kind === 'fill') return this.celled(m.site[m.outside]); // reading it runs the loop
+        return m.kind === 'def' && (this.t.depth(v) === n.in.length ? this.mustWait(v.ref) : this.isLazy(v.ref));
+      };
       waits = costly || n.args.some(waiting);
     }
     this.waits.set(id, waits);
@@ -564,25 +719,26 @@ class Compiler {
     return this.planned && isOp(this.t.item(id)) && this.need(id) === 'lazy' && this.mustWait(id);
   }
 
-  /** The `if` block a definition is written in: the loop the block holds. */
-  private homeOf(id: Id): Id | undefined {
-    if (!this.planned) return undefined;
-    const need = this.need(id);
+  /**
+   * The block something with this need is written in, if not simply the body
+   * it belongs to: `if:<loop>`, the `if` around a loop, or `cell:<loop>`, the
+   * cell a loop waits in. Something that waits for a loop with no block of
+   * its own goes where that loop goes.
+   */
+  private blockFor(need: Need | undefined): string | undefined {
+    if (!need || need.startsWith('cell:')) return need;
     if (!need.startsWith('in:')) return undefined;
-    const loop = need.slice(3);
-    return this.guarded.has(loop) ? loop : this.loopHome(loop); // no block of its own: it goes where its loop goes
+    return this.guarded.has(need.slice(3)) ? `if:${need.slice(3)}` : this.blockFor(this.above(need));
   }
 
-  /** The `if` block a whole loop is written in, when its lists are only needed by another loop. */
-  private loopHome(loop: Id): Id | undefined {
-    if (!this.planned) return undefined;
-    const need = this.loopNeed(loop);
-    if (!need.startsWith('in:')) return undefined;
-    // Walking a list costs nothing when the list is empty. So a loop never has to wait for
-    // another that takes the same steps: when that one takes none, neither does this.
-    // It only has to be where that one is, in case that one is itself waiting in a block.
-    const other = need.slice(3);
-    return this.sameSteps(other) === this.sameSteps(loop) ? this.loopHome(other) : other;
+  /** The block a definition is written in. */
+  private homeOf(id: Id): string | undefined {
+    return this.planned ? this.blockFor(this.around(this.reasons(id))) : undefined;
+  }
+
+  /** The block a whole loop is written in, when its lists are only needed by another loop. */
+  private loopBlock(loop: Id): string | undefined {
+    return this.planned ? this.blockFor(this.where(loop)) : undefined;
   }
 
   private once(): string {
@@ -729,9 +885,9 @@ export function compileILToAst(fn: Fn): js.Stmt {
 /**
  * The compiled function, with what the back end can say about it:
  *   source  the JavaScript, as `compileIL` returns it
- *   eager   loops and fills that run even though their lists may turn out
- *           not to be needed, because neither an `if` block nor a `once` cell
- *           can hold them yet. Empty for most functions.
+ *   eager   lists that may be filled, and saved values that may be worked
+ *           out, when nothing turns out to need them: one `for` serves all
+ *           the lists of its loop, wanted or not. Empty for most functions.
  */
 export function compileILDetails(fn: Fn): { source: string; eager: Id[] } {
   const c = new Compiler(fn);
