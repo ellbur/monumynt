@@ -710,4 +710,57 @@ function feeShares(parcels) {
   };
 }
 
-export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), settled(), squareTable(), tagIndex(), menu(), teamTotals(), budgetShares(), costShares(), invoice(), gridShares(), shipping(), areas(), salesTax(), strokes(), cardFees(), feeShares()];
+function giftShares(): Example {
+  const b = new Builder('giftShares');
+  const order = b.uncollect(b.input('orders'));
+  const rush = b.yesNo(b.field(order.el, 'rush'));
+  const gift = b.yesNo(b.field(order.el, 'gift'));
+  const fee = b.call('courierFee', [b.field(order.el, 'region')], { name: 'fee' });
+  const cost = b.merge([[rush.yes, b.binary('+', b.field(order.el, 'price'), fee)], [rush.no, b.field(order.el, 'price')]], { name: 'cost' });
+  const total = b.sum(b.collect(order.flow, cost, { name: 'costs' }), { name: 'total' });
+  const shown = b.merge([[gift.yes, fee], [gift.no, b.field(order.el, 'price')]], { name: 'shown' });
+  const share = b.binary('/', shown, total, { name: 'share' });
+  return {
+    title: 'A value neither loop is sure to need',
+    about:
+      'A rush order pays the courier fee on top of its price. The result is a share of all costs for each order: the price\'s share, or for a gift the share the fee would be. ' +
+      'So the first loop needs an order\'s fee only if it is a rush order, and the second only if it is a gift. Nothing says any one order\'s fee will be wanted at all, and the lookup is slow. ' +
+      'The first loop saves the fee without working it out: a `once` cell, saved as it is (`hold(fee)` in the intermediate language). Each loop asks the cell when it needs the fee (`ask`). ' +
+      'Whichever asks first runs the lookup, the other gets the same value, and for an order that is neither rush nor a gift the lookup never runs. ' +
+      'This is the fallback, not the usual form. If the second loop needed every order\'s fee, the first loop would just look each one up and save the number, with no cell.',
+    program: b.finish({ result: b.collect(order.flow, share) }),
+    inputs: { orders: [{ rush: true, gift: false, region: 'north', price: 10 }, { rush: false, gift: true, region: 'south', price: 14 }, { rush: false, gift: false, region: 'north', price: 20 }] },
+    result: [0.2, 0.08, 0.4],
+    js: `
+function once(compute) {
+  let ready = false;
+  let value;
+  return () => {
+    if (!ready) {
+      value = compute();
+      ready = true;
+    }
+    return value;
+  };
+}
+
+function giftShares(orders) {
+  let total = 0;
+  const savedOrders = [];
+  for (const order of orders) {
+    const fee = once(() => courierFee(order.region));
+    const cost = order.rush ? order.price + fee() : order.price;
+    total += cost;
+    savedOrders.push({ order, fee });
+  }
+  const result = [];
+  for (const { order, fee } of savedOrders) {
+    result.push((order.gift ? fee() : order.price) / total);
+  }
+  return result;
+}
+`,
+  };
+}
+
+export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), settled(), squareTable(), tagIndex(), menu(), teamTotals(), budgetShares(), costShares(), invoice(), gridShares(), shipping(), areas(), salesTax(), strokes(), cardFees(), feeShares(), giftShares()];

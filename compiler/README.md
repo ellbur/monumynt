@@ -280,7 +280,7 @@ The cell is kept as tidy as the `if` block is, by the same rules:
 
 Two questions are kept apart to make this work. *When* a value is needed decides whether it waits and how. *Where* it must be written is the narrowest block holding every place that needs it, so a waiting value that reads a list sitting inside an `if` block is written in that block too, next to the list.
 
-**What is not handled yet.** Two cases, both about one `for` doing more than was asked. A first loop that saves values for a second loop works all of them out, even if the second loop uses some only on some steps, or may not run. And one `for` that fills two lists wanted for different reasons fills both when either is asked for. The compiler knows when it has done this and says so: `compileDetails(program).eager` lists the nodes. It is empty for every example here, and for about 97 in 100 random programs.
+**What is not handled yet.** One `for` doing more than was asked: a `for` that fills two lists wanted for different reasons, or a list and a total, fills both when either is asked for. (There used to be a second case: a first loop that saves values for a second loop worked all of them out, wanted or not. Now a saved value is worked out only if something was going to work it out anyway; see "A value nobody is sure to want is held" below.) The compiler knows when it has done this and says so: `compileDetails(program).eager` lists the nodes. It is empty for every example here, and for about 97 in 100 random programs.
 
 **An `if` instead of a cell, more often? No.** A cell is always right but wordy; an `if` is plain but only right when the code can tell in advance, cheaply, whether anything will ask. More such cases could be found (for the budgets: `if (months.some((month) => month.length > 0))`), and it was decided not to chase them: a total like this usually feeds a result that waits in a cell itself, so the `if` would rarely make the code plainer. The reasoning is the first entry under open questions in [intermediate-language.md](intermediate-language.md).
 
@@ -371,31 +371,64 @@ Each fee is looked up once. The second loop asks the saved record which case it 
 - **One record per step.** Values every step works out go in the same record, in every case, so the first loop still pushes one thing.
 - **The price.** A first loop that fills a saved list has to run, so a total that could otherwise wait in a `once` cell until a step asks for it is now worked out even when no step turns out to need it (every parcel a pickup, say). Where that can cost real work, the compiler says so in `compileDetails(program).eager`.
 
-**Where no record can carry it: the value is held, not worked out.** Say the first loop needs an order's fee only for rush orders, and the second loop needs every order's fee. No case's record can carry that: the fee is wanted in cases where the first loop never worked it out. So the step saves the fee *without working it out*, as a `once` cell, and both loops ask the same cell:
+**A value nobody is sure to want is held, not worked out.** Say a rush order pays a fee on top of its price, and the result is each order's share of all costs: the price's share, or for a gift the share the fee would be. The first loop needs an order's fee only for rush orders, and the second loop needs it only for gifts. Nothing says any one order's fee will be wanted at all. So the step saves the fee *without working it out*, as a `once` cell, and both loops ask the same cell:
+
+```js
+function giftShares(orders) {
+  let total = 0;
+  const savedOrders = [];
+  for (const order of orders) {
+    const fee = once(() => fetchFee(order.id));
+    const cost = order.rush ? order.price + fee() : order.price;
+    total += cost;
+    savedOrders.push({ order, fee });
+  }
+  const result = [];
+  for (const { order, fee } of savedOrders) {
+    result.push((order.gift ? fee() : order.price) / total);
+  }
+  return result;
+}
+```
+
+Whichever loop asks first works the fee out, the other gets the same value, and a fee nobody asks for is never fetched. This is what a lazy language such as Haskell does with every value; here it is the fallback, used only where the plain forms cannot be exact.
+
+**Every saved value starts out held, and the hold comes off wherever it changes nothing.** Saving a value as it is works it out, on every step of the first loop. That is only right if something was going to work it out anyway. So the compiler begins by holding everything it saves, then takes the hold off again where the value is worked out regardless:
+
+- nothing costly goes into it (holding `price + 1` saves nothing); or
+- the first loop needs it for itself on every step it is saved in; or
+- the second loop asks for it on every such step, and runs whenever the first does; or
+- the code as it stands works it out on every such step all the same (a total that rides along in its `for` adds it up, wanted or not).
+
+Change the example so that the second loop needs every order's fee, and the third rule applies. The cell is gone, and the first loop simply fetches each fee:
 
 ```js
 function outside(orders) {
   let total = 0;
   const fees = [];
   for (const order of orders) {
-    const fee = once(() => fetchFee(order.id));
-    const cost = order.rush ? order.price + fee() : order.price;
+    const fee = fetchFee(order.id);
+    const cost = order.rush ? order.price + fee : order.price;
     total += cost;
     fees.push(fee);
   }
   const result = [];
   for (const fee of fees) {
-    result.push(fee() / total);
+    result.push(fee / total);
   }
   return result;
 }
 ```
 
-Whichever loop asks first works the fee out, the other gets the same value, and a fee nobody asks for is never fetched. This is what a lazy language such as Haskell does with every value; here it is the fallback, used only where the tidier forms cannot be exact. The same is done for a value needed in two cases of three, and for a value that sits outside an inner loop and is needed only in a case inside it (the cell is saved with the outer step).
+So a `once` cell around a saved value always means the same thing: this may never be run. The saved records above (`{ kind: 'courier', fee }`) are what is left when the hold comes off a value one case worked out.
+
+Some values are held for a second reason: no record could carry them even if they were worked out. A value needed in two cases of three, or one that sits outside an inner loop and is needed only in a case inside it (the cell is saved with the outer step).
 
 In the intermediate language this is two small pieces: `hold(fee)` is the fee, not worked out yet, and `ask(held)` is its value, worked out the first time anyone asks. One rule goes with it: when a held value is asked for, everything it reads is worked out too, in the first loop's step. So if the second loop needs one of those for itself, that one is held as well.
 
-**What is not handled yet.** A *list* is still worked out a second time in one shape: an inner loop whose list both loops need, where no step of the first loop is sure to make it. Lists are not held yet. The answer is right; the work is done twice. The compiler knows and says so: `compileDetails(program).twice` lists the nodes. It was none in 20,000 random programs with splits, and 34 in 20,000 programs built to have a split inside a flow that needs its own result.
+**What is not handled yet.** A *list* is still worked out a second time in one shape: an inner loop whose list both loops need, where no step of the first loop is sure to make it. Lists are not held yet. The answer is right; the work is done twice. The compiler knows and says so: `compileDetails(program).twice` lists the nodes. It was none in 20,000 random programs with splits, and 35 in 20,000 programs built to have a split inside a flow that needs its own result.
+
+The other thing left is the one from earlier, and it matters more here: a total that rides along in the first loop's `for`. The first loop has to run, to save values; if only some case of the second loop reads the total, the total is added up for nothing when that case never comes, and so is every costly value that goes into it. In those programs this is now where the wasted work comes from: the count catches work done for nothing in about one program in twelve, on the inputs tried, and in a sample of 5,000 every one of those had a list or total riding along. The lazy answer would be a loop of its own for the total, waiting in a `once` cell. Not built.
 
 Not built: early loop termination (a case wire stopping a flow), filtering, and a "may be missing" kind of split. Those wait for a look at how cases and the option flow meet.
 

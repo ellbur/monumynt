@@ -59,8 +59,8 @@ export class Names {
     if (n.kind === 'param') return n.name;
     const original = this.made.aliasOf.get(n.id);
     if (original !== undefined) return this.of(this.find(original));
-    // a value held for later goes by the value's own name
-    if (n.kind === 'def' && n.op.kind === 'hold' && 'ref' in n.args[0]) return this.of(this.find(n.args[0].ref));
+    // a value held for later goes by the value's own name, and so does what asking for it gives
+    if (n.kind === 'def' && (n.op.kind === 'hold' || n.op.kind === 'ask') && 'ref' in n.args[0]) return this.of(this.find(n.args[0].ref));
     let name = this.names.get(n.id);
     if (name) return name;
     // The entry of a saved list is the value that was saved: it keeps that value's name, if the first loop gave it one.
@@ -83,6 +83,7 @@ export class Names {
     const original = this.made.aliasOf.get(n.id);
     if (original !== undefined) return this.has(this.find(original));
     if (n.kind === 'def' && n.op.kind === 'hold' && 'ref' in n.args[0]) return true;
+    if (n.kind === 'def' && n.op.kind === 'ask' && 'ref' in n.args[0]) return this.has(this.find(n.args[0].ref));
     return n.kind === 'param' || n.kind === 'fill' || this.names.has(n.id) || n.name !== undefined;
   }
 

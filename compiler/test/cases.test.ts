@@ -400,9 +400,9 @@ function filledShares(shapes) {
   assert.deepEqual(compileDetails(program).twice, []);
 });
 
-test('a value the first loop needs in one case and the second in every case is held, and worked out once by whichever asks first', () => {
-  // The first loop needs the fee for rush orders only; the second needs every order's. No case's record can carry
-  // it, so the step saves the fee without working it out: a cell. Both loops ask the same cell.
+test('a value the second loop needs on every step is saved as it is, though the first loop needed it in one case only', () => {
+  // The first loop needs the fee for rush orders only; the second needs every order's. The second loop runs
+  // whenever the first does, so every fee is sure to be asked for: the first loop works each out and saves it.
   const b = new Builder('outside');
   const order = b.uncollect(b.input('orders'));
   const rush = b.yesNo(b.field(order.el, 'rush'));
@@ -417,14 +417,14 @@ function outside(orders) {
   let total = 0;
   const fees = [];
   for (const order of orders) {
-    const fee = once(() => fetchFee(order.id));
-    const cost = order.rush ? order.price + fee() : order.price;
+    const fee = fetchFee(order.id);
+    const cost = order.rush ? order.price + fee : order.price;
     total += cost;
     fees.push(fee);
   }
   const result = [];
   for (const fee of fees) {
-    result.push(fee() / total);
+    result.push(fee / total);
   }
   return result;
 }
@@ -434,8 +434,49 @@ function outside(orders) {
       [{ orders: [] }, []],
     ],
   );
-  assert.deepEqual(compileDetails(program).twice, []);
-  assert.match(lower(program).text, /yield fees: hold\(fee\)\n {2}result <- loop fee in fees:\n {6}yield result: ask\(fee\) \/ total/);
+  assert.deepEqual(compileDetails(program), { ...compileDetails(program), eager: [], twice: [] });
+  assert.doesNotMatch(lower(program).text, /hold|ask/);
+});
+
+test('a value neither loop is sure to need is held: saved without being worked out, and worked out once by whichever asks first', () => {
+  // The first loop needs the fee for rush orders, the second for gifts. Nothing says any one order's fee will
+  // be wanted at all, so the step saves it without working it out: a cell. Both loops ask the same cell.
+  const b = new Builder('giftShares');
+  const order = b.uncollect(b.input('orders'));
+  const rush = b.yesNo(b.field(order.el, 'rush'));
+  const gift = b.yesNo(b.field(order.el, 'gift'));
+  const fee = b.call('fetchFee', [b.field(order.el, 'id')], { name: 'fee' });
+  const cost = b.merge([[rush.yes, b.binary('+', b.field(order.el, 'price'), fee)], [rush.no, b.field(order.el, 'price')]], { name: 'cost' });
+  const total = b.sum(b.collect(order.flow, cost, { name: 'costs' }), { name: 'total' });
+  const share = b.binary('/', b.merge([[gift.yes, fee], [gift.no, b.field(order.el, 'price')]]), total);
+  const program = b.finish({ result: b.collect(order.flow, share) });
+  expect(
+    program,
+    `
+function giftShares(orders) {
+  let total = 0;
+  const savedOrders = [];
+  for (const order of orders) {
+    const fee = once(() => fetchFee(order.id));
+    const cost = order.rush ? order.price + fee() : order.price;
+    total += cost;
+    savedOrders.push({ order, fee });
+  }
+  const result = [];
+  for (const { order, fee } of savedOrders) {
+    result.push((order.gift ? fee() : order.price) / total);
+  }
+  return result;
+}
+`,
+    [
+      // rush and a gift: asked twice, fetched once. Rush only, a gift only: once each. Neither: never.
+      [{ orders: [{ rush: true, gift: true, id: 1, price: 3 }, { rush: true, gift: false, id: 2, price: 4 }, { rush: false, gift: true, id: 3, price: 5 }, { rush: false, gift: false, id: 4, price: 6 }] }, ['fetchFee', 'fetchFee', 'fetchFee']],
+      [{ orders: [] }, []],
+    ],
+  );
+  assert.deepEqual(compileDetails(program), { ...compileDetails(program), eager: [], twice: [] });
+  assert.match(lower(program).text, /yield savedOrders: \{ order, fee: hold\(fee\) \}\n {2}result <- loop \{ order, fee \} in savedOrders:\n {6}yield result: choose\(order\.gift, yes: ask\(fee\), no: order\.price\) \/ total/);
 });
 
 test('a value needed in two cases of three is held too', () => {
