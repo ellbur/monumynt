@@ -137,7 +137,7 @@ areas(shapes):
 - `shape as square` is the shape itself, known to be a square. It has a value only when the shape is one, so it may only be asked for then.
 - `choose(shape, square: a, rect: b)` looks at which case the shape is in and gives the value for that case. It does not need the others, so by rule 2 they are not worked out.
 
-Each carries `how` the value shows its case (yes/no, or a tag field). **No test is written here.** The intermediate language says "which case", and the back end turns that into `shape.kind === 'square'` when it writes the JavaScript. That is the one place the explicit test exists.
+Each carries `how` the value shows its case (yes/no, or a tag field). **No test is written here.** The intermediate language says "which case", and the back end turns that into `shape.kind === 'square'` when it writes the JavaScript. That is the one place the explicit test exists. It is also where a tag that is none of the cases is caught: the back end tests every case of a tagged record and throws in the `else` (decided 2026-12-15: "I'm not so confident in our ability to rule out unknown tags, so the compiler should probably detect and error. But for strictness, it can be assumed that error never happens"). So the error is a safety net and not part of what a `choose` means: nothing is run just to make the check, and nothing waits on it.
 
 **Why not a block per case?** That was the first sketch: a split with a body per case, each yielding to the merge, the way a loop's body yields to a list. It reads well, and it was dropped for three reasons.
 
@@ -153,7 +153,7 @@ What the block form would have given for free is the guarantee that a case's val
 
 1. *When is a case's value needed?* A new kind of reason beside "when that loop takes a step": "when that choice is needed and picks this case". A value needed in every case of a choice is needed whenever the choice is, so it is not held back.
 2. *Keeping a case's value in its case.* A value "only exists in a case" if it is an `as` or reads one, up to the `choose` that takes it as that case's value. Such a value is never worked out early, however cheap. The rule that cheap things do not wait is about work nobody can observe; reading `.centre.x` of a shape with no centre stops the program.
-3. *Expression or statement.* A `choose` is `test ? a : b`, with a case's value written inside it. When a case needs statements of its own, the split is written as an `if` statement instead, and what only one case needs goes in that case's block. All the `choose`s of one split in one block are settled by one `if`, which is only done when they are all needed together and none needs another. Where neither form can hold a costly value back (the split is inside a loop and the value outside), it waits in a `once` cell.
+3. *Expression or statement.* A `choose` is `test ? a : b`, with a case's value written inside it. When a case needs statements of its own, or the split is of a tagged record (a test per case and a last branch that throws), the split is written as an `if` statement instead, and what only one case needs goes in that case's block. All the `choose`s of one split in one block are settled by one `if`, which is only done when they are all needed together and none needs another. Where neither form can hold a costly value back (the split is inside a loop and the value outside), it waits in a `once` cell.
 
 The second loop (`store.ts`) needed one change: what a first loop works out only in some case is not "worked out anyway", so it is not saved. See open question 7.
 

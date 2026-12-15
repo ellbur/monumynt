@@ -16,6 +16,8 @@ export type Expr =
   | { t: 'object'; props: Array<[string, Expr]> }
   /** `test ? then : otherwise` */
   | { t: 'cond'; test: Expr; then: Expr; otherwise: Expr }
+  /** `` `unknown kind: ${shape.kind}` `` */
+  | { t: 'template'; parts: Array<string | Expr> }
   /** `() => body` */
   | { t: 'arrow'; body: Expr };
 
@@ -35,6 +37,8 @@ export type Stmt =
   | { t: 'cell'; name: string; wrap: string; body: Stmt[] }
   | { t: 'expr'; expr: Expr }
   | { t: 'return'; expr: Expr }
+  /** `throw new Error(message);` */
+  | { t: 'throw'; message: Expr }
   | { t: 'function'; name: string; params: string[]; body: Stmt[] };
 
 export const id = (name: string): Expr => ({ t: 'id', name });
@@ -156,6 +160,8 @@ export function expr(e: Expr): string {
     case 'cond':
       // a choice inside the last branch reads on as `a ? x : b ? y : z`; anywhere else it gets brackets
       return `${at(e.test, COND + 0.5)} ? ${at(e.then, COND + 0.5)} : ${at(e.otherwise, COND)}`;
+    case 'template':
+      return '`' + e.parts.map((p) => (typeof p === 'string' ? p.replace(/[`\\]|\$\{/g, '\\$&') : '${' + expr(p) + '}')).join('') + '`';
     case 'arrow':
       return `() => ${e.body.t === 'object' ? `(${expr(e.body)})` : expr(e.body)}`;
     case 'object': {
@@ -193,6 +199,9 @@ function statement(s: Stmt, indent: string, out: string[]) {
       break;
     case 'return':
       out.push(`${indent}return ${expr(s.expr)};`);
+      break;
+    case 'throw':
+      out.push(`${indent}throw new Error(${expr(s.message)});`);
       break;
     case 'forOf':
       out.push(`${indent}for (const ${s.binding} of ${expr(s.iterable)}) {`);

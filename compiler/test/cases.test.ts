@@ -16,7 +16,7 @@ function counted() {
 
 /** Compiled code must be exactly `js`, and on each sample must give what the interpreter gives, making exactly the calls in `calls`. */
 function expect(program: Program, js: string, samples: Array<[inputs: Record<string, any>, calls: string[]]>) {
-  assert.equal(compile(program).replace(/^function once[\s\S]*?\n}\n\n/, '').trim(), js.trim());
+  assert.equal(compile(program).replace(/^(function (once|unknownCase)[\s\S]*?\n}\n\n)+/, '').trim(), js.trim());
   for (const [inputs, calls] of samples) {
     const meaning = interpret(program, inputs, counted().externs);
     const ran = counted();
@@ -88,8 +88,10 @@ function reach(shapes) {
         offsets.push(point - x);
       }
       t1 = offsets;
-    } else {
+    } else if (shape.kind === 'dot') {
       t1 = [];
+    } else {
+      throw new Error(\`unknown kind: \${shape.kind}\`);
     }
     result.push(t1);
   }
@@ -163,7 +165,14 @@ function shares(shapes) {
   const sizes = [];
   let total = 0;
   for (const shape of shapes) {
-    const size = shape.kind === 'ring' ? measure(shape.points) : 1;
+    let size;
+    if (shape.kind === 'ring') {
+      size = measure(shape.points);
+    } else if (shape.kind === 'dot') {
+      size = 1;
+    } else {
+      throw new Error(\`unknown kind: \${shape.kind}\`);
+    }
     sizes.push(size);
     total += size;
   }
@@ -204,7 +213,15 @@ test('a split inside a case', () => {
     b.finish({ out: b.merge([[kind.ring.case, inner], [kind.dot.case, 1]]) }),
     `
 function nested(shape) {
-  return shape.kind === 'ring' ? (shape.filled ? measure(shape.points) : 0) : 1;
+  let out;
+  if (shape.kind === 'ring') {
+    out = shape.filled ? measure(shape.points) : 0;
+  } else if (shape.kind === 'dot') {
+    out = 1;
+  } else {
+    throw new Error(\`unknown kind: \${shape.kind}\`);
+  }
+  return out;
 }
 `,
     [
@@ -233,8 +250,10 @@ function scaled(shape, scales) {
       radii.push(scale * radius);
     }
     out = radii;
-  } else {
+  } else if (shape.kind === 'dot') {
     out = [];
+  } else {
+    throw new Error(\`unknown kind: \${shape.kind}\`);
   }
   return out;
 }
@@ -299,9 +318,11 @@ function marks(mark) {
     out = 0;
   } else if (mark.kind === 'dash') {
     out = mark.length;
-  } else {
+  } else if (mark.kind === 'curve') {
     const bend = once(() => mark.right.bend + 1);
-    out = mark.side === 'left' ? (mark.side === 'left' ? 1 : bend()) + 1 : bend() * bend();
+    out = mark.side === 'left' ? (mark.side === 'left' ? 1 : mark.side === 'right' ? bend() : unknownCase('side', mark.side)) + 1 : mark.side === 'right' ? bend() * bend() : unknownCase('side', mark.side);
+  } else {
+    throw new Error(\`unknown kind: \${mark.kind}\`);
   }
   return out;
 }
@@ -314,6 +335,27 @@ function marks(mark) {
       [{ mark: { kind: 'curve', side: 'right', right: { bend: 2 } } }, []],
     ],
   );
+});
+
+test('a tag that is none of the cases stops the program, in a statement and in an expression', () => {
+  const b = new Builder('sized');
+  const shape = b.input('shape');
+  const kind = b.tagged(shape, 'kind', ['ring', 'dot']);
+  const program = b.finish({ size: b.merge([[kind.ring.case, b.field(kind.ring.value, 'width')], [kind.dot.case, 1]]) });
+  assert.throws(() => run(program, { shape: { kind: 'blob' } }), /unknown kind: blob/);
+  assert.throws(() => interpret(program, { shape: { kind: 'blob' } }), /kind is "blob"/);
+
+  // An expression: the split is only needed in one case of another choice, so no `if` statement here can hold it.
+  const c = new Builder('priced');
+  const order = c.input('order');
+  const rush = c.yesNo(c.field(order, 'rush'));
+  const box = c.tagged(c.field(order, 'box'), 'kind', ['crate', 'bag']);
+  const weight = c.merge([[box.crate.case, c.field(box.crate.value, 'tare')], [box.bag.case, 0]]);
+  const priced = c.finish({ fee: c.merge([[rush.yes, weight], [rush.no, 0]]) });
+  assert.match(compile(priced), /box\.kind === 'crate' \? box\.tare : box\.kind === 'bag' \? 0 : unknownCase\('kind', box\.kind\)/);
+  assert.throws(() => run(priced, { order: { rush: true, box: { kind: 'tube' } } }), /unknown kind: tube/);
+  // The check is a safety net, not something that must happen: a split nobody needs is not run for it.
+  assert.equal(run(priced, { order: { rush: false, box: { kind: 'tube' } } }), 0);
 });
 
 test('the intermediate language: a split is two kinds of definition, not a block', () => {

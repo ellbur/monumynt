@@ -556,14 +556,15 @@ Sample run: `shipping([{ express: true, weight: 4 }, { express: false, weight: 9
 
 ## A split by what kind of thing a value is
 
-A shape is a square or a rectangle, and says which in its `kind`. The split gives each case a case wire and a value wire: the same shape, now known to be a square (or a rectangle). A square's side is read from the square's wire, so that read is inside the square case and can never run for a rectangle. The diagram has no test in it. The test `shape.kind === 'square'` appears only when the JavaScript is written. The last case needs none.
+A shape is a square or a rectangle, and says which in its `kind`. The split gives each case a case wire and a value wire: the same shape, now known to be a square (or a rectangle). A square's side is read from the square's wire, so that read is inside the square case and can never run for a rectangle. The diagram has no test in it. The tests (`shape.kind === 'square'`) appear only when the JavaScript is written. Every case gets one, and the `else` is for a shape whose `kind` is neither: the diagram says there are two kinds, the compiled code does not take that on trust.
 
 ![areas](diagrams/areas.svg)
 
 ```
 areas(shapes):
   result <- loop shape in shapes:
-      yield result: choose(shape, square: (shape as square).side ** 2, rect: (shape as rect).width * (shape as rect).height)
+      area = choose(shape, square: (shape as square).side ** 2, rect: (shape as rect).width * (shape as rect).height)
+      yield result: area
   return result
 ```
 
@@ -571,7 +572,15 @@ areas(shapes):
 function areas(shapes) {
   const result = [];
   for (const shape of shapes) {
-    result.push(shape.kind === 'square' ? shape.side ** 2 : shape.width * shape.height);
+    let area;
+    if (shape.kind === 'square') {
+      area = shape.side ** 2;
+    } else if (shape.kind === 'rect') {
+      area = shape.width * shape.height;
+    } else {
+      throw new Error(`unknown kind: ${shape.kind}`);
+    }
+    result.push(area);
   }
   return result;
 }
@@ -608,7 +617,7 @@ Sample run: `salesTax({ taxed: true, region: 'eu', price: 50, shipping: 20 })` g
 
 ## Three cases, one with a loop inside
 
-A mark on a page is a dot, a line, or a path of several segments. Its length is nothing, its own length, or the total of its segments. With more than two cases the split is written as `if`, `else if`, `else`. The loop that adds up the segments is inside the path case, so it sits in that block and runs for paths only.
+A mark on a page is a dot, a line, or a path of several segments. Its length is nothing, its own length, or the total of its segments. Three cases, so three tests: `if`, `else if`, `else if`, and an `else` that stops the program if a mark is none of them. The loop that adds up the segments is inside the path case, so it sits in that block and runs for paths only.
 
 ![strokes](diagrams/strokes.svg)
 
@@ -631,12 +640,14 @@ function strokes(marks) {
       length = 0;
     } else if (mark.kind === 'line') {
       length = mark.length;
-    } else {
+    } else if (mark.kind === 'path') {
       let total = 0;
       for (const segment of mark.segments) {
         total += segment;
       }
       length = total;
+    } else {
+      throw new Error(`unknown kind: ${mark.kind}`);
     }
     result.push(length);
   }
@@ -674,9 +685,11 @@ function cardFees(payments) {
       const cardFee = payment.amount * 0.03;
       fee = cardFee;
       net = payment.amount - cardFee;
-    } else {
+    } else if (payment.kind === 'cash') {
       fee = 0;
       net = payment.amount;
+    } else {
+      throw new Error(`unknown kind: ${payment.kind}`);
     }
     fees.push(fee);
     nets.push(net);

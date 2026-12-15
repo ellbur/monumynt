@@ -65,6 +65,9 @@ const isAs = (n: Item): boolean => n.kind === 'def' && n.op.kind === 'as';
 /** How many cases a `choose` picks between: 0 for anything else. */
 const choices = (n: Item) => (n.kind === 'def' && n.op.kind === 'choose' ? casesOf(n.op.how).length : 0);
 
+/** Whether a definition is a `choose` over a tagged record: its value is tested once per case, and once more to say what it was if it is in none. */
+const isTagged = (n: Item) => n.kind === 'def' && n.op.kind === 'choose' && n.op.how.kind === 'tagged';
+
 /** The test that a value is in a case: the value itself for yes/no, `shape.kind === 'circle'` for a tagged record. This is where the discriminator is written. */
 const caseTest = (how: SplitKind, value: js.Expr, name: string): js.Expr =>
   how.kind === 'yesNo' ? value : { t: 'binary', op: '===', left: { t: 'member', object: value, name: how.field }, right: js.lit(name) };
@@ -111,6 +114,15 @@ interface Unit {
 type Need = 'always' | 'lazy' | `in:${string}` | `cell:${string}` | `pick:${string}` | `arm:${string}`;
 
 /** The helper a `once` cell uses. Emitted before the function when the function has such a cell. */
+/** The message for a tagged record whose tag is none of the split's cases: `` `unknown kind: ${shape.kind}` ``. */
+const unknownTag = (field: string, value: js.Expr): js.Expr => ({ t: 'template', parts: [`unknown ${field}: `, { t: 'member', object: value, name: field }] });
+
+/** The same, where a statement cannot go: the last branch of a `? :`. */
+const unknownHelper = (name: string) => `function ${name}(field, tag) {
+  throw new Error(\`unknown \${field}: \${tag}\`);
+}
+`;
+
 const onceHelper = (name: string) => `function ${name}(compute) {
   let ready = false;
   let value;
@@ -174,6 +186,7 @@ class Compiler {
   private cellNames = new Map<Id, string>();
   /** The name of the `once` helper, if the code uses it. */
   private onceName: string | undefined;
+  private unknownName: string | undefined;
   /** Lists that may be filled, and saved values that may be worked out, when nothing turns out to need them: what the code cannot yet avoid. */
   eager: Id[] = [];
   /**
@@ -317,8 +330,8 @@ class Compiler {
         u.uses.slice(1).forEach(count);
         if (this.groupOf.get(u.item.id) === u.item.id) count(u.uses[0]);
       } else if (u.kind !== 'target') u.uses.forEach(count);
-      // a choice between more than two cases tests its value more than once
-      if (choices(u.item) > 2) pin(u.uses[0]);
+      // a choice over a tagged record tests its value more than once
+      if (isTagged(u.item)) pin(u.uses[0]);
       u.usesInside.forEach(pin);
     }
     for (const l of new Set(loops.values())) count(l.source);
@@ -421,9 +434,11 @@ class Compiler {
       });
       names.forEach((_, n) => open.delete(`arm:${g}:${n}`));
       for (const m of members) into.push({ t: 'let', name: this.nameOf(m.item) });
-      // the last case needs no test: `if (a) { } else if (b) { } else { }`
-      let rest = arms[names.length - 1];
-      for (let n = names.length - 2; n >= 0; n--) rest = [{ t: 'if', test: caseTest(how, value(lead.args[0]), names[n]), body: arms[n], otherwise: rest }];
+      // Yes/no: the last case needs no test, `if (a) { } else { }`. A tagged record: every case is
+      // tested, and the `else` is for a tag that is none of them.
+      const tag = how.kind === 'tagged' ? how.field : undefined;
+      let rest: js.Stmt[] = tag === undefined ? arms[names.length - 1] : [{ t: 'throw', message: unknownTag(tag, value(lead.args[0])) }];
+      for (let n = names.length - (tag === undefined ? 2 : 1); n >= 0; n--) rest = [{ t: 'if', test: caseTest(how, value(lead.args[0]), names[n]), body: arms[n], otherwise: rest }];
       into.push(...rest);
     };
     const emitFor = (l: For): void => {
@@ -948,7 +963,7 @@ class Compiler {
         user.args.filter((v) => sameVal(v, { ref: id })).length === 1 &&
         !this.fn.results.some((r) => sameVal(r.value, { ref: id })) &&
         // not if its user writes it more than once
-        !isAs(user) && !(choices(user) > 2 && sameVal(user.args[0], { ref: id })) && !this.inPlace(user.id);
+        !isAs(user) && !(isTagged(user) && sameVal(user.args[0], { ref: id })) && !this.inPlace(user.id);
       this.folds.set(id, is);
     }
     return is;
@@ -1070,8 +1085,9 @@ class Compiler {
       return [...needs(n), ...together.map((x) => x.id)].some(reaches);
     };
     if (members.length > 1 && members.some((m) => needs(m).some(reaches))) return false;
-    // Worth it: several values to settle, more than two cases, or a case that needs statements of its own.
-    if (members.length > 1 || choices(members[0]) > 2) return true;
+    // Worth it: several values to settle, a tagged record (a test per case, and an `else` for a tag
+    // that is none of them), or a case that needs statements of its own.
+    if (members.length > 1 || isTagged(members[0])) return true;
     const picks = (need: Need) => need.startsWith('pick:') && ids.has(need.slice(5, need.lastIndexOf(':')));
     return this.fn.items.some((n) => {
       if (!this.live.has(n.id)) return false;
@@ -1122,9 +1138,13 @@ class Compiler {
     return (this.onceName ??= this.names.fresh('once'));
   }
 
-  /** The helper functions the compiled code calls, as source text: empty unless a `once` cell was used. */
+  private unknown(): string {
+    return (this.unknownName ??= this.names.fresh('unknownCase'));
+  }
+
+  /** The helper functions the compiled code calls, as source text: empty unless one was used. */
   helpers(): string {
-    return this.onceName ? onceHelper(this.onceName) : '';
+    return [this.onceName ? onceHelper(this.onceName) : '', this.unknownName ? unknownHelper(this.unknownName) : ''].filter(Boolean).join('\n');
   }
 
   /**
@@ -1187,11 +1207,17 @@ class Compiler {
     if (op.kind === 'const') return js.lit(op.value);
     if (op.kind === 'as') return value(n.args[0]);
     if (op.kind === 'choose') {
-      // `test ? a : b`, and for more cases `test1 ? a : test2 ? b : c`. The last case needs no test.
+      // Yes/no: `test ? a : b`. A tagged record: `test1 ? a : test2 ? b : unknownCase(...)`, every case
+      // tested, and a call that stops the program for a tag that is none of them.
       const names = casesOf(op.how);
+      const how = op.how;
+      const none: js.Expr | undefined =
+        how.kind === 'tagged'
+          ? { t: 'call', callee: js.id(this.unknown()), args: [js.lit(how.field), { t: 'member', object: value(n.args[0]), name: how.field }] }
+          : undefined;
       return names.reduceRight<js.Expr | undefined>(
         (rest, name, i) => (rest === undefined ? value(n.args[i + 1]) : { t: 'cond', test: caseTest(op.how, value(n.args[0]), name), then: value(n.args[i + 1]), otherwise: rest }),
-        undefined,
+        none,
       )!;
     }
     return js.op(op, n.args.map(value));

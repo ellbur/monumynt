@@ -288,13 +288,23 @@ Two questions are kept apart to make this work. *When* a value is needed decides
 
 Take a list of shapes, each a square or a rectangle, and their areas. A shape says which it is in its `kind`. In the diagram the shape goes into a split, and two pairs of wires come out: the shape known to be a square, with the square case's wire beside it, and the same for a rectangle. The side is read from the square's wire and the width and height from the rectangle's. A merge takes one value per case and hands on whichever belongs to the case that came up.
 
-**The diagram has no test in it.** The split says how a value shows its case (`how` in the data): a tagged record names it in a field. Nothing is wired in to decide. The test, `shape.kind === 'square'`, is written only when the JavaScript is written, by the back end. The last case needs none.
+**The diagram has no test in it.** The split says how a value shows its case (`how` in the data): a tagged record names it in a field. Nothing is wired in to decide. The tests are written only when the JavaScript is written, by the back end.
 
 ```js
 for (const shape of shapes) {
-  result.push(shape.kind === 'square' ? shape.side ** 2 : shape.width * shape.height);
+  let area;
+  if (shape.kind === 'square') {
+    area = shape.side ** 2;
+  } else if (shape.kind === 'rect') {
+    area = shape.width * shape.height;
+  } else {
+    throw new Error(`unknown kind: ${shape.kind}`);
+  }
+  result.push(area);
 }
 ```
+
+**A tag that is none of the cases stops the program.** The diagram says a shape is a square or a rectangle. Nothing yet checks that the data agrees, so the compiled code does not take it on trust: every case is tested, and the `else` throws (decided 2026-12-15). The check is only a safety net, though. When the compiler decides what must run and when, it assumes the error never happens: a split nobody needs is not run just to check its tag, and the check may come earlier or later than a reader of the diagram might guess.
 
 **A case's value is the same value.** The shape on the square's wire is the same record, so in JavaScript it is the same variable. What the wire adds is knowledge, and the compiler uses it for one thing: whatever is read from that wire is never worked out outside its case. `shape.side` is cheap, and cheap things normally do not wait, but this one must: reading `shape.centre.x` of something with no centre does not give a wrong number, it stops the program. This holds however far inside loops the read is used.
 
@@ -302,9 +312,9 @@ for (const shape of shapes) {
 
 There are two ways to write a split, and the compiler picks per split.
 
-**As an expression, `test ? a : b`,** when each case's value can be written in place. A costly call used once in one case goes right inside: `order.rush ? fetchFee(order.id) : 0`.
+**As an expression, `test ? a : b`,** for a yes/no split when each case's value can be written in place. A costly call used once in one case goes right inside: `order.rush ? fetchFee(order.id) : 0`.
 
-**As an `if` statement,** when a case needs statements of its own: a value used twice there (so it needs a name), or a loop. Also when the split has more than two cases, or more than one merge.
+**As an `if` statement,** when a case needs statements of its own: a value used twice there (so it needs a name), or a loop. Also when the split has more than one merge, and whenever it is of a tagged record: with a test per case and the `else` for an unknown tag there are at least three ways out, and an `if` chain reads better than a chain of `? :`. (Where a tagged split cannot be a statement, for the reasons below, it is still an expression, and ends in a call that throws: `shape.kind === 'ring' ? a : shape.kind === 'dot' ? b : unknownCase('kind', shape.kind)`.)
 
 ```js
 let tax;
@@ -342,7 +352,8 @@ These are decisions the code had to make that the design docs do not settle.
 - **"The same steps" is only seen in the simple case.** Two loops over one list, or a loop over a list that another loop filled one entry per step. A pair of nested loops that takes the same steps as another pair is not recognised.
 - **Values are splittable as they are.** The old compiler wired an explicit test into every split. Here the value itself carries its case, as in ML or Haskell, and the test appears only in the JavaScript. JavaScript has no values like that built in, so `how` has to say how the case shows: by being true or not, or by a tag field. A third kind, "may be missing", is the obvious next one and was left until it is clear how it relates to the option flow.
 - **A case's value is the whole record,** not a payload taken out of it. `{ kind: 'circle', radius: 2 }` on the circle wire is still that record, read with `.radius`. That is how tagged records are used in JavaScript, and it means entering a case costs nothing.
-- **A value with a tag no case names goes down the last branch** in the compiled code (the last case has no test), where the interpreter stops with an error. Types would rule this out; there are none yet.
+- **A value with a tag no case names stops the program,** in the compiled code (`throw new Error(...)` in the `else`) as in the interpreter. Types could rule this out one day; until they do it is checked. It is the one error the compiler writes itself, and like JavaScript's own errors it does not count as something that must happen at a set time: placement assumes it never does.
+- **An `if` chain, not a `switch`,** for a tagged record. A `switch` on the tag with a `default` that throws would say the same and is common JavaScript; it was not built, to keep one statement form for both kinds of split.
 - **A merge settles a variable; it does not move the rest of the code into the branches.** `let cost; if (...) { cost = a; } else { cost = b; }` and then the use of `cost`, not the use repeated in each branch, and not a `return` in each branch. Closest to the diagram, where the merge is one node with one wire out.
 - **`within` on a split, as on an uncollect.** Splitting a value from outside a loop, per step of the loop, has to be stated: the split is opened `within` the loop's flow. Likewise a list opened inside a case.
 - **Names.** A node's `name` becomes its variable. An unnamed output takes the output's name, an element is the singular of its list (`temp` for `temps`) or `item`, a value gathered into a list takes the singular too (`cost` for `costs`, unless a loop over that list already has it), a field read takes the field's name, a list is `list`, a running total is `total`, anything else is `t1`, `t2`, ...
