@@ -247,7 +247,8 @@ function costShares(): Example {
     title: 'A collect that feeds back into its own flow',
     about:
       'Each order\'s share needs the total, and the total needs every order\'s cost. One loop cannot do both: the list of costs is not finished until the loop ends. ' +
-      'So the flow is walked twice. The second pass works out each cost again rather than reading it back from the list.',
+      'So there are two loops. The diagram has one cost node per order, so each cost is worked out once: the second loop does not multiply again, it walks the costs the first loop gathered. ' +
+      'Here the program already collects exactly the value the second loop needs, so that list is the one it walks.',
     program: b.finish({ result: b.collect(order.flow, b.binary('/', cost, total)) }),
     inputs: { orders: [{ price: 2, quantity: 3 }, { price: 10, quantity: 1 }, { price: 1, quantity: 4 }] },
     result: [0.3, 0.5, 0.2],
@@ -259,8 +260,8 @@ function costShares(orders) {
   }
   const total = sum(costs);
   const result = [];
-  for (const order of orders) {
-    result.push(order.price * order.quantity / total);
+  for (const cost of costs) {
+    result.push(cost / total);
   }
   return result;
 }
@@ -268,4 +269,82 @@ function costShares(orders) {
   };
 }
 
-export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), squareTable(), tagIndex(), menu(), teamTotals(), costShares()];
+function invoice(): Example {
+  const b = new Builder('invoice');
+  const order = b.uncollect(b.input('orders'));
+  const cost = b.binary('*', b.field(order.el, 'price'), b.field(order.el, 'quantity'), { name: 'cost' });
+  const total = b.call('sum', [b.collect(order.flow, cost, { name: 'costs' })], { name: 'total' });
+  const line = b.object({ name: b.field(order.el, 'name'), cost, share: b.binary('/', cost, total) });
+  return {
+    title: 'Several values carried to the second loop',
+    about:
+      'Each line of the invoice needs the order (for its name), its cost, and the total. The second loop needs two things from the first for each order: the order and the cost. ' +
+      'The first loop saves them together, one small record per order, and the second loop walks the records. ' +
+      'The name is read in the second loop because only the second loop uses it: nothing is saved just in case.',
+    program: b.finish({ result: b.collect(order.flow, line) }),
+    inputs: { orders: [{ name: 'tea', price: 2, quantity: 3 }, { name: 'pot', price: 10, quantity: 1 }, { name: 'milk', price: 1, quantity: 4 }] },
+    result: [{ name: 'tea', cost: 6, share: 0.3 }, { name: 'pot', cost: 10, share: 0.5 }, { name: 'milk', cost: 4, share: 0.2 }],
+    js: `
+function invoice(orders) {
+  const costs = [];
+  const savedOrders = [];
+  for (const order of orders) {
+    const cost = order.price * order.quantity;
+    costs.push(cost);
+    savedOrders.push({ order, cost });
+  }
+  const total = sum(costs);
+  const result = [];
+  for (const { order, cost } of savedOrders) {
+    result.push({ name: order.name, cost, share: cost / total });
+  }
+  return result;
+}
+`,
+  };
+}
+
+function gridShares(): Example {
+  const b = new Builder('gridShares');
+  const row = b.uncollect(b.input('rows'));
+  const cell = b.uncollect(row.el, { name: 'cell' });
+  const size = b.call('Math.abs', [cell.el], { name: 'size' });
+  const total = b.call('sum', [b.collect(b.join(row.flow, cell.flow), size, { name: 'all' })], { name: 'total' });
+  const shares = b.collect(cell.flow, b.binary('/', size, total), { name: 'shares' });
+  return {
+    title: 'Carrying values across a flow inside a flow',
+    about:
+      'Each cell\'s size as a share of the whole grid\'s total, keeping the rows. The total needs every cell of every row, so both loops, outer and inner, have to finish before any share is known. ' +
+      'The sizes are saved in the same shape as the loops that made them: a list per row, and a list of those. The second pair of loops walks that, row by row and size by size, so each share lines up with its cell without any counting.',
+    program: b.finish({ result: b.collect(row.flow, shares) }),
+    inputs: { rows: [[1, -3], [4], []] },
+    result: [[0.125, 0.375], [0.5], []],
+    js: `
+function gridShares(rows) {
+  const all = [];
+  const saved = [];
+  for (const row of rows) {
+    const sizes = [];
+    for (const cell of row) {
+      const size = Math.abs(cell);
+      all.push(size);
+      sizes.push(size);
+    }
+    saved.push(sizes);
+  }
+  const total = sum(all);
+  const result = [];
+  for (const sizes of saved) {
+    const shares = [];
+    for (const size of sizes) {
+      shares.push(size / total);
+    }
+    result.push(shares);
+  }
+  return result;
+}
+`,
+  };
+}
+
+export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), squareTable(), tagIndex(), menu(), teamTotals(), costShares(), invoice(), gridShares()];

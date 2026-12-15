@@ -1,8 +1,13 @@
 // Random programs: the compiled JavaScript must agree with the reference
 // interpreter on every one. The interpreter places nothing and shares
 // nothing, so any mistake in where the compiler puts a statement, or in how
-// it splits a loop into passes, shows up as a different answer (or as code
+// it gives a flow a second pass, shows up as a different answer (or as code
 // that does not run).
+//
+// Each program is also run with every arithmetic node counting its calls.
+// No node may run more often than its place in the diagram says: once per
+// step of the flows it is inside. That is what catches a second pass
+// working a value out again instead of reading what the first pass saved.
 //
 // Programs are built as plain data, one random node at a time, keeping a
 // node only if the program is still well formed. Seeded, so a failure names
@@ -10,7 +15,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { analyze, check, compile, inputRefs, interpret, type Node, type Program, type Ref } from '../src/index.js';
+import { analyze, check, compile, inputRefs, interpret, lower, type Node, type Program, type Ref } from '../src/index.js';
 import { externs } from '../src/examples.js';
 import { run } from '../src/run.js';
 
@@ -57,8 +62,9 @@ function randomProgram(seed: number, size: number): Program {
     const id = `n${nodes.length}`;
     const a = analyze({ name: 'p', nodes, outputs: [] });
     let node!: Node, made: Typed | undefined, flow: Ref | undefined;
+    const before: Array<{ node: Node; made: Typed }> = [];
     const numbers = of((d) => d === 0), lists = of((d) => d >= 1);
-    switch (pick(['op', 'op', 'op', 'uncollect', 'uncollect', 'uncollect', 'collect', 'collect', 'collect', 'collect', 'join', 'join', 'sum', 'sum', 'length'])) {
+    switch (pick(['op', 'op', 'op', 'uncollect', 'uncollect', 'uncollect', 'collect', 'collect', 'collect', 'collect', 'join', 'join', 'sum', 'sum', 'length', 'feedback'])) {
       case 'op': {
         const left = recent(numbers);
         const right = recent(numbers.filter((v) => related(a.stack(v.ref), a.stack(left.ref))));
@@ -99,13 +105,31 @@ function randomProgram(seed: number, size: number): Program {
         made = { ref: out(id), depth: 0 };
         break;
       }
+      case 'feedback': {
+        // A value of the flow that needs the whole flow first: something made per step is
+        // collected and summed, and the sum is combined with a per-step value again. This is
+        // the shape where a second pass wants values the first pass worked out.
+        if (!flows.length) continue;
+        const f = recent(flows), stack = a.flowWire(f).stack;
+        const here = numbers.filter((v) => a.stack(v.ref).length === stack.length && isPrefix(a.stack(v.ref), stack));
+        if (!here.length) continue;
+        const operator = () => pick(['+', '-', '*'] as const);
+        const step: Node = { id: `${id}a`, kind: 'op', op: { kind: 'binary', operator: operator() }, args: [recent(here).ref, recent(here).ref] };
+        const list: Node = { id: `${id}b`, kind: 'collect', how: 'list', flow: f, value: out(step.id) };
+        const total: Node = { id: `${id}c`, kind: 'op', op: { kind: 'call', fn: 'sum' }, args: [out(list.id)] };
+        before.push({ node: step, made: { ref: out(step.id), depth: 0 } }, { node: list, made: { ref: out(list.id), depth: 1 } }, { node: total, made: { ref: out(total.id), depth: 0 } });
+        node = { id, kind: 'op', op: { kind: 'binary', operator: operator() }, args: [rand() < 0.5 ? out(step.id) : recent(here).ref, out(total.id)] };
+        made = { ref: out(id), depth: 0 };
+        break;
+      }
       case 'length':
         node = { id, kind: 'op', op: { kind: 'field', name: 'length' }, args: [recent(lists).ref] };
         made = { ref: out(id), depth: 0 };
         break;
     }
-    assert.deepEqual(check({ name: 'p', nodes: [...nodes, node], outputs: [] }), [], `seed ${seed}: the generator made an ill-formed program`);
-    nodes.push(node);
+    assert.deepEqual(check({ name: 'p', nodes: [...nodes, ...before.map((x) => x.node), node], outputs: [] }), [], `seed ${seed}: the generator made an ill-formed program`);
+    nodes.push(...before.map((x) => x.node), node);
+    values.push(...before.map((x) => x.made));
     if (made) values.push(made);
     if (flow) flows.push(flow);
   }
@@ -127,29 +151,95 @@ function randomProgram(seed: number, size: number): Program {
   return { name: 'p', nodes, outputs: outside.slice(0, count).map(({ v }, i) => ({ name: `out${i + 1}`, value: v.ref })) };
 }
 
-test('600 random programs: compiled code agrees with the interpreter', () => {
-  let loops = 0, passes = 0, nested = 0;
-  for (let seed = 1; seed <= 600; seed++) {
-    const program = randomProgram(seed, 6 + (seed % 20));
+/** The same program with each arithmetic node turned into a call `tick.<id>(a, b)`, so runs can be counted. */
+function counting(program: Program): Program {
+  return { ...program, nodes: program.nodes.map((n) => (n.kind === 'op' && n.op.kind === 'binary' ? { ...n, op: { kind: 'call', fn: `tick.${n.id}` } } : n)) };
+}
+
+/** Functions for `counting`, and the tally they keep. */
+function ticker(program: Program) {
+  const count = new Map<string, number>();
+  const tick: Record<string, (a: number, b: number) => number> = {};
+  for (const n of program.nodes) {
+    if (n.kind !== 'op' || n.op.kind !== 'binary') continue;
+    const operator = n.op.operator;
+    tick[n.id] = (a, b) => {
+      count.set(n.id, (count.get(n.id) ?? 0) + 1);
+      return operator === '+' ? a + b : operator === '-' ? a - b : a * b;
+    };
+  }
+  return { tick, count };
+}
+
+/**
+ * How many steps each arithmetic node's flows take together: found by
+ * asking the interpreter for a list with one entry per step.
+ */
+function steps(program: Program): Map<string, number> {
+  const a = analyze(program);
+  const nodes: Node[] = [...program.nodes, { id: 'one', kind: 'const', value: 1 }];
+  const outputs: Program['outputs'] = [];
+  const result = new Map<string, number>();
+  const outputOf = new Map<string, string>();
+  for (const n of program.nodes) {
+    if (n.kind !== 'op' || n.op.kind !== 'binary') continue;
+    const stack = a.stack({ node: n.id, port: 'out' });
+    if (!stack.length) {
+      result.set(n.id, 1);
+      continue;
+    }
+    const key = stack.join(' ');
+    if (!outputOf.has(key)) {
+      let flow: Ref = { node: stack[0], port: 'flow' };
+      for (const inner of stack.slice(1)) {
+        const id = `steps${nodes.length}`;
+        nodes.push({ id, kind: 'join', outer: flow, inner: { node: inner, port: 'flow' } });
+        flow = { node: id, port: 'out' };
+      }
+      const id = `steps${nodes.length}`;
+      nodes.push({ id, kind: 'collect', how: 'list', flow, value: { node: 'one', port: 'out' } });
+      outputs.push({ name: id, value: { node: id, port: 'out' } });
+      outputOf.set(key, id);
+    }
+    outputOf.set(n.id, outputOf.get(key)!);
+  }
+  const lists = interpret({ name: 'p', nodes, outputs }, inputs, externs);
+  for (const n of program.nodes) if (outputOf.has(n.id)) result.set(n.id, lists[outputOf.get(n.id)!].length);
+  return result;
+}
+
+test('1000 random programs: compiled code agrees with the interpreter, and works nothing out twice', () => {
+  const count = Number(process.env.COUNT ?? 1000);
+  let loops = 0, passes = 0, nested = 0, saved = 0;
+  for (let seed = 1; seed <= count; seed++) {
+    const program = randomProgram(seed, 6 + (seed % 20) + (seed > 1000 ? seed % 37 : 0));
     const meaning = interpret(program, inputs, externs);
     const expected = program.outputs.length === 1 ? meaning[program.outputs[0].name] : meaning;
     let source = '';
     try {
       source = compile(program);
       assert.deepEqual(run(program, inputs, externs), expected);
+      // the program as rewritten for its second passes still means the same
+      const lowered = lower(program);
+      assert.deepEqual(interpret(lowered.program, inputs, externs), meaning, 'the rewritten program means something else');
+      if (lowered.rewrites) passes++;
+      if (lowered.saved) saved++;
+      // and nothing runs more often than the diagram says
+      const { tick, count } = ticker(program);
+      assert.deepEqual(run(counting(program), inputs, { ...externs, tick }), expected);
+      for (const [id, limit] of steps(program)) assert.ok((count.get(id) ?? 0) <= limit, `${id} ran ${count.get(id)} times, and its flows take ${limit} steps`);
     } catch (e) {
       throw new Error(`seed ${seed}: ${(e as Error).message}\n${source}\n${JSON.stringify(program)}`);
     }
     if (process.env.SHOW === String(seed)) console.log(source);
     loops += source.split('for (').length - 1;
-    // the same loop header twice at the same indent: a flow walked in more than one pass
     const headers = source.split('\n').filter((l) => l.trim().startsWith('for ('));
-    if (new Set(headers).size < headers.length) passes++;
     if (headers.some((l) => l.startsWith('    '))) nested++;
   }
-  if (process.env.STATS) console.log({ loops, passes, nested });
-  // The sample has to exercise what it claims to: plenty of loops, nested loops, and loops split into passes.
+  if (process.env.STATS) console.log({ loops, passes, nested, saved });
+  // The sample has to exercise what it claims to: plenty of loops, nested loops, flows with a second pass, and saved lists.
   assert.ok(loops > 600, `only ${loops} loops`);
   assert.ok(nested > 80, `only ${nested} programs with a loop inside a loop`);
   assert.ok(passes > 40, `only ${passes} programs with a flow walked in more than one pass`);
+  assert.ok(saved > 15, `only ${saved} programs where a second pass reads a list the compiler introduced`);
 });

@@ -171,7 +171,7 @@ Sample run: `teamTotals([{ members: [{ score: 3 }, { score: 4 }] }, { members: [
 
 ## A collect that feeds back into its own flow
 
-Each order's share needs the total, and the total needs every order's cost. One loop cannot do both: the list of costs is not finished until the loop ends. So the flow is walked twice. The second pass works out each cost again rather than reading it back from the list.
+Each order's share needs the total, and the total needs every order's cost. One loop cannot do both: the list of costs is not finished until the loop ends. So there are two loops. The diagram has one cost node per order, so each cost is worked out once: the second loop does not multiply again, it walks the costs the first loop gathered. Here the program already collects exactly the value the second loop needs, so that list is the one it walks.
 
 ![costShares](diagrams/costShares.svg)
 
@@ -183,11 +183,71 @@ function costShares(orders) {
   }
   const total = sum(costs);
   const result = [];
-  for (const order of orders) {
-    result.push(order.price * order.quantity / total);
+  for (const cost of costs) {
+    result.push(cost / total);
   }
   return result;
 }
 ```
 
 Sample run: `costShares([{ price: 2, quantity: 3 }, { price: 10, quantity: 1 }, { price: 1, quantity: 4 }])` gives `[0.3, 0.5, 0.2]`.
+
+## Several values carried to the second loop
+
+Each line of the invoice needs the order (for its name), its cost, and the total. The second loop needs two things from the first for each order: the order and the cost. The first loop saves them together, one small record per order, and the second loop walks the records. The name is read in the second loop because only the second loop uses it: nothing is saved just in case.
+
+![invoice](diagrams/invoice.svg)
+
+```js
+function invoice(orders) {
+  const costs = [];
+  const savedOrders = [];
+  for (const order of orders) {
+    const cost = order.price * order.quantity;
+    costs.push(cost);
+    savedOrders.push({ order, cost });
+  }
+  const total = sum(costs);
+  const result = [];
+  for (const { order, cost } of savedOrders) {
+    result.push({ name: order.name, cost, share: cost / total });
+  }
+  return result;
+}
+```
+
+Sample run: `invoice([{ name: 'tea', price: 2, quantity: 3 }, { name: 'pot', price: 10, quantity: 1 }, { name: 'milk', price: 1, quantity: 4 }])` gives `[{ name: 'tea', cost: 6, share: 0.3 }, { name: 'pot', cost: 10, share: 0.5 }, { name: 'milk', cost: 4, share: 0.2 }]`.
+
+## Carrying values across a flow inside a flow
+
+Each cell's size as a share of the whole grid's total, keeping the rows. The total needs every cell of every row, so both loops, outer and inner, have to finish before any share is known. The sizes are saved in the same shape as the loops that made them: a list per row, and a list of those. The second pair of loops walks that, row by row and size by size, so each share lines up with its cell without any counting.
+
+![gridShares](diagrams/gridShares.svg)
+
+```js
+function gridShares(rows) {
+  const all = [];
+  const saved = [];
+  for (const row of rows) {
+    const sizes = [];
+    for (const cell of row) {
+      const size = Math.abs(cell);
+      all.push(size);
+      sizes.push(size);
+    }
+    saved.push(sizes);
+  }
+  const total = sum(all);
+  const result = [];
+  for (const sizes of saved) {
+    const shares = [];
+    for (const size of sizes) {
+      shares.push(size / total);
+    }
+    result.push(shares);
+  }
+  return result;
+}
+```
+
+Sample run: `gridShares([[1, -3], [4], []])` gives `[[0.125, 0.375], [0.5], []]`.

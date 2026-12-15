@@ -92,18 +92,53 @@ The rules, in the order they matter:
 2. **Inside one body, each statement comes after what it uses**, and as close to its use as that allows. So a list sits right above its loop.
 3. **Used once, written in place.** An unnamed op with exactly one use, in the same body, is written inside the expression that uses it. Two uses, or a name given by the author, or a use from inside a deeper loop, and it becomes a `const`.
 4. **One uncollect, one loop.** Collects that read the same flow share its loop: one `for`, several pushes.
-5. **Unless a collect feeds back into its own flow.** If a list gathered from a flow is used inside that same flow (each cost divided by the total cost), one loop cannot do it, because the list is not finished until the loop ends. The loop is then written twice, and each collect goes in the earliest pass it can: one more than the latest pass it depends on. Values needed in both passes are worked out again in the second.
+5. **Unless a collect feeds back into its own flow.** If a list gathered from a flow is used inside that same flow (each cost divided by the total cost), one loop cannot do it, because the list is not finished until the loop ends. Then there are two loops, and the second reads what the first one saved. The next section says how.
 6. **Nothing unused is emitted.** Code is produced by walking back from the outputs.
 
-Rules 4 and 5 are the same computation at every depth, so an inner loop can split into passes inside one run of an outer loop.
+Rules 4 and 5 are the same computation at every depth, so an inner flow can get a second loop inside one run of an outer loop.
+
+## A second loop reads what the first one saved
+
+Take "each order's share of the total cost". The total needs every cost, so a first loop has to finish before any share can be worked out, and a second loop does the shares. That second loop needs each order's cost again.
+
+The diagram has *one* cost node per order. It is a dataflow picture: the value exists once and is used in two places. So the code works it out once, in the first loop, and the second loop reads it back:
+
+```js
+const costs = [];
+for (const order of orders) {
+  costs.push(order.price * order.quantity);
+}
+const total = sum(costs);
+const result = [];
+for (const cost of costs) {
+  result.push(cost / total);
+}
+```
+
+The way to think about it: *what if you could run a loop a second time and still see the values from the first time?* The second loop here is exactly that. It walks what the first loop saved, in the same order, so step three of the second loop sees the values of step three of the first. Nothing counts positions and nothing looks anything up.
+
+What gets saved, and in what shape:
+
+- **Only what the second loop needs and the first loop worked out anyway.** Nothing is saved just in case. A value only the second loop uses is worked out there, from saved values.
+- **One value: a plain list of it.** If the program already collects exactly that value, that list is used and no new one is made (the example above).
+- **Several values: a list of small records**, one per step, unpacked in the loop header: `savedOrders.push({ order, cost })`, then `for (const { order, cost } of savedOrders)`.
+- **A flow inside the flow: the same thing one level down.** The inner loop's saved list is one of the values the outer step saves, so the saved data has the same shape as the loops that made it, and the second pair of loops walks it the same way.
+- **If all the second loop needs is the element, the original list is walked again.** That list is the storage.
+- **Three loops** over one flow work the same way: the third reads what the second saved.
+
+How it is done (`src/store.ts`): before any code is written, the *program* is rewritten. The collects that have to wait are moved onto a new flow, opened from the saved list, and the rewrite repeats until no flow needs a second loop. What is left is an ordinary program, and rules 1 to 4 place it. So the two loops being *aligned* (same steps, same order) is true by construction: the second flow is an uncollect of a list the first flow collected.
+
+Sometimes two different flows wait on each other: the loop over `xs` needs a total from the loop over `ys`, which needs a different list from the loop over `xs`. Loops are therefore scheduled one at a time: a collect is ready when every list it waits for is finished, and each round one flow gets a loop holding all its ready collects (a flow whose collects are all ready, if there is one).
 
 ## Choices worth a second look
 
 These are decisions the code had to make that the design docs do not settle.
 
 - **Hoisting is strict.** `post.title`, used once inside the loop over the post's tags, becomes `const title = post.title;` above that loop (see the join example). A person might well write `post.title` in place. The strict rule was chosen because it matches the diagram exactly: where a node sits says when it runs.
-- **A second pass recomputes.** In the two-pass example, pass two multiplies price by quantity again. The alternative is to walk the list from pass one alongside the flow, which needs the idea of two flows being *aligned*.
-- **`within` is how nesting is stated.** The docs say one uncollect must be "identified as descending from" the other but not how. Here it is a flow wire into the uncollect, and it is drawn that way. It may not be the right picture.
+- **A second loop always saves, never recomputes.** Even something as cheap as `order.price` is saved if both loops use it, rather than read from the order again. The rule is the dataflow one: one node, worked out once. A cost rule ("cheap things may be done twice") could be laid on top later.
+- **The saved structure is a list of records, walked by the second loop itself.** Two others were considered. Parallel lists read by a shared counter (`costs[i]`, `names[i]`) need an index, which the diagram does not have. A list of functions to call later ("the rest of this step") hides the second loop's body inside the first. The list of records is the closest to "the same steps again, with the old values in view".
+- **Saved values use memory for the whole list.** That is the price of not recomputing, and it is the same price a person pays writing this by hand.
+- **`within` is how nesting is stated.** The docs say one uncollect must be "identified as descending from" the other but not how. Here it is a flow wire into the uncollect, drawn as a dotted line from the parent flow. It may not be the right picture.
 - **Ops are assumed pure and safe to run.** Hoisting means an op can run even when the loop it feeds runs zero times.
 - **Names.** A node's `name` becomes its variable. An unnamed output takes the output's name, an element is the singular of its list (`temp` for `temps`) or `item`, a field read takes the field's name, a list is `list`, anything else is `t1`, `t2`, ...
 
@@ -111,7 +146,7 @@ These are decisions the code had to make that the design docs do not settle.
 
 - Every example states the exact JavaScript expected and a sample run.
 - `src/interpret.ts` is a second, deliberately naive implementation: it reads each output by walking back along the wires and runs a collect's loops afresh every time it is asked. It shares nothing and places nothing.
-- `test/random.test.ts` builds 600 seeded random programs and requires compiled code and interpreter to agree on each. The sample is checked to contain nested loops and multi-pass loops.
+- `test/random.test.ts` builds 1000 seeded random programs and requires three things of each. Compiled code and interpreter agree. The program as rewritten for its second loops still means the same (`lower`, run through the interpreter). And no arithmetic node runs more often than its place in the diagram says, once per step of the flows it is inside, which is what catches a value being worked out twice. The sample is checked to contain nested loops, flows that need a second loop, and saved lists. (`COUNT=30000 npm test` runs more, with larger programs.)
 
 ## Layout of the code
 
@@ -122,6 +157,7 @@ src/analyze.ts     flow stacks; the well-formedness checks
 src/diagram.ts     program -> diagram text
 src/js.ts          a small JavaScript syntax tree and printer
 src/compile.ts     program -> JavaScript: where statements go
+src/store.ts       gives a flow's second loop a flow of its own, over what the first loop saved
 src/interpret.ts   the reference meaning
 src/run.ts         load and run compiled code
 src/examples.ts    the example programs

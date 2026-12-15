@@ -17,7 +17,8 @@ export type Expr =
 
 export type Stmt =
   | { t: 'const'; name: string; init: Expr }
-  | { t: 'forOf'; name: string; iterable: Expr; body: Stmt[] }
+  /** `binding` is a name, or a pattern such as `{ order, cost }`. */
+  | { t: 'forOf'; binding: string; iterable: Expr; body: Stmt[] }
   | { t: 'expr'; expr: Expr }
   | { t: 'return'; expr: Expr }
   | { t: 'function'; name: string; params: string[]; body: Stmt[] };
@@ -139,7 +140,7 @@ function statement(s: Stmt, indent: string, out: string[]) {
       out.push(`${indent}return ${expr(s.expr)};`);
       break;
     case 'forOf':
-      out.push(`${indent}for (const ${s.name} of ${expr(s.iterable)}) {`);
+      out.push(`${indent}for (const ${s.binding} of ${expr(s.iterable)}) {`);
       for (const b of s.body) statement(b, indent + '  ', out);
       out.push(`${indent}}`);
       break;

@@ -10,5 +10,5 @@ export * from './program.js';
 export { Builder, type Arg, type Flow, type Value } from './build.js';
 export { analyze, check, ProgramError, type Analysis, type FlowId, type FlowWire, type Problem } from './analyze.js';
 export { toDiagram, type DiagramOptions } from './diagram.js';
-export { compile, compileToAst } from './compile.js';
+export { compile, compileToAst, lower } from './compile.js';
 export { interpret, type Externs } from './interpret.js';
