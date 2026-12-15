@@ -170,6 +170,10 @@ for (const code of codes) { byCode.push(table()[code]); }
 
 **What is not handled yet.** A *loop* cannot be put in a `once` cell. So a loop whose lists are needed only under a condition an `if` cannot state (say, only by a loop inside a loop) still runs every time. The same goes for a first loop that saves values its second loop uses only on some steps. The compiler knows when it has done this and says so: `compileDetails(program).eager` lists the nodes. It is empty for every example here.
 
+## Proposed: an intermediate language
+
+The last two sections describe decisions that have nothing to do with diagrams: when a value runs, how many loops to write, what to carry between them. [intermediate-language.md](intermediate-language.md) proposes moving them behind a small lazy language in the middle, so that the part that knows about flows only says what a program means. It is a proposal; nothing in it is built.
+
 ## Choices worth a second look
 
 These are decisions the code had to make that the design docs do not settle.
