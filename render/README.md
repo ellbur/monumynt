@@ -26,6 +26,7 @@ node scripts/shoot.cjs [prefix]   # screenshots out/*.svg to out/png (uses the p
 - **Automatic cuts** — on by default (`autoCut: false` turns them off; `cut: false` on an edge protects it). After ordering, before any geometry, the layout looks at each wire's *tail* options (cut its deepest sink, its two deepest, …) and scores each by the crossings on the wire pieces it would remove, plus a little credit per level removed. It takes the best cut if that beats `threshold` (default: 3 crossings), recounts, and repeats. Short wires (`minSpan`, default 3 levels) are never cut. How much layout is redone afterwards is the `mode` option, described below.
 - **Ordering constraint** — `left` must be left of `right` on every level where both appear. Either side can be a node or a *wire* (named by its source port), so "this flow wire stays left of that value wire all the way down" can be stated directly. Inside one barrier, a wire constraint becomes a column-order constraint.
 - **Thread** — a dotted connector between two anchors (a port, or a wire), with an optional label. It is drawn on top of the finished layout and does not change it.
+- **Below** — `[upper, lower]` node pairs with no wire between them, where `lower` must still sit on a lower level.
 
 ## Diagram syntax (for design docs)
 
@@ -118,9 +119,11 @@ The tool keeps as many links straight as it can (they share a column, as in the 
 
 The tool doesn't know a list flow from an option flow, so every join merges colours. A cross-kind join (a filter) would also come out as one colour.
 
-**Threads** are dotted grey lines between two ports, or a port and a wire: `f.out ~~ wire g.out "same element"`. Add `:kind` for the colour. A bare node name works when the node has one obvious port.
+**Threads** are dotted grey lines between two ports, or a port and a wire: `f.out ~~ wire g.out "same element"`. Add `:kind` for the colour. A thread marked `:flow` or `:case` takes the colour of the flow or case it is attached to (its start, or else its end), so `wire u.flow ~~ wire v.flow :flow` is a dotted line in the colour of `u`'s flow. A bare node name works when the node has one obvious port.
 
 **Order.** `order a < b < c` keeps those nodes left-to-right wherever they share a level; `order wire f.out < g` orders a wire.
+
+**Below.** `g below f` puts `g` on a lower row than `f` when no wire joins them (`below` in the model). It is for a node that belongs under another by meaning only, usually along with a thread: an uncollect opened inside another flow sits below that flow's uncollect. If the wires already put `f` under `g`, the line is dropped with a warning.
 
 `#` starts a comment. Errors are reported as `file:line: message`. The parser is `src/dsl/index.ts`.
 

@@ -237,6 +237,24 @@ export function buildStructure<R>(graph: Graph<R>, o: StructureOptions): Structu
     if (!back.has(e)) separations.push([e.from.node, e.to.node]);
   }
 
+  // Asked-for level order between nodes no wire joins. One that would close a
+  // loop with the forward wires (or with an earlier pair) cannot be met.
+  const downstream = (from: NodeId, to: NodeId, pairs: Array<[NodeId, NodeId]>) => {
+    const seen = new Set<NodeId>([from]);
+    for (const todo = [from]; todo.length; ) {
+      const n = todo.pop()!;
+      if (n === to) return true;
+      for (const { e, back: b } of edges) if (!b && e.from.node === n && !seen.has(e.to.node)) seen.add(e.to.node), todo.push(e.to.node);
+      for (const [a, b] of pairs) if (a === n && !seen.has(b)) seen.add(b), todo.push(b);
+    }
+    return false;
+  };
+  for (const [upper, lower] of graph.below ?? []) {
+    if (!nodes.has(upper) || !nodes.has(lower)) throw new Error(`below: unknown node ${nodes.has(upper) ? lower : upper}`);
+    if (downstream(lower, upper, separations)) warnings.push(`dropped "${lower} below ${upper}": ${upper} is already below ${lower}`);
+    else separations.push([upper, lower]);
+  }
+
   // Group edges into nets by source port; back edges get their own nets.
   const nets: Net[] = [];
   const netBySource = new Map<string, Net>();

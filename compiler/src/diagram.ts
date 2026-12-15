@@ -9,7 +9,9 @@
 //   output      a label at the bottom of its wire
 //   const       a small box, or folded into the op that uses it ("× 9")
 //   op          a box
-//   uncollect   an opening bracket: the flow leaves from its left leg
+//   uncollect   an opening bracket: the flow leaves from its left leg. One
+//               opened `within` another flow has a dotted line from that
+//               flow, in its colour: a relationship, not a wire
 //   collect     a closing bracket
 //   join        the join symbol
 //
@@ -34,9 +36,11 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
   const lines: string[] = [];
 
   // Every place a wire ends: node inputs first, then program outputs.
+  // (`within` is not a wire end: it is drawn as a dotted line, further down.)
   const uses = new Map<string, Array<{ node: Node; input: string }>>();
   for (const n of program.nodes)
     for (const i of inputRefs(n)) {
+      if (n.kind === 'uncollect' && i.name === 'within') continue;
       const k = refKey(i.ref);
       if (!uses.has(k)) uses.set(k, []);
       uses.get(k)!.push({ node: n, input: i.name });
@@ -102,9 +106,7 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
         break;
       }
       case 'uncollect':
-        // Opened within another flow: that flow wire comes in at the left and ends here.
-        if (n.within) lines.push(`${id(n.id)} "uncollect" (within:flow in) -> (flow:flow el) { in -> flow, in -> el }`);
-        else lines.push(`${id(n.id)} uncollect`);
+        lines.push(`${id(n.id)} uncollect`);
         break;
       case 'collect':
         lines.push(`${id(n.id)} collect`);
@@ -128,6 +130,10 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
       const from = n.kind === 'input' ? quote(n.name) : `${id(n.id)}.${port}`;
       lines.push(`${from} -> ${ends.join(', ')}`);
     }
+
+  // -- Opened within another flow: a dotted line from that flow, in its colour
+  for (const n of program.nodes)
+    if (n.kind === 'uncollect' && n.within) lines.push(`wire ${id(n.within.node)}.${n.within.port} ~~ ${id(n.id)}.flow :flow`, `${id(n.id)} below ${id(n.within.node)}`);
 
   // -- Left to right: a flow wire, then what is inside it --------------------
   if (options.order ?? true) {

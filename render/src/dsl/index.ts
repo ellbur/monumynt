@@ -14,6 +14,7 @@
 //   }
 //   f.out ~~ wire g.out "same"     # a thread (dotted), anchored at a port or a wire
 //   order a < b < wire f.out       # left-to-right order
+//   g below f                      # g on a lower row than f, with no wire between
 
 import type { Edge, Graph, GraphNode, OrderConstraint, OrderRef, PortRef, Thread, ThreadAnchor } from '../model.js';
 import { barrier, bracketNode, diagonalNode, symbolNode, textNode, wireLabel } from '../svg/index.js';
@@ -187,7 +188,8 @@ type Stmt =
       weight?: number;
     }
   | { s: 'thread'; line: number; from: Anchor; to: Anchor; label?: string; kind?: string }
-  | { s: 'order'; line: number; refs: Anchor[] };
+  | { s: 'order'; line: number; refs: Anchor[] }
+  | { s: 'below'; line: number; lower: string; upper: string };
 
 type Anchor = Endpoint & { wire: boolean };
 
@@ -334,6 +336,12 @@ function parse(text: string): Stmt[] {
       if (refs.length < 2) L.fail("expected 'order a < b'");
       L.end();
       stmts.push({ s: 'order', line: n + 1, refs });
+      continue;
+    }
+
+    // `a below b`: a sits on a lower row than b, with no wire between them.
+    if (L.toks.length === 3 && L.toks.every((t) => t.t === 'id') && L.is('below', 1)) {
+      stmts.push({ s: 'below', line: n + 1, lower: L.toks[0].v, upper: L.toks[2].v });
       continue;
     }
 
@@ -688,7 +696,27 @@ export function parseDiagram(text: string): ParsedDiagram {
     }
   }
 
+  const below: Array<[string, string]> = [];
+  for (const st of stmts) {
+    if (st.s !== 'below') continue;
+    for (const id of [st.lower, st.upper]) if (!nodes.has(id)) throw new DiagramError(st.line, `no node ${id}`);
+    below.push([st.upper, st.lower]);
+  }
+
   colourIdentities(nodes, edges);
+  // A thread marked :flow or :case takes the colour of the flow or case it is anchored to (its start, else its end).
+  for (const t of threads) {
+    if (t.kind !== 'flow' && t.kind !== 'case') continue;
+    for (const anchor of [t.from, t.to]) {
+      const ref = 'wire' in anchor ? anchor.wire : anchor.port;
+      const nb = nodes.get(ref.node)!;
+      const kind = [...nb.inputs, ...nb.outputs].find((q) => q.id === ref.port)?.kind;
+      if (kind?.split(' ')[0] === t.kind) {
+        t.kind = kind;
+        break;
+      }
+    }
+  }
 
   const graphNodes: GraphNode<string>[] = [...nodes.values()]
     .sort((a, b) => a.line - b.line)
@@ -748,5 +776,5 @@ export function parseDiagram(text: string): ParsedDiagram {
       });
     });
 
-  return { graph: { nodes: graphNodes, edges, constraints, threads } };
+  return { graph: { nodes: graphNodes, edges, constraints, threads, below } };
 }

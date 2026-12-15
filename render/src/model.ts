@@ -181,6 +181,13 @@ export interface Graph<R> {
   edges: Edge[];
   constraints?: OrderConstraint[];
   threads?: Thread[];
+  /**
+   * [upper, lower] pairs: `lower` sits at least one level below `upper`,
+   * though no wire joins them. For a node that belongs under another by
+   * meaning only (shown, say, by a thread). A pair that would fight the
+   * wires (lower already feeds upper) is dropped with a warning.
+   */
+  below?: Array<[NodeId, NodeId]>;
 }
 
 // ---------------------------------------------------------------------------
