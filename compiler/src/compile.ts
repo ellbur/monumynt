@@ -135,6 +135,8 @@ class Compiler {
   /** The live fills a loop helps to fill. */
   private filling = new Map<Id, Fill[]>();
   private needs = new Map<Id, Need>();
+  private strictNeeds = new Map<Id, Need>();
+  private looseFills = new Map<Id, Fill[]>();
   private loopNeeds = new Map<Id, Need>();
   private waits = new Map<Id, boolean>();
   /** Loops whose `for` sits in an `if (list.length > 0)` block. */
@@ -400,6 +402,11 @@ class Compiler {
   // Arithmetic, field reads and building lists or records are cheap and
   // nobody can tell whether they ran, so they stay put, unless they need a
   // value that waits, or the block they would join exists anyway.
+  //
+  // And a loop does not wait for another loop that takes the same steps
+  // (the second loop over what a first one saved, say). Walking a list is
+  // free exactly when the list is empty, which is exactly when the `if`
+  // would have skipped it.
 
   /** Everything the results depend on. */
   private reachable(): Set<Id> {
@@ -430,18 +437,15 @@ class Compiler {
         if (need.startsWith('in:') && this.mustWait(n.id)) this.guarded.add(need.slice(3));
       } else if (n.kind === 'loop') {
         const need = this.loopNeed(n.id);
-        if (need.startsWith('in:')) this.guarded.add(need.slice(3));
+        const home = this.loopHome(n.id);
+        if (home !== undefined) this.guarded.add(home);
         // What neither form can say yet: these run whether or not their lists turn out to be needed.
         if (need === 'lazy') this.eager.push(n.id);
-        for (const k of this.filling.get(n.id) ?? []) {
-          if (k.outside !== n.in.length) continue;
-          const own = this.need(k.id);
-          // A list wanted only when another loop takes a step is filled for nothing if that loop takes none.
-          // Not so if the other loop has the same steps as this one: then no steps there means no pushes here.
-          // Nor if the value it gathers is worked out on every step anyway, for something else: the push costs nothing.
-          const sameSteps = own.startsWith('in:') && this.sameSteps(own.slice(3)) === this.sameSteps(n.id);
-          const madeAnyway = 'lit' in k.value || (this.live.has(k.value.ref) && (!isOp(t.item(k.value.ref)) || this.needOf(k.value.ref, k) === 'always'));
-          if (own !== need && !sameSteps && !madeAnyway) this.eager.push(k.id);
+        for (const k of this.loose(n.id)) {
+          // Not a loss if the value it gathers is worked out on every step anyway, for something
+          // that is wanted whenever the loop runs: then the push costs nothing.
+          const madeAnyway = 'lit' in k.value || (this.live.has(k.value.ref) && (!isOp(t.item(k.value.ref)) || this.needOf(k.value.ref, true) === 'always'));
+          if (!madeAnyway) this.eager.push(k.id);
         }
         // A loop over saved values makes the first loop work all of them out. That is only right if
         // every step of this loop uses each one. If a saved value is used only now and then, the
@@ -467,14 +471,47 @@ class Compiler {
     return `${'ref' in u.over ? u.over.ref : JSON.stringify(u.over.lit)}@${depth}`;
   }
 
+  /**
+   * The fills a loop declares that are not wanted every time the loop runs.
+   * One `for` serves all of a loop's fills, so these are filled for nothing
+   * whenever the loop runs for the sake of another. Not so if the fill is
+   * wanted by a loop with the same steps as this one (and that loop runs
+   * whenever this one does): then no steps there means no steps here.
+   */
+  private loose(loop: Id): Fill[] {
+    let found = this.looseFills.get(loop);
+    if (!found) {
+      const need = this.loopNeed(loop), depth = this.t.loop(loop).in.length;
+      found = (this.filling.get(loop) ?? []).filter((k) => {
+        if (k.outside !== depth) return false;
+        const own = this.need(k.id);
+        if (own === need) return false;
+        if (!own.startsWith('in:')) return true;
+        // wanted by another loop: fine if that loop takes the same steps as this one, and runs whenever this one does
+        const other = own.slice(3), runs = this.loopNeed(other);
+        return !(this.sameSteps(other) === this.sameSteps(loop) && (runs === 'always' || runs === need));
+      });
+      this.looseFills.set(loop, found);
+    }
+    return found;
+  }
+
   /** When the value of a definition or a fill is needed, per step of the block it belongs to. */
   private need(id: Id): Need {
     return this.needOf(id);
   }
 
-  /** The same for any value, the entry of a loop included. With `except`: as if that user were not there. */
-  private needOf(id: Id, except?: Item): Need {
-    const had = except ? undefined : this.needs.get(id);
+  /**
+   * The same for any value, the entry of a loop included.
+   *
+   * A value yielded to a fill counts as needed on every step, because the
+   * `for` cannot skip one of its pushes. With `strictly`, yields to loose
+   * fills (see `loose`) do not count: that asks whether something that is
+   * really wanted needs the value.
+   */
+  private needOf(id: Id, strictly = false): Need {
+    const cache = strictly ? this.strictNeeds : this.needs;
+    const had = cache.get(id);
     if (had) return had;
     const depth = this.t.depth({ ref: id });
     // A use in the same block passes its own need on. A use one loop down, on every step of that loop,
@@ -483,14 +520,14 @@ class Compiler {
     let need: Need | undefined;
     if (this.fn.results.some((r) => 'ref' in r.value && r.value.ref === id)) need = 'always';
     for (const m of this.users.get(id) ?? []) {
-      if (m === except) continue;
-      if (m.kind === 'def') need = both(need, from(m.in, () => this.need(m.id)));
-      else if (m.kind === 'fill') need = both(need, from(m.site, () => 'always'));
-      else if (m.kind === 'loop') need = both(need, from(m.in, () => this.loopNeed(m.id)));
+      if (m.kind === 'def') need = both(need, from(m.in, () => this.needOf(m.id, strictly)));
+      else if (m.kind === 'fill') {
+        if (strictly && this.loose(m.site[m.outside]).includes(m)) continue;
+        need = both(need, from(m.site, () => 'always'));
+      } else if (m.kind === 'loop') need = both(need, from(m.in, () => this.loopNeed(m.id)));
     }
-    if (except) return need ?? 'lazy'; // asked without one of its users: not something to remember
-    need ??= 'always';
-    this.needs.set(id, need);
+    need ??= strictly ? 'lazy' : 'always';
+    cache.set(id, need);
     return need;
   }
 
@@ -540,7 +577,12 @@ class Compiler {
   private loopHome(loop: Id): Id | undefined {
     if (!this.planned) return undefined;
     const need = this.loopNeed(loop);
-    return need.startsWith('in:') ? need.slice(3) : undefined;
+    if (!need.startsWith('in:')) return undefined;
+    // Walking a list costs nothing when the list is empty. So a loop never has to wait for
+    // another that takes the same steps: when that one takes none, neither does this.
+    // It only has to be where that one is, in case that one is itself waiting in a block.
+    const other = need.slice(3);
+    return this.sameSteps(other) === this.sameSteps(loop) ? this.loopHome(other) : other;
   }
 
   private once(): string {

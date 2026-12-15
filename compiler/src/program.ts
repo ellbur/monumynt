@@ -20,6 +20,18 @@ export interface Ref {
 export type { BinaryOperator, Json, Op, UnaryOperator } from './ops.js';
 import type { Json, Op } from './ops.js';
 
+/**
+ * What an op node does: a plain op, or `sum`, the total of a list of
+ * numbers. `sum` is set apart because the compiler knows what it does, where
+ * a `call` is opaque to it: summing walks the list, so it is compiled as a
+ * running total kept by the loop that makes the list.
+ *
+ * How a sum should *look* in the diagram is not settled (it belongs with
+ * collects that keep only a final value, and with state carried from one
+ * step to the next). For now it is drawn as any op is: a box a list goes into.
+ */
+export type NodeOp = Op | { kind: 'sum' };
+
 /** The kinds of flow. Only lists so far. */
 export type FlowKind = 'list';
 
@@ -29,7 +41,7 @@ export type Node =
   /** A fixed value. Port: `out`. */
   | { id: NodeId; kind: 'const'; value: Json; name?: string }
   /** A pure operation. Port: `out`. */
-  | { id: NodeId; kind: 'op'; op: Op; args: Ref[]; name?: string }
+  | { id: NodeId; kind: 'op'; op: NodeOp; args: Ref[]; name?: string }
   /**
    * Opens a value into a flow. Ports: `flow` (the flow wire) and `el` (the
    * value wire that stands for each element).

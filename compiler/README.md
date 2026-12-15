@@ -4,11 +4,11 @@ A program in the core language is a diagram: nodes joined by value wires and flo
 
 - an **encoding** of such a program as plain TypeScript data,
 - a transform from a program to a **diagram** (drawn by [`render/`](../render/README.md)),
-- a transform from a program to **JavaScript**.
+- a transform from a program to **JavaScript**, in two halves with a small **intermediate language** between them.
 
 So far it covers the **list flow** only: uncollect, collect and join over lists, and pure operations on values. No cases, no option flow, no commute, no early stop, no threads.
 
-[`EXAMPLES.md`](EXAMPLES.md) shows nine programs, each as its diagram and its compiled code. It is the quickest way to see what this does.
+[`EXAMPLES.md`](EXAMPLES.md) shows thirteen programs, each as its diagram, in the intermediate language, and as its compiled code. It is the quickest way to see what this does.
 
 ```
 npm install          # here, and once in ../render (the diagrams are drawn there)
@@ -16,7 +16,7 @@ npm test             # typecheck, then every test
 npm run examples     # rewrite EXAMPLES.md and its pictures
 ```
 
-## One program, three ways
+## One program, four ways
 
 Written with the builder:
 
@@ -30,6 +30,15 @@ const program = b.finish({ result: b.collect(temp.flow, f) });
 As a diagram (`toDiagram(program)` gives the text; `render/` draws it):
 
 ![diagram fahrenheit](diagrams/fahrenheit.svg)
+
+In the intermediate language (`toIL(program)` gives the data; `printIL` writes it out to read):
+
+```
+fahrenheit(temps):
+  result <- loop temp in temps:
+      yield result: temp * 9 / 5 + 32
+  return result
+```
 
 As JavaScript (`compile(program)`):
 
@@ -56,7 +65,7 @@ A program is a list of nodes and a list of named outputs (`src/program.ts`). It 
 | `collect` | a flow and a value | `out` |
 | `join` | an outer flow and an inner flow | `out` (a flow) |
 
-An `op` is a pure operation, described by the JavaScript it stands for: `a + b`, `fn(a, b)`, `a.name(b)`, `a.name`, `a[b]`, `[a, b]`, `{ key: a }`.
+An `op` is a pure operation, described by the JavaScript it stands for: `a + b`, `fn(a, b)`, `a.name(b)`, `a.name`, `a[b]`, `[a, b]`, `{ key: a }`. One op is built in, because the compiler has to know what it does: `sum`, the total of a list of numbers (see "A sum is a running total").
 
 The builder (`src/build.ts`) is the comfortable way to write a program. It hands back typed handles, so TypeScript stops you wiring a flow where a value belongs, and a plain number or string given as an argument becomes a `const` node. Use a handle twice to share a wire.
 
@@ -77,6 +86,33 @@ Programs that do not make sense are reported here, in plain words, as data (`che
 ## The diagram
 
 `toDiagram` writes the program in `render/`'s diagram syntax, one drawn node per program node and one wire per output port. The text can be pasted into a design doc as a ```` ```diagram ```` block; `scripts/examples.ts` shows how to turn it straight into SVG. Inputs and outputs are labels on wire ends. A plain constant that feeds a single op is written into that op's label (`× 9`) instead of being drawn as a box. The transform also asks the layout to keep each flow wire to the left of the boxes inside it.
+
+## Two halves, and a language between them
+
+Compiling a diagram is two quite different jobs.
+
+One is about the visual language: which flows a wire is inside, whether the wiring makes sense, what a collect over a join means. The other has nothing to do with diagrams: should a slow call be made if the loop that uses it takes no steps? If a loop needs a total that the same loop produces, how many `for` loops are written, and what is carried from the first to the second?
+
+So there is a small language in the middle, and the two jobs sit on either side of it:
+
+- **The front end** (`src/front.ts`) writes the program in the intermediate language. It says what the program *means* and decides nothing about when anything runs. An op becomes a definition, an uncollect a loop, a collect a list the loop fills and a `yield` in the loop's body. It is about a hundred lines.
+- **The back end** (`src/store.ts`, `src/compile.ts`) turns that into JavaScript. Everything about *when and where* is here, and none of it knows what a flow is.
+
+The intermediate language is lazy: a block is a set of definitions with no order, and a definition is worked out only if something needs it. That is exactly the rule a diagram gives, because a diagram has no order of statements either. Here is "each order's share of the total cost":
+
+```
+costShares(orders):
+  costs, total (sum), result <- loop order in orders:
+      cost = order.price * order.quantity
+      yield costs: cost
+      yield total: cost
+      yield result: cost / total
+  return result
+```
+
+It cannot be run top to bottom: the loop uses `total`, which the same loop is still adding up. It does not have to be. It says what `result` is; working out how to get there with real loops is the back end's job, described in the sections below. [intermediate-language.md](intermediate-language.md) has the full account: the pieces, the three rules of meaning, and what is borrowed from compilers for lazy languages.
+
+Like programs, the intermediate language is plain data (`src/il.ts`) with no text form anyone writes. It has its own interpreter (`src/il-interpret.ts`), so the two halves can be checked separately.
 
 ## How the compiler decides where statements go
 
@@ -105,10 +141,12 @@ The diagram has *one* cost node per order. It is a dataflow picture: the value e
 
 ```js
 const costs = [];
+let total = 0;
 for (const order of orders) {
-  costs.push(order.price * order.quantity);
+  const cost = order.price * order.quantity;
+  costs.push(cost);
+  total += cost;
 }
-const total = sum(costs);
 const result = [];
 for (const cost of costs) {
   result.push(cost / total);
@@ -126,9 +164,42 @@ What gets saved, and in what shape:
 - **If all the second loop needs is the element, the original list is walked again.** That list is the storage.
 - **Three loops** over one flow work the same way: the third reads what the second saved.
 
-How it is done (`src/store.ts`): before any code is written, the *program* is rewritten. The collects that have to wait are moved onto a new flow, opened from the saved list, and the rewrite repeats until no flow needs a second loop. What is left is an ordinary program, and rules 1 to 4 place it. So the two loops being *aligned* (same steps, same order) is true by construction: the second flow is an uncollect of a list the first flow collected.
+How it is done (`src/store.ts`): before any code is written, the function is rewritten, intermediate language in and intermediate language out. The yields that have to wait are moved into a new loop over the saved list, and the rewrite repeats until no loop needs a second one. What is left means the same and has no loop that needs its own result, and rules 1 to 4 place it. So the two loops being *aligned* (same steps, same order) is true by construction: the second loop walks a list the first loop filled. Because the result is still the intermediate language, it can be run and compared with the original (`lower(program)`; EXAMPLES.md shows it for the three examples that need it).
 
 Sometimes two different flows wait on each other: the loop over `xs` needs a total from the loop over `ys`, which needs a different list from the loop over `xs`. Loops are therefore scheduled one at a time: a collect is ready when every list it waits for is finished, and each round one flow gets a loop holding all its ready collects (a flow whose collects are all ready, if there is one).
+
+## A sum is a running total
+
+Adding up a list is so common, and so cheap to do on the way past, that the compiler knows what it is. In the diagram a sum is still a box with a list wired in. In the intermediate language it is a second way for a loop to gather values: not every value in a list, but a running total.
+
+```
+teamTotals(teams):
+  result <- loop team in teams:
+      scores, total (sum) <- loop member in team.members:
+          score = member.score
+          yield scores: score
+          yield total: score
+      yield result: total
+  return result
+```
+
+Nothing reads `scores`, so it is never built, and the loop just adds:
+
+```js
+for (const team of teams) {
+  let total = 0;
+  for (const member of team.members) {
+    total += member.score;
+  }
+  result.push(total);
+}
+```
+
+If the list being summed did not come from a loop (an input, say), the sum gets a loop of its own to add it up.
+
+This also removes a wart. When `sum` was an ordinary call it counted as costly, so a total that only a second loop needed was wrapped in `if (costs.length > 0)`. That `if` guarded nothing: summing an empty list is free. A running total has no such problem. It costs one addition per step, and with no steps it costs nothing.
+
+How a sum should *look* in the diagram is a separate question, and an open one: it belongs with collects that keep only a final value, and with state carried from one step to the next (threads). Nothing here settles that. The compiler only assumes that whatever the picture becomes, it will mean a running total.
 
 ## A value runs only if it is needed
 
@@ -157,6 +228,7 @@ How this is kept tidy:
 - **Only costly things make a block.** A call (other than `Math.`) or a loop is costly. Arithmetic, field reads, and building lists or records are not: they cost nothing, and nobody can tell whether they ran, so `const factor = 1 + taxPercent / 100;` stays in front of its loop as before. (A JavaScript exception does not count as "telling": errors are not part of the language yet, and only its own error handling will have to be respected.)
 - **Needed anyway means no waiting.** If the value is also an output, or used by something that always runs, it is worked out where rule 1 puts it.
 - **The same inside a loop.** A call per post that only the post's tags need waits in `if (tags.length > 0)` inside the loop over posts.
+- **A loop never waits for another loop that takes the same steps.** Walking a list costs nothing when the list is empty, which is exactly when the `if` would have skipped it. So a first loop is not put inside its second loop's `if`.
 
 One `if` cannot always say it. A value used by two unrelated loops, or only by a loop inside a loop, is needed under a condition no single list can answer in advance. Such a value becomes a **`once` cell**:
 
@@ -168,11 +240,9 @@ for (const code of codes) { byCode.push(table()[code]); }
 
 `table()` works the value out the first time it is asked and hands back the same value after that. `once` is a small helper, written above the function when the function uses it. This is always right, and it is the fallback, not the first choice: it is the look the `if` block exists to avoid.
 
-**What is not handled yet.** A *loop* cannot be put in a `once` cell. So a loop whose lists are needed only under a condition an `if` cannot state (say, only by a loop inside a loop) still runs every time. The same goes for a first loop that saves values its second loop uses only on some steps. The compiler knows when it has done this and says so: `compileDetails(program).eager` lists the nodes. It is empty for every example here.
+**What is not handled yet.** A *loop* cannot be put in a `once` cell. So a loop whose lists are needed only under a condition an `if` cannot state (say, only by a loop inside a loop) still runs every time. The same goes for a first loop that saves values its second loop uses only on some steps, and for one `for` that fills two lists of which only one turns out to be wanted. The compiler knows when it has done this and says so: `compileDetails(program).eager` lists the nodes. It is empty for every example here.
 
-## Proposed: an intermediate language
-
-The last two sections describe decisions that have nothing to do with diagrams: when a value runs, how many loops to write, what to carry between them. [intermediate-language.md](intermediate-language.md) proposes moving them behind a small lazy language in the middle, so that the part that knows about flows only says what a program means. It is a proposal; nothing in it is built.
+Making a sum a running total made this gap easier to fall into. Summing a list that no loop made is now a small loop of its own, and if that total is only needed deep inside other loops, the small loop runs up front whether or not the total is ever read. When `sum` was a call, it waited in a `once` cell. The code is plainer now (`let total = 0; for ... total += x;`) and the guarantee is weaker in that one case. It is reported like the others. The fix is to let a loop wait in a `once` cell; see the open questions in [intermediate-language.md](intermediate-language.md).
 
 ## Choices worth a second look
 
@@ -184,29 +254,43 @@ These are decisions the code had to make that the design docs do not settle.
 - **Saved values use memory for the whole list.** That is the price of not recomputing, and it is the same price a person pays writing this by hand.
 - **`within` is how nesting is stated.** The docs say one uncollect must be "identified as descending from" the other but not how. Here it is a flow wire into the uncollect, drawn as a dotted line from the parent flow. It may not be the right picture.
 - **Which ops are costly is a fixed guess.** Calls and method calls are, except `Math.` functions; nothing else is. A program cannot yet say "this call is cheap" or "this field read is slow".
-- **A `once` cell is used where a sharper `if` might exist.** In the grid example the total waits in a cell, because it is needed only if some row has a cell. The flat list `all` happens to be non-empty in exactly that case, so `if (all.length > 0)` would do. Spotting that in general needs the idea of two sets of loops taking the same steps, which so far is only used in a small way.
-- **Blocks are per loop.** A first loop and its second loop over saved values take the same steps, so their two `if` blocks could be one. They are not merged yet.
-- **Names.** A node's `name` becomes its variable. An unnamed output takes the output's name, an element is the singular of its list (`temp` for `temps`) or `item`, a field read takes the field's name, a list is `list`, anything else is `t1`, `t2`, ...
+- **`sum` is the one op the compiler understands.** It is marked in the program as a built-in op rather than a call, which is a stopgap: the diagram does not yet have a way to draw "keep a running total", so a box is used. Other things that walk a list (a maximum, a count, a `join`) are still opaque calls, and still wait in an `if` they may not need.
+- **"The same steps" is only seen in the simple case.** Two loops over one list, or a loop over a list that another loop filled one entry per step. A pair of nested loops that takes the same steps as another pair is not recognised.
+- **Names.** A node's `name` becomes its variable. An unnamed output takes the output's name, an element is the singular of its list (`temp` for `temps`) or `item`, a value gathered into a list takes the singular too (`cost` for `costs`, unless a loop over that list already has it), a field read takes the field's name, a list is `list`, a running total is `total`, anything else is `t1`, `t2`, ...
 
 ## How it is checked
 
 - Every example states the exact JavaScript expected and a sample run.
 - `src/interpret.ts` is a second, deliberately naive implementation: it reads each output by walking back along the wires and runs a collect's loops afresh every time it is asked. It shares nothing and places nothing.
-- `test/random.test.ts` builds 1000 seeded random programs and requires three things of each. Compiled code and interpreter agree. The program as rewritten for its second loops still means the same (`lower`, run through the interpreter). And each node runs exactly when it is needed: every arithmetic node is turned into a counting call, the interpreter (which only works a value out when asked) reports the steps in which each one is needed, and the compiled code must run each exactly that many times. That one count catches a value worked out twice, and a value worked out when nothing needed it. Where the compiler reports `eager` nodes the exact count is not required, only "never more than once per step". The inputs include an empty list. The sample is checked to contain nested loops, second loops, saved lists, `if` blocks and `once` cells, and to be mostly exact. (`COUNT=20000 npm test` runs more, with larger programs.)
+- `src/il-interpret.ts` is the meaning of the intermediate language, also written the obvious way. It checks each half on its own: the front end is right if the two interpreters agree (same results, and the same steps asked of the same nodes), and the back end's rewrite is right if the function means the same before and after.
+- `test/random.test.ts` builds 1000 seeded random programs and requires four things of each. The intermediate language means what the diagram means. Compiled code and interpreter agree. The function as rewritten for its second loops still means the same (`lower`, run through the intermediate language's interpreter). And each node runs exactly when it is needed: every arithmetic node is turned into a counting call, the interpreter (which only works a value out when asked) reports the steps in which each one is needed, and the compiled code must run each exactly that many times. That one count catches a value worked out twice, and a value worked out when nothing needed it. Where the compiler reports `eager` nodes the exact count is not required, only "never more than once per step". The inputs include an empty list. The sample is checked to contain nested loops, second loops, saved lists, `if` blocks and `once` cells, and to be mostly exact. (`COUNT=20000 npm test` runs more, with larger programs.)
 
 ## Layout of the code
 
 ```
+The diagram side:
 src/program.ts     the encoding: node and wire types
 src/build.ts       typed handles for writing programs
 src/analyze.ts     flow stacks; the well-formedness checks
 src/diagram.ts     program -> diagram text
+src/interpret.ts   the reference meaning of a program
+src/front.ts       program -> intermediate language (the front end)
+
+The middle:
+src/ops.ts         the ops on plain values, shared by both sides
+src/il.ts          the intermediate language as data
+src/il-interpret.ts  its meaning
+src/il-print.ts    writes it out to read
+
+The back end (knows nothing about flows):
+src/store.ts       gives a loop that needs its own result a second loop, over what the first one saved
+src/compile.ts     intermediate language -> JavaScript: when things run and where statements go
+src/names.ts       variable names
 src/js.ts          a small JavaScript syntax tree and printer
-src/compile.ts     program -> JavaScript: where statements go
-src/store.ts       gives a flow's second loop a flow of its own, over what the first loop saved
-src/interpret.ts   the reference meaning
+
+src/pipeline.ts    the two halves joined: compile(program)
 src/run.ts         load and run compiled code
 src/examples.ts    the example programs
 scripts/examples.ts  writes EXAMPLES.md
-test/              examples, placement cases, checker messages, random programs
+test/              examples, the intermediate language, placement cases, checker messages, random programs
 ```

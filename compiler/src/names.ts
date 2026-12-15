@@ -2,8 +2,9 @@
 // language out to read. A thing keeps one name wherever it appears.
 //
 // A name the program gave is used as it is. Otherwise a result borrows the
-// result's name, the entry of `rows` is `row`, a field read `x.price` is
-// `price`, and anything else is `t1`, `t2`, ...
+// result's name, the entry of `rows` is `row`, a value gathered into `costs`
+// is `cost`, a field read `x.price` is `price`, and anything else is `t1`,
+// `t2`, ...
 
 import type { Flat, Id, Item, ItemOf } from './il.js';
 import { isIdentifier } from './ops.js';
@@ -20,6 +21,8 @@ export class Names {
   private taken = new Set<string>(RESERVED);
   /** Unnamed things that are results borrow the result's name. */
   private resultName = new Map<Id, string>();
+  /** Unnamed values gathered into a named list, and that list's name: the value of `costs` is a `cost`. */
+  private gatheredInto = new Map<Id, string>();
 
   /**
    * `find` looks a thing up by id. It can be swapped while a rewrite is in
@@ -33,6 +36,10 @@ export class Names {
       if (n.kind === 'param') this.taken.add(n.name);
       if (n.kind === 'def' && n.op.kind === 'call') this.taken.add(n.op.fn.split('.')[0]);
     }
+    // (Not when a loop walks that list: its entry is the `cost`, and two of them would have to be told apart.)
+    const walked = new Set(fn.items.flatMap((n) => (n.kind === 'loop' && 'ref' in n.over ? [n.over.ref] : [])));
+    for (const n of fn.items)
+      if (n.kind === 'fill' && n.how === 'list' && n.name && 'ref' in n.value && !walked.has(n.id) && !this.gatheredInto.has(n.value.ref)) this.gatheredInto.set(n.value.ref, n.name);
     for (const r of fn.results) if ('ref' in r.value && isIdentifier(r.name) && !this.resultName.has(r.value.ref)) this.resultName.set(r.value.ref, r.name);
   }
 
@@ -63,6 +70,7 @@ export class Names {
     else if (n.kind === 'loop') name = this.fresh(this.entryHint(n));
     else if (n.kind === 'fill') name = this.fresh(this.made.saved.has(n.id) ? this.savedHint(n) : n.how === 'sum' ? 'total' : 'list');
     else if (n.op.kind === 'field') name = this.fresh(n.op.name);
+    else if (singular(this.gatheredInto.get(n.id))) name = this.fresh(singular(this.gatheredInto.get(n.id))!);
     else name = this.fresh('t', true);
     this.names.set(n.id, name);
     return name;
@@ -93,6 +101,9 @@ export class Names {
   private entryHint(n: ItemOf<'loop'>): string {
     const src = 'ref' in n.over ? this.find(n.over.ref) : undefined;
     const of = src?.name ?? (src?.kind === 'def' && src.op.kind === 'field' ? src.op.name : undefined);
-    return of && /[a-z]s$/i.test(of) && !/ss$/i.test(of) && of.length > 1 ? of.slice(0, -1) : 'item';
+    return singular(of) ?? 'item';
   }
 }
+
+/** `row` from `rows`. Nothing for a name that is not a plain plural. */
+const singular = (of: string | undefined) => (of && /[a-z]s$/i.test(of) && !/ss$/i.test(of) && of.length > 1 ? of.slice(0, -1) : undefined);

@@ -85,7 +85,7 @@ function run(program: Program): Result {
       problems.push({ node: n.id, message: `${n.id}: "${n.op.fn}" is not a function name or a dotted path` });
     if (n.kind === 'op' && n.op.kind === 'object' && n.op.keys.length !== n.args.length)
       problems.push({ node: n.id, message: `${n.id}: an object needs one key per argument` });
-    const arity = n.kind !== 'op' ? undefined : n.op.kind === 'binary' || n.op.kind === 'index' ? 2 : n.op.kind === 'unary' || n.op.kind === 'field' ? 1 : undefined;
+    const arity = n.kind !== 'op' ? undefined : n.op.kind === 'binary' || n.op.kind === 'index' ? 2 : n.op.kind === 'unary' || n.op.kind === 'field' || n.op.kind === 'sum' ? 1 : undefined;
     if (n.kind === 'op' && arity !== undefined && n.args.length !== arity) problems.push({ node: n.id, message: `${n.id}: takes ${arity} argument${arity === 1 ? '' : 's'}, has ${n.args.length}` });
     if (n.kind === 'op' && n.op.kind === 'method' && n.args.length < 1) problems.push({ node: n.id, message: `${n.id}: a method call needs a value to call it on` });
   }

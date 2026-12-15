@@ -2,7 +2,7 @@
 // diagram becomes JavaScript. They are the test suite's main input
 // (test/examples.test.ts) and the source of EXAMPLES.md.
 
-import { Builder } from './build.js';
+import { Builder, type Value } from './build.js';
 import type { Externs } from './interpret.js';
 import type { Json, Program } from './program.js';
 
@@ -20,7 +20,6 @@ export interface Example {
 
 /** Functions the examples call that JavaScript does not have built in. */
 export const externs: Externs = {
-  sum: (xs: number[]) => xs.reduce((a, b) => a + b, 0),
   /** Stands for something slow, like a lookup over the network. */
   loadRates: (region: string) => ({ eu: { standard: 0.2, reduced: 0.05 }, uk: { standard: 0.2, reduced: 0 } })[region],
 };
@@ -158,6 +157,52 @@ function priced(region, orders) {
   };
 }
 
+function settled(): Example {
+  const b = new Builder('settled');
+  const rates = b.call('loadRates', [b.input('region')], { name: 'rates' });
+  const order = b.uncollect(b.input('orders'));
+  const refund = b.uncollect(b.input('refunds'));
+  const withTax = (amount: Value, band: Value) => b.binary('*', amount, b.binary('+', 1, b.index(rates, band)));
+  return {
+    title: 'A costly value two loops need',
+    about:
+      'The same table of rates, now used by two loops over two different lists. It must be fetched if either list has an entry, once, and not at all if both are empty. ' +
+      'No one `if` around one loop can say that. So the value is kept in a `once` cell: `rates()` makes the call the first time it is asked, and hands back the same table after that.',
+    program: b.finish({
+      charges: b.collect(order.flow, withTax(b.field(order.el, 'price'), b.field(order.el, 'band'))),
+      credits: b.collect(refund.flow, withTax(b.field(refund.el, 'amount'), b.field(refund.el, 'band'))),
+    }),
+    inputs: { region: 'eu', orders: [{ price: 100, band: 'standard' }, { price: 40, band: 'reduced' }], refunds: [{ amount: 50, band: 'standard' }] },
+    result: { charges: [120, 42], credits: [60] },
+    js: `
+function once(compute) {
+  let ready = false;
+  let value;
+  return () => {
+    if (!ready) {
+      value = compute();
+      ready = true;
+    }
+    return value;
+  };
+}
+
+function settled(region, orders, refunds) {
+  const rates = once(() => loadRates(region));
+  const charges = [];
+  for (const order of orders) {
+    charges.push(order.price * (1 + rates()[order.band]));
+  }
+  const credits = [];
+  for (const refund of refunds) {
+    credits.push(refund.amount * (1 + rates()[refund.band]));
+  }
+  return { charges, credits };
+}
+`,
+  };
+}
+
 function squareTable(): Example {
   const b = new Builder('squareTable');
   const row = b.uncollect(b.input('rows'));
@@ -247,20 +292,23 @@ function teamTotals(): Example {
   const member = b.uncollect(b.field(team.el, 'members'));
   const scores = b.collect(member.flow, b.field(member.el, 'score'), { name: 'scores' });
   return {
-    title: 'A collected list used in the outer flow',
-    about: 'The inner loop has to finish before its list can be summed, so the statements in the outer loop body are ordered: list, inner loop, then the push that uses the sum.',
-    program: b.finish({ result: b.collect(team.flow, b.call('sum', [scores])) }),
+    title: 'A sum is a running total',
+    about:
+      'The diagram gathers each team\'s scores into a list and wires the list into `sum`. The compiler knows what a sum is: adding up, one entry at a time. ' +
+      'So the loop that would have filled the list keeps a running total instead, and the list, which nothing else reads, is never built. ' +
+      'The inner loop has to finish before its total can be used, so the statements in the outer loop body are ordered: total, inner loop, then the push that uses it.',
+    program: b.finish({ result: b.collect(team.flow, b.sum(scores)) }),
     inputs: { teams: [{ members: [{ score: 3 }, { score: 4 }] }, { members: [] }, { members: [{ score: 10 }] }] },
     result: [7, 0, 10],
     js: `
 function teamTotals(teams) {
   const result = [];
   for (const team of teams) {
-    const scores = [];
+    let total = 0;
     for (const member of team.members) {
-      scores.push(member.score);
+      total += member.score;
     }
-    result.push(sum(scores));
+    result.push(total);
   }
   return result;
 }
@@ -273,29 +321,29 @@ function costShares(): Example {
   const order = b.uncollect(b.input('orders'));
   const cost = b.binary('*', b.field(order.el, 'price'), b.field(order.el, 'quantity'));
   const costs = b.collect(order.flow, cost, { name: 'costs' });
-  const total = b.call('sum', [costs], { name: 'total' });
+  const total = b.sum(costs, { name: 'total' });
   return {
     title: 'A collect that feeds back into its own flow',
     about:
       'Each order\'s share needs the total, and the total needs every order\'s cost. One loop cannot do both: the list of costs is not finished until the loop ends. ' +
       'So there are two loops. The diagram has one cost node per order, so each cost is worked out once: the second loop does not multiply again, it walks the costs the first loop gathered. ' +
       'Here the program already collects exactly the value the second loop needs, so that list is the one it walks. ' +
-      'The total is a call, and only the second loop needs it, so it waits in an `if` with that loop, like the rates above.',
+      'The total is a running sum that the first loop keeps as it goes.',
     program: b.finish({ result: b.collect(order.flow, b.binary('/', cost, total)) }),
     inputs: { orders: [{ price: 2, quantity: 3 }, { price: 10, quantity: 1 }, { price: 1, quantity: 4 }] },
     result: [0.3, 0.5, 0.2],
     js: `
 function costShares(orders) {
   const costs = [];
+  let total = 0;
   for (const order of orders) {
-    costs.push(order.price * order.quantity);
+    const cost = order.price * order.quantity;
+    costs.push(cost);
+    total += cost;
   }
   const result = [];
-  if (costs.length > 0) {
-    const total = sum(costs);
-    for (const cost of costs) {
-      result.push(cost / total);
-    }
+  for (const cost of costs) {
+    result.push(cost / total);
   }
   return result;
 }
@@ -307,32 +355,30 @@ function invoice(): Example {
   const b = new Builder('invoice');
   const order = b.uncollect(b.input('orders'));
   const cost = b.binary('*', b.field(order.el, 'price'), b.field(order.el, 'quantity'), { name: 'cost' });
-  const total = b.call('sum', [b.collect(order.flow, cost, { name: 'costs' })], { name: 'total' });
+  const total = b.sum(b.collect(order.flow, cost, { name: 'costs' }), { name: 'total' });
   const line = b.object({ name: b.field(order.el, 'name'), cost, share: b.binary('/', cost, total) });
   return {
     title: 'Several values carried to the second loop',
     about:
       'Each line of the invoice needs the order (for its name), its cost, and the total. The second loop needs two things from the first for each order: the order and the cost. ' +
       'The first loop saves them together, one small record per order, and the second loop walks the records. ' +
-      'The name is read in the second loop because only the second loop uses it: nothing is saved just in case.',
+      'The name is read in the second loop because only the second loop uses it: nothing is saved just in case. ' +
+      'The diagram\'s list of costs is only there to be summed, so it is never built: the first loop keeps the total as it goes.',
     program: b.finish({ result: b.collect(order.flow, line) }),
     inputs: { orders: [{ name: 'tea', price: 2, quantity: 3 }, { name: 'pot', price: 10, quantity: 1 }, { name: 'milk', price: 1, quantity: 4 }] },
     result: [{ name: 'tea', cost: 6, share: 0.3 }, { name: 'pot', cost: 10, share: 0.5 }, { name: 'milk', cost: 4, share: 0.2 }],
     js: `
 function invoice(orders) {
-  const costs = [];
+  let total = 0;
   const savedOrders = [];
   for (const order of orders) {
     const cost = order.price * order.quantity;
-    costs.push(cost);
+    total += cost;
     savedOrders.push({ order, cost });
   }
   const result = [];
-  if (savedOrders.length > 0) {
-    const total = sum(costs);
-    for (const { order, cost } of savedOrders) {
-      result.push({ name: order.name, cost, share: cost / total });
-    }
+  for (const { order, cost } of savedOrders) {
+    result.push({ name: order.name, cost, share: cost / total });
   }
   return result;
 }
@@ -345,48 +391,35 @@ function gridShares(): Example {
   const row = b.uncollect(b.input('rows'));
   const cell = b.uncollect(row.el, { name: 'cell' });
   const size = b.call('Math.abs', [cell.el], { name: 'size' });
-  const total = b.call('sum', [b.collect(b.join(row.flow, cell.flow), size, { name: 'all' })], { name: 'total' });
+  const total = b.sum(b.collect(b.join(row.flow, cell.flow), size, { name: 'all' }), { name: 'total' });
   const shares = b.collect(cell.flow, b.binary('/', size, total), { name: 'shares' });
   return {
     title: 'Carrying values across a flow inside a flow',
     about:
       'Each cell\'s size as a share of the whole grid\'s total, keeping the rows. The total needs every cell of every row, so both loops, outer and inner, have to finish before any share is known. ' +
       'The sizes are saved in the same shape as the loops that made them: a list per row, and a list of those. The second pair of loops walks that, row by row and size by size, so each share lines up with its cell without any counting. ' +
-      'The total is only needed if some row has a cell, and no single list says whether one does. So it is a `once` cell: `total()` works the sum out the first time a share asks for it, and hands back the same number after that.',
+      'The total is a running sum kept by the first pair of loops, added to once per cell.',
     program: b.finish({ result: b.collect(row.flow, shares) }),
     inputs: { rows: [[1, -3], [4], []] },
     result: [[0.125, 0.375], [0.5], []],
     js: `
-function once(compute) {
-  let ready = false;
-  let value;
-  return () => {
-    if (!ready) {
-      value = compute();
-      ready = true;
-    }
-    return value;
-  };
-}
-
 function gridShares(rows) {
-  const all = [];
+  let total = 0;
   const saved = [];
   for (const row of rows) {
     const sizes = [];
     for (const cell of row) {
       const size = Math.abs(cell);
-      all.push(size);
+      total += size;
       sizes.push(size);
     }
     saved.push(sizes);
   }
-  const total = once(() => sum(all));
   const result = [];
   for (const sizes of saved) {
     const shares = [];
     for (const size of sizes) {
-      shares.push(size / total());
+      shares.push(size / total);
     }
     result.push(shares);
   }
@@ -396,4 +429,4 @@ function gridShares(rows) {
   };
 }
 
-export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), squareTable(), tagIndex(), menu(), teamTotals(), costShares(), invoice(), gridShares()];
+export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), settled(), squareTable(), tagIndex(), menu(), teamTotals(), costShares(), invoice(), gridShares()];

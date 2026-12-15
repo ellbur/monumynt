@@ -7,6 +7,7 @@
 //   an uncollect   a loop, in the block for the flows around it
 //   a collect      a fill of the outermost loop its flow wire covers, and a
 //                  yield in the body of the innermost
+//   a sum          the same, kept as a running total instead of a list
 //   a join         nothing of its own: it only decided where a yield is written
 //
 // Which block a thing goes in comes straight from the flow stacks that
@@ -14,9 +15,9 @@
 // be, what is saved from one to the next, or what waits: that is the back
 // end's job.
 
-import { analyze } from './analyze.js';
-import type { Block, Entry, Fn, Loop, Val } from './il.js';
-import type { Program, Ref } from './program.js';
+import { analyze, type FlowWire } from './analyze.js';
+import type { Block, Entry, Fn, How, Loop, Val } from './il.js';
+import type { NodeOf, Program, Ref } from './program.js';
 
 export function toIL(program: Program): Fn {
   const a = analyze(program);
@@ -43,22 +44,41 @@ export function toIL(program: Program): Fn {
     entries(a.stack({ node: n.id, port: 'el' }).slice(0, -1)).push(loop);
   }
 
+  /** A fill of the outermost loop a flow wire covers, with its yield in the body of the innermost. */
+  const fill = (id: string, name: string | undefined, how: How, wire: FlowWire, value: Val, at: number) => {
+    loops.get(wire.stack[wire.outside])!.entry.fills.push({ id, ...named(name), how });
+    entries(wire.stack).push({ at, entry: { kind: 'yield', to: id, value } });
+    // a loop is written where the first thing that needs it is
+    for (const flow of wire.stack.slice(wire.outside)) loops.get(flow)!.at = Math.min(loops.get(flow)!.at, at);
+  };
+
+  /**
+   * A sum is a running total. If the list being summed is a collect, the
+   * total is kept by the same loop that would fill that list, from the same
+   * values. Any other list gets a loop of its own to add it up.
+   */
+  const sum = (n: NodeOf<'op'>, at: number) => {
+    const list = a.node(n.args[0].node);
+    if (list.kind === 'collect') return fill(n.id, n.name, 'sum', a.flowWire(list.flow), val(list.value), at);
+    const each = `${n.id}:each`, stack = a.stack({ node: n.id, port: 'out' });
+    const loop = { at, entry: { kind: 'loop' as const, id: each, over: val(n.args[0]), fills: [], body: [] } };
+    loops.set(each, loop);
+    entries(stack).push(loop);
+    fill(n.id, n.name, 'sum', { stack: [...stack, each], outside: stack.length }, { ref: each }, at);
+  };
+
   program.nodes.forEach((n, at) => {
     switch (n.kind) {
       case 'const':
         if (n.name) entries([]).push({ at, entry: { kind: 'def', id: n.id, name: n.name, op: { kind: 'const', value: n.value }, args: [] } });
         break;
       case 'op':
-        entries(a.stack({ node: n.id, port: 'out' })).push({ at, entry: { kind: 'def', id: n.id, ...named(n.name), op: n.op, args: n.args.map(val) } });
+        if (n.op.kind === 'sum') sum(n, at);
+        else entries(a.stack({ node: n.id, port: 'out' })).push({ at, entry: { kind: 'def', id: n.id, ...named(n.name), op: n.op, args: n.args.map(val) } });
         break;
-      case 'collect': {
-        const wire = a.flowWire(n.flow);
-        loops.get(wire.stack[wire.outside])!.entry.fills.push({ id: n.id, ...named(n.name), how: n.how });
-        entries(wire.stack).push({ at, entry: { kind: 'yield', to: n.id, value: val(n.value) } });
-        // a loop is written where the first collect that needs it is
-        for (const flow of wire.stack.slice(wire.outside)) loops.get(flow)!.at = Math.min(loops.get(flow)!.at, at);
+      case 'collect':
+        fill(n.id, n.name, n.how, a.flowWire(n.flow), val(n.value), at);
         break;
-      }
     }
   });
 

@@ -1,10 +1,12 @@
 # An intermediate language for the compiler
 
-**Status: a proposal to talk through. Nothing here is built.** The notation below exists only for this page. Like programs, the intermediate language would be plain TypeScript data with no text form.
+**Status: built (2026-12-15).** This page began as a proposal and is now the record of what was built and why. The compiler goes diagram → intermediate language → JavaScript, and the two halves know nothing about each other.
+
+The notation below is only for reading. Like programs, the intermediate language is plain TypeScript data (`src/il.ts`) with no text form anyone writes; `src/il-print.ts` writes it out, and every listing on this page is its output. [EXAMPLES.md](EXAMPLES.md) shows all thirteen example programs this way.
 
 ## The problem, in plain terms
 
-Today the compiler goes from the diagram straight to JavaScript, and on the way it does two quite different jobs at once.
+A compiler that goes from the diagram straight to JavaScript does two quite different jobs at once.
 
 One job is about the visual language: which flows a wire is inside, whether the wiring makes sense, what a collect over a join means.
 
@@ -17,16 +19,16 @@ for (const order of orders) { ... rates ... }
 
 Should the call be made if there are no orders? Where does it go if two loops use it? If a loop needs a total that the same loop produces, how many loops do we write, and what is carried from the first to the second? Every compiler for a *lazy* language answers questions like these. A lazy language is one where a value is worked out only when something needs it, which is exactly the rule a diagram gives us, because a diagram has no order of statements.
 
-The last two rounds of work on this compiler (saving values for a second loop, and making costly values wait) were this second job, written by hand and tangled into the first. The proposal is to pull them apart.
+Two rounds of work on this compiler (saving values for a second loop, and making costly values wait) were this second job, written by hand and tangled into the first. They are now pulled apart.
 
 ## The idea
 
 Put a small lazy language in the middle.
 
-1. **Front end: diagram to intermediate language.** Says what the program *means*. No order, no placement, no decisions about when anything runs. This is the part that knows about flows.
-2. **Back end: intermediate language to JavaScript.** Decides *when and where*: how many loops, what is saved between them, what waits, in what order statements go, what gets a name. This part knows nothing about flows.
+1. **Front end: diagram to intermediate language** (`src/front.ts`). Says what the program *means*. No order, no placement, no decisions about when anything runs. This is the part that knows about flows.
+2. **Back end: intermediate language to JavaScript** (`src/store.ts`, `src/compile.ts`). Decides *when and where*: how many loops, what is saved between them, what waits, in what order statements go, what gets a name. This part knows nothing about flows.
 
-The front end becomes small. The back end is where known techniques from lazy-language compilers apply (the last section says which, and how far they go).
+The front end is small, about a hundred lines beyond the analysis that already existed. The back end is where known techniques from lazy-language compilers apply (a later section says which, and how far they go).
 
 ## The language by one example
 
@@ -36,86 +38,48 @@ In the intermediate language:
 
 ```
 costShares(orders):
-  costs, result <- loop order in orders:
+  costs, total (sum), result <- loop order in orders:
       cost = order.price * order.quantity
       yield costs: cost
+      yield total: cost
       yield result: cost / total
-  total = sum(costs)
   return result
 ```
 
 Read it as a set of facts, not as steps:
 
 - `loop order in orders` is the uncollect. It is written once, because the diagram has one.
-- Each `yield` is a collect. `costs, result <-` says which lists this loop fills and that they belong to the function body.
+- `costs, total (sum), result <-` says what this loop builds up. Each of them belongs to the function body: out there it is one finished value.
+- Each `yield` adds a value, once per order. `costs` and `result` are lists, so every value is kept. `total` is marked `(sum)`: it is a running total.
 - `cost` is a value that exists once per order.
-- `total` is a value that exists once.
 
-It cannot be run top to bottom: the loop mentions `total`, and `total` is defined after it and needs one of the loop's own lists. That is fine. Nothing here says "run the loop". It says what `result` is, and working out `result` asks for `total`, which asks for `costs`, which asks for each `cost`. Nothing asks for something that is still waiting on itself.
+It cannot be run top to bottom: the loop yields `cost / total`, and `total` is something the same loop is still adding up. That is fine. Nothing here says "run the loop". It says what `result` is, and working out `result` asks for each `cost / total`, which asks for `total`, which asks for each `cost`. Nothing asks for something that is still waiting on itself.
+
+(Nothing reads `costs` here. It is in the listing because it is in the diagram, where it is the list the `sum` box is fed. Nothing needs it, so by rule 2 below it costs nothing. The back end turns out to have a use for it; see step 1.)
 
 ## The pieces
 
 There are few of them.
 
-- **A block** is a set of definitions and loops with no order among them. The function body is a block, and so is the body of each loop.
-- **A definition** `name = expression` gives a name to the result of one op or one call. In the data, every node of the diagram is its own definition. The examples here write small expressions in place to stay readable; whether a value ends up with a name in the JavaScript is decided at the very end.
+- **A block** is a set of entries with no order among them. The function body is a block, and so is the body of each loop.
+- **A definition** `name = expression` gives a name to the result of one op or one call. In the data, every op node of the diagram is its own definition. The listings write an unnamed, single-use one in place to stay readable; whether a value ends up with a name in the JavaScript is decided at the very end.
 - **A loop** `loop x in list:` has a block as its body, which is run once per entry of the list.
-- **A yield** `yield name: value` adds the value to a list, once per step.
-- **`names <-`** in front of a loop declares the lists that loop fills, and puts them in the block where the loop is written. A yield can fill a list that belongs further out than its own loop. That is how a join shows up: the inner loop yields straight to the outer list.
+- **A fill** is something a loop builds up. `names <-` in front of a loop declares its fills, and puts them in the block where the loop is written. There are two kinds: a **list** keeps every value yielded to it, in order; a **sum** keeps a running total, starting from 0.
+- **A yield** `yield name: value` adds the value to a fill, once per step. A yield can add to a fill that belongs further out than its own loop. That is how a join shows up: the inner loop yields straight to the outer loop's list.
 
 And three rules of meaning.
 
-1. **No order.** Definitions in a block can be written in any order and mean the same.
+1. **No order.** The entries of a block can be written in any order and mean the same.
 2. **Only if needed, and once.** A definition is worked out only if something needs its value, and at most once per step of the block it is written in. So where a definition is written says how widely it is shared: in the function body, once; in a loop body, once per step. This is the diagram's "outside the flow wire" carried over exactly.
-3. **A list is needed whole, and alone.** Needing a list needs every value yielded to it. It does not need the other lists the same loop fills. This is what lets `total` need `costs` without needing `result`.
+3. **A fill is needed whole, and alone.** Needing a list or a total needs every value yielded to it. It does not need the other fills of the same loop. This is what lets `result` need `total` without `total` needing `result`.
 
 One allowance sits beside rule 2: the back end may work something out early when nobody could tell that it did. That covers arithmetic, field reads, and work that is free in exactly the case where it turns out not to be needed (see "When things run" below).
 
-## The twelve examples
+`src/il-interpret.ts` is these three rules and nothing else: about a hundred lines that work a value out when it is asked for and remember it for the step of the block it is written in.
 
-Every example in [EXAMPLES.md](EXAMPLES.md), written this way. Each line corresponds to a node of its diagram.
+## More examples
 
-**One list in, one list out**
-
-```
-fahrenheit(temps):
-  result <- loop temp in temps:
-      yield result: temp * 9 / 5 + 32
-  return result
-```
-
-**One flow, collected twice**
-
-```
-shout(words):
-  loud, lengths <- loop word in words:
-      yield loud: word.toUpperCase()
-      yield lengths: word.length
-  return { loud, lengths }
-```
-
-**A wire with two ends**
-
-```
-rectangles(shapes, limit):
-  areas, roomy <- loop shape in shapes:
-      area = shape.width * shape.height
-      yield areas: area
-      yield roomy: area > limit
-  return { areas, roomy }
-```
-
-**Outside the flow means outside the loop**
-
-```
-withTax(prices, taxPercent):
-  factor = 1 + taxPercent / 100
-  result <- loop price in prices:
-      yield result: price * factor
-  return result
-```
-
-**A costly value waits until the loop needs it**
+**Outside the flow means outside the loop.** `rates` is written in the function body, so it exists once.
 
 ```
 priced(region, orders):
@@ -125,22 +89,9 @@ priced(region, orders):
   return result
 ```
 
-Note that this and the one before have the same shape. Nothing in the intermediate language says the call must wait and the arithmetic need not. Both are "worked out if needed". The difference is made later, by the back end, from what each one costs.
+Nothing here says the call must wait until the loop needs it. It is "worked out if needed", like everything else. Making it wait is the back end's doing.
 
-**A flow inside a flow**
-
-```
-squareTable(rows):
-  result <- loop row in rows:
-      squares <- loop cell in row:
-          yield squares: cell * cell
-      yield result: squares
-  return result
-```
-
-`squares <-` is written inside the outer loop's body, so there is one `squares` per row.
-
-**Join: two flows become one**
+**Join: two flows become one.** The inner loop declares no list of its own. It yields to `result`, which belongs to the outer loop. That is the whole of the join.
 
 ```
 tagIndex(posts):
@@ -151,122 +102,74 @@ tagIndex(posts):
   return result
 ```
 
-The inner loop declares no list of its own. It yields to `result`, which belongs to the function body. That is the whole of the join.
-
-**Two unrelated lists**
-
-```
-menu(sizes, drinks):
-  result <- loop size in sizes:
-      loop drink in drinks:
-          yield result: { size, drink }
-  return result
-```
-
 Which loop is inside which is simply how they are written. Working that out from the diagram (today stated with `within`, later inferred) is the front end's job, and by this point it is settled.
 
-**A collected list used in the outer flow**
-
-```
-teamTotals(teams):
-  result <- loop team in teams:
-      scores <- loop member in team.members:
-          yield scores: member.score
-      yield result: sum(scores)
-  return result
-```
-
-**A collect that feeds back into its own flow**
-
-```
-costShares(orders):
-  costs, result <- loop order in orders:
-      cost = order.price * order.quantity
-      yield costs: cost
-      yield result: cost / total
-  total = sum(costs)
-  return result
-```
-
-**Several values carried to the second loop**
-
-```
-invoice(orders):
-  costs, result <- loop order in orders:
-      cost = order.price * order.quantity
-      yield costs: cost
-      yield result: { name: order.name, cost, share: cost / total }
-  total = sum(costs)
-  return result
-```
-
-**Carrying values across a flow inside a flow**
+**Carrying values across a flow inside a flow.** The inner loop adds to three things that belong to different places: `all` and `total` to the function body, `shares` to the row.
 
 ```
 gridShares(rows):
-  all, result <- loop row in rows:
+  all, total (sum), result <- loop row in rows:
       shares <- loop cell in row:
           size = Math.abs(cell)
           yield all: size
+          yield total: size
           yield shares: size / total
       yield result: shares
-  total = sum(all)
   return result
 ```
 
-The inner loop fills two lists that belong to different places: `all` to the function body, `shares` to the row.
-
-In all twelve, the front end has made no decision about how many `for` loops there will be, what is saved, or what waits. The last three do not even say that a second loop exists.
+In every example the front end has made no decision about how many `for` loops there will be, what is saved, or what waits. This one does not even say that a second pair of loops exists.
 
 ## What each side does
 
 ### The front end (knows about flows)
 
-- Works out which flows each wire is inside. This already exists (`analyze.ts`). It decides which block each definition is written in and which loop is inside which.
+- Works out which flows each wire is inside (`analyze.ts`). That decides which block each definition is written in and which loop is inside which.
 - Refuses programs that do not make sense: two unrelated flows combined, a flow closed in the wrong order, an output still inside a flow.
-- Writes each node as one piece: an op as a definition, an uncollect as a loop, a collect as a yield and a list.
+- Writes each node as one piece: an op as a definition, an uncollect as a loop, a collect as a fill and a yield, a sum as a fill that keeps a total. A join writes nothing of its own; it only decided where a yield goes.
 
-That is all. It should come to something like a hundred lines beyond the analysis that already exists.
-
-Later work on the visual language lands here too, and stays out of the back end: accepting time-travel programs (choosing the nesting), and new kinds of flow, each of which needs only a way to be written in the middle language.
+That is all. Later work on the visual language lands here too, and stays out of the back end: accepting time-travel programs (choosing the nesting), and new kinds of flow, each of which needs only a way to be written in the middle language.
 
 ### The back end (knows nothing about flows)
 
-Four steps. The first two are the hard ones, and both were written in the last two rounds; they would move here.
+Four steps.
 
-**Step 1. Give a loop that feeds itself a second loop.** When a yield needs a list that its own loop fills, one `for` cannot do it. The loop is split, and the first part saves what the second part needs. The result is still the intermediate language:
+**Step 1. Give a loop that needs its own result a second loop** (`src/store.ts`). When a yield needs a fill of its own loop, one `for` cannot do it. The loop is split, and the first part saves what the second part needs. The result is still the intermediate language:
 
 ```
 costShares(orders):
-  costs <- loop order in orders:
-      yield costs: order.price * order.quantity
-  total = sum(costs)
+  costs, total (sum) <- loop order in orders:
+      cost = order.price * order.quantity
+      yield costs: cost
+      yield total: cost
   result <- loop cost in costs:
       yield result: cost / total
   return result
 ```
 
+The second loop needs each `cost`. There was already a list of exactly that, so it is the one walked. With two values to carry, the first loop saves a small record per step:
+
 ```
 invoice(orders):
-  costs, saved <- loop order in orders:
+  total (sum), savedOrders <- loop order in orders:
       cost = order.price * order.quantity
-      yield costs: cost
-      yield saved: { order, cost }
-  total = sum(costs)
-  result <- loop { order, cost } in saved:
+      yield total: cost
+      yield savedOrders: { order, cost }
+  result <- loop { order, cost } in savedOrders:
       yield result: { name: order.name, cost, share: cost / total }
   return result
 ```
 
+And a loop inside the loop is treated the same way, one level down:
+
 ```
 gridShares(rows):
-  all, saved <- loop row in rows:
+  total (sum), saved <- loop row in rows:
       sizes <- loop cell in row:
           size = Math.abs(cell)
-          yield all: size
+          yield total: size
           yield sizes: size
       yield saved: sizes
-  total = sum(all)
   result <- loop sizes in saved:
       shares <- loop size in sizes:
           yield shares: size / total
@@ -274,7 +177,7 @@ gridShares(rows):
   return result
 ```
 
-Because the result is the same language with the same meaning, it can be checked the way it is checked today: run both forms through the interpreter and compare.
+Because the result is the same language with the same meaning, it is checked by running both forms through the interpreter and comparing.
 
 **Step 2. Decide when things run.** For each definition and each loop: in place, in an `if` with the loop that needs it, or in a `once` cell. See the next section.
 
@@ -284,7 +187,7 @@ Because the result is the same language with the same meaning, it can be checked
 
 ## When things run, and the trouble with `sum`
 
-The current rule sorts ops into costly (calls, loops) and cheap (everything else), and makes costly ones wait. That put an `if` around every `sum` that only a second loop needs:
+The rule sorts work into costly (calls, loops) and cheap (everything else), and makes costly work wait until something needs it. When `sum` was an ordinary call, that put an `if` around every total that only a second loop needed:
 
 ```js
 if (costs.length > 0) {
@@ -293,23 +196,42 @@ if (costs.length > 0) {
 }
 ```
 
-The `if` guards nothing. `sum(costs)` is free exactly when `costs` is empty, which is exactly when the `if` skips it.
+The `if` guards nothing. `sum(costs)` is free exactly when `costs` is empty, which is exactly when the `if` skips it. The trouble was never whether summing is costly. It is that summing is not costly in precisely the case the `if` exists for.
 
-The better rule is about *what the work walks*, not whether it is costly:
+The better rule is about *what the work walks*:
 
 > Work that walks a list costs nothing when that list is empty. So it never has to wait for a loop that takes the same steps as that list.
 
-With that one rule:
+Two things were done to get there.
 
-- the `if` around `sum(costs)` goes away;
-- the `once` cell in the grid example goes away, with no `if` in its place, because `all` has one entry per cell and the total is needed only if some cell exists;
-- a first loop no longer ends up inside its second loop's `if`;
-- `loadRates(region)` still waits, correctly: it costs the same whether or not there are orders.
+**A sum is a fill, not a call.** A running total kept by the loop that yields the values. It is then plainly "work that walks the list", because it *is* part of the walk: one addition per step, and none when there are no steps. No `if`, no `once` cell:
 
-The rule needs two things the back end would own:
+```js
+const costs = [];
+let total = 0;
+for (const order of orders) {
+  const cost = order.price * order.quantity;
+  costs.push(cost);
+  total += cost;
+}
+const result = [];
+for (const cost of costs) {
+  result.push(cost / total);
+}
+```
 
-- **Knowing what a piece of work walks.** A loop walks its list, plainly. `sum` today is an opaque call. See the first open question.
-- **Knowing when two loops take the same steps.** A second loop over saved values takes the same steps as the first, and the pair of loops over `saved` and `sizes` takes the same steps as the pair that filled `all`. The back end makes these lists itself in step 1, so it knows.
+In the grid example the total used to wait in a `once` cell, because it is needed only if some row has a cell and no one list says so. Now it is two lines inside the loops that were running anyway.
+
+This is a decision about how a sum is *compiled*, not about how it is *drawn*. In the diagram it is still a box with a list wired in. How it should look belongs with collects that keep only a final value, and those are really shorthand for state carried from one step to the next, which needs the thread mechanism that is not designed yet. The compiler assumes only that whatever the picture becomes, it will mean a running total. In the program encoding a sum is marked as a built-in op (`{ kind: 'sum' }`) so the front end can tell it from an opaque call; that marker is a stopgap for the same reason.
+
+**A loop does not wait for another loop with the same steps.** A second loop over what a first loop saved takes the same steps as the first. So the first is never put inside the second's `if`: with no entries it does nothing anyway. (It does go wherever the second one goes, if that one is itself waiting inside some other block.)
+
+`loadRates(region)` still waits, correctly: it costs the same whether or not there are orders.
+
+What the rule does not reach yet:
+
+- **Other work that walks a list.** A maximum, a count, a `join` are still opaque calls and still wait in an `if` that may guard nothing. Each could be another kind of fill, or all of them one general kind (a fold with a starting value and a step). That is best decided together with how they are drawn.
+- **Sets of loops with the same steps.** Two loops over one list are recognised, and a loop over a list another loop filled one entry per step. A pair of nested loops that takes the same steps as another pair is not.
 
 ## What is borrowed, and what is not
 
@@ -323,35 +245,70 @@ Turning a circular program into plain passes, with values stored between them, c
 
 So the wheel exists, but it is a specialist's wheel, and it is not built into any language we could simply lean on. What it gives us is the framing and the vocabulary, and some confidence that the approach is sound:
 
-- each collect of a flow is a value attached to that flow;
+- each fill of a loop is a value attached to that loop;
 - the dependencies between them sort them into visits;
 - what a later visit needs from an earlier one is stored per step.
 
-That is what `store.ts` and the loop scheduler already do, arrived at independently, for the simple case of lists. The attribute grammar work is about trees, which is the harder case.
+That is what `store.ts` and the loop scheduler do, arrived at independently, for the simple case of lists. The attribute grammar work is about trees, which is the harder case.
 
 **Not borrowed: ours to decide.** What shape the stored values take (a list of records walked by the second loop). That loops over one list share a `for`. The rule about work that walks a list. Names. None of the sources settles these.
 
-I have read the abstracts and summaries of these papers for this page, not the papers in full. Before step 1 is rebuilt on the intermediate language, the 2011 paper and Kastens' are worth reading properly, to see whether their way of choosing what to store is better than ours.
+I have read the abstracts and summaries of these papers for this page, not the papers in full. Step 1 was moved onto the intermediate language as it was, not rebuilt. The 2011 paper and Kastens' are still worth reading properly, to see whether their way of choosing what to store is better than ours.
 
-## How the code would change
+## How it was built
 
-Nothing has to be rewritten at once, and the tests can hold the whole move steady: the forty tests and the random sweep check the exact JavaScript and the exact number of times each node runs, so each step either leaves the output unchanged or is caught.
+In four steps, each held steady by the tests: they check the exact JavaScript and the exact number of times each node runs, so a step either leaves the output unchanged or is caught.
 
-1. **Add the intermediate language, its front end, and an interpreter for it.** Check that the new interpreter agrees with the existing one (which reads the diagram directly) on every example and every random program. Nothing else changes.
-2. **Move step 1** (the second loop) onto it. Same JavaScript out.
-3. **Move steps 2 to 4** onto it. Same JavaScript out. The old path is deleted.
-4. **Then change the rule** for when things run, to the one about walking a list. This is the first step that changes the output, and it removes most of the `if` blocks and the `once` cell from the examples.
+1. **The intermediate language, its front end, and its interpreter.** Checked against the interpreter that reads the diagram directly: same results, and the same steps asked of the same nodes, on every example and on thousands of random programs.
+2. **Step 1 of the back end** (the second loop) moved onto it.
+3. **Steps 2 to 4** moved onto it, and the old path deleted. After steps 2 and 3 every exact-output test and every example gave the same JavaScript as before, byte for byte, and a sweep of 20,000 random programs gave the same counts to within two programs in each column.
+4. **The rule changed**: sum as a running total, and loops with the same steps. This is the only step that changed the output. It removed the `if` blocks around totals, the `once` cell from the grid example, and the list of costs from the invoice example. It also has a cost, which is the first open question below.
+
+Two mistakes were caught by the random sweep during step 4, both in what the compiler *reports* rather than in the code it writes. A list and its running total, filled from one value, were each excusing the other ("that value is worked out anyway"). And "the same steps as that loop" was taken to be enough without checking that the other loop runs at all.
+
+## Smaller decisions
+
+- **One yield per fill, for now.** Two yields to one list would need an order between them, and a block has none.
+- **The data keeps the order things were written in.** It means nothing (rule 1), but the back end follows it where it is free to, so the JavaScript comes out in the order the program was built.
+- **Unused entries stay.** The front end writes every node, used or not. "Only if needed" makes them free, and dropping them is not its job.
+- **Two shapes for one language.** Nested blocks are the definition. The back end works on the same thing as a flat table, where each entry says which block it is in, because rewriting and asking questions are both easier there. `flatten` and `nest` go between them.
+- **Checks live in the front end.** A program that does not make sense is refused there, in terms of wires and flows. The intermediate language only refuses what is malformed as data (a yield to a list no loop declares).
 
 ## Open questions
 
-1. **How does the back end know `sum` walks its list?** Three options.
-   - Mark the call: "this call walks its first argument". Small, and honest about being a stopgap.
-   - Make summing a kind of collect, as [flows.md](../plans/flows.md) already suggests ("collecting only the final value reached, such as a sum"). Then it is `yield total (sum): cost`, it is part of the loop, and no call or list of costs exists at all. This is the real answer, and it is a change to the visual language, not just the compiler.
-   - Wait for folds with state, of which a sum is the simplest case.
-2. **Saved lists are needed whole.** By rule 3, a second loop that walks saved values needs all of them, even if it uses some only on some steps. Today the compiler reports these cases rather than getting them exactly right. Is "saved values may be worked out for steps that turn out not to use them" acceptable, given the first loop was working most of them out anyway?
-3. **Is a yield to an outer list the right way to write a join?** It is direct, and it means a join costs nothing: no flattening step to undo. The alternative, inner lists flattened afterwards, would reintroduce the bottleneck the visual language exists to avoid.
-4. **Should the checks live in the front end or on the intermediate language?** "No value waits on itself" could be checked on either side. The messages are better in the front end, where they can speak of wires and flows.
-5. **Does it leave room for what is coming?** A sketch, not part of the proposal: an option flow is a loop that takes at most one step, so it could be the same `loop` construct, printed as an `if`. Two aligned flows are one loop over two lists in step. State from the previous step is a definition that may refer to its own last value. Early termination is natural in a lazy language, since nothing past the stopping point is ever asked for; whether it prints as a clean `break` is the back end's problem. Each of these should be tried on paper before the language is fixed.
+1. **A total that may never be read now runs up front.** Take the sum of a list no loop made, needed only deep inside other loops:
+
+   ```js
+   let total = 0;
+   for (const weight of weights) {
+     total += weight;
+   }
+   for (const row of rows) {
+     for (const cell of row) { ... cell / total ... }
+   }
+   ```
+
+   If no row has a cell, nothing reads `total`, and the first loop ran for nothing. When `sum` was a call this was `const total = once(() => sum(weights))`, read as `total()`, which is exact. A loop cannot wait in a `once` cell yet, so the plainer code came at the price of the guarantee in this one case. The compiler reports it (`eager`), and in a sweep of 20,000 random programs the share it can vouch for as exact went from about 90% to about 86%. (Most of the reported ones do run exactly on the test inputs: the report is cautious.)
+
+   Three ways to go. Let a loop wait in a cell, which is exact and wordy:
+
+   ```js
+   const total = once(() => {
+     let total = 0;
+     for (const weight of weights) {
+       total += weight;
+     }
+     return total;
+   });
+   ```
+
+   Or decide that walking a list to add it up is cheap enough to do early, like arithmetic, which keeps the plain code and gives up the guarantee for sums. Or recognise more cases where the wait is not needed at all (the total above is needed exactly when some cell exists, and nothing cheaper says so). The first is the one the guarantee asks for, and it would also close the older gap for loops in general.
+
+2. **Saved lists are needed whole.** By rule 3, a second loop that walks saved values needs all of them, even if it uses some only on some steps. The compiler reports these cases (`compileDetails(program).eager`) rather than getting them exactly right. Is "saved values may be worked out for steps that turn out not to use them" acceptable, given the first loop was working most of them out anyway?
+3. **One `for`, several fills, not all wanted.** A `for` cannot skip one of its pushes. If a loop fills two lists and only one turns out to be needed, the other is filled for nothing. Also reported, not solved. Splitting the loop would fix it at the price of walking twice.
+4. **Is a yield to an outer list the right way to write a join?** It is direct, and it means a join costs nothing: no flattening step to undo. The alternative, inner lists flattened afterwards, would reintroduce the bottleneck the visual language exists to avoid.
+5. **Which other kinds of fill?** See "What the rule does not reach yet". A general fold would cover sum, count, maximum and the rest, and is also what state from the previous step will need.
+6. **Does it leave room for what is coming?** A sketch, not a plan: an option flow is a loop that takes at most one step, so it could be the same `loop`, printed as an `if`. Two aligned flows are one loop over two lists in step. State from the previous step is a fill whose current value can be read inside the loop (a running total is the simplest one, read only at the end). Early termination is natural in a lazy language, since nothing past the stopping point is ever asked for; whether it prints as a clean `break` is the back end's problem. Each of these should be tried on paper before the language grows.
 
 ## Sources
 

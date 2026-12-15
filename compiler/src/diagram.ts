@@ -79,6 +79,8 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
         return n.op.operator === '-' ? '−' : 'not';
       case 'call':
         return list(args) ? `${n.op.fn}(${list(args)})` : n.op.fn;
+      case 'sum':
+        return 'sum';
       case 'method':
         return `.${n.op.name}(${list(args.slice(1))})`;
       case 'field':

@@ -17,7 +17,7 @@ export function interpret(
   program: Program,
   inputs: Record<string, Json>,
   externs: Externs = {},
-  /** Told each time an op is worked out, and in which step of its flows: `step` is the position in each, outermost first. */
+  /** Told each time an op (other than a sum) is worked out, and in which step of its flows: `step` is the position in each, outermost first. */
   watch?: (node: string, step: string) => void,
 ): Record<string, any> {
   const a = analyze(program);
@@ -33,6 +33,8 @@ export function interpret(
       case 'const':
         return n.value;
       case 'op':
+        // a sum is not worked out at one step: it is gathered over the whole list
+        if (n.op.kind === 'sum') return value(n.args[0], elements).reduce((total: number, x: number) => total + x, 0);
         watch?.(n.id, a.stack(r).map((f) => positions.get(elements)?.get(f)).join(','));
         return apply(n.op, n.args.map((x) => value(x, elements)), externs);
       case 'uncollect':

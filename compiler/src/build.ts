@@ -10,7 +10,7 @@
 //
 // Sharing is by handle: use one handle twice and both uses are one wire.
 
-import type { BinaryOperator, Json, Node, NodeId, Op, Program, Ref, UnaryOperator } from './program.js';
+import type { BinaryOperator, Json, Node, NodeId, NodeOp, Program, Ref, UnaryOperator } from './program.js';
 
 export type Value = Ref & { readonly kind: 'value' };
 export type Flow = Ref & { readonly kind: 'flow' };
@@ -54,7 +54,7 @@ export class Builder {
     return this.value(id);
   }
 
-  op(op: Op, args: Arg[], opts: { name?: string } = {}): Value {
+  op(op: NodeOp, args: Arg[], opts: { name?: string } = {}): Value {
     const id = this.id('op');
     this.nodes.push({ id, kind: 'op', op, args: args.map((a) => this.arg(a)), ...opts });
     return this.value(id);
@@ -70,6 +70,10 @@ export class Builder {
   /** `fn(args)`: fn is a name or a dotted path, like `Math.max`. */
   call(fn: string, args: Arg[], opts?: { name?: string }): Value {
     return this.op({ kind: 'call', fn }, args, opts);
+  }
+  /** The total of a list of numbers. */
+  sum(list: Arg, opts?: { name?: string }): Value {
+    return this.op({ kind: 'sum' }, [list], opts);
   }
   /** `target.name(args)` */
   method(target: Arg, name: string, args: Arg[] = [], opts?: { name?: string }): Value {
