@@ -52,6 +52,9 @@ type Def = ItemOf<'def'>;
 /** A definition that does some work: an op, not a constant. */
 const isOp = (n: Item): n is Def => n.kind === 'def' && n.op.kind !== 'const';
 
+/** Work that someone could tell was done: a call, other than a `Math.` one. Arithmetic, field reads and building lists or records are not. */
+const isCostly = (n: Def) => n.op.kind === 'method' || (n.op.kind === 'call' && !n.op.fn.startsWith('Math.'));
+
 /** What a block (a loop body, or the function body) has been asked to produce. */
 interface Wanted {
   /** Values to hand back: the function's results. Only at the top. */
@@ -270,7 +273,9 @@ class Compiler {
       if (p) pinned.add(p.key);
     };
     for (const u of units.values()) {
-      if (u.kind !== 'target') u.uses.forEach(count);
+      // what a value written out at each use reads must have a name wherever those uses are
+      if (u.kind === 'def' && this.inPlace(u.item.id)) u.uses.forEach(pin);
+      else if (u.kind !== 'target') u.uses.forEach(count);
       u.usesInside.forEach(pin);
     }
     for (const l of new Set(loops.values())) count(l.source);
@@ -282,6 +287,7 @@ class Compiler {
     const value = (v: Val): js.Expr => {
       if ('lit' in v) return js.lit(v.lit);
       const n = t.item(v.ref);
+      if (n.kind === 'def' && this.inPlace(n.id)) return this.expression(n, value); // only reads what is remembered already: no cell of its own
       if (this.isLazy(n.id)) return { t: 'call', callee: js.id(this.nameOf(n)), args: [] }; // a `once` cell: ask it
       if (n.kind === 'fill' && this.celled(n.site[n.outside])) return this.askCell(n); // filled by a loop that waits in a cell
       const p = producer(v);
@@ -315,7 +321,7 @@ class Compiler {
         const k = u.item as Fill;
         if (k.how === 'sum') into.push({ t: 'add', name: this.nameOf(k), value: value(k.value) });
         else into.push({ t: 'expr', expr: { t: 'call', callee: { t: 'member', object: js.id(this.nameOf(k)), name: 'push' }, args: [value(k.value)] } });
-      } else if (!inline(u)) {
+      } else if (!inline(u) && !this.inPlace(u.item.id)) {
         const init = this.expression(u.item as Def, value);
         // a `once` cell: the value is worked out the first time something asks for it
         into.push({ t: 'const', name: this.nameOf(u.item), init: this.isLazy(u.item.id) ? { t: 'call', callee: js.id(this.once()), args: [{ t: 'arrow', body: init }] } : init });
@@ -701,7 +707,7 @@ class Compiler {
     const n = this.t.item(id);
     let waits = false;
     if (isOp(n) && this.need(id) !== 'always') {
-      const costly = n.op.kind === 'method' || (n.op.kind === 'call' && !n.op.fn.startsWith('Math.'));
+      const costly = isCostly(n);
       const waiting = (v: Val) => {
         if (!('ref' in v)) return false;
         const m = this.t.item(v.ref);
@@ -717,6 +723,19 @@ class Compiler {
   /** Whether a definition is written as a `once` cell. */
   private isLazy(id: Id): boolean {
     return this.planned && isOp(this.t.item(id)) && this.need(id) === 'lazy' && this.mustWait(id);
+  }
+
+  /**
+   * Whether a waiting definition is written out at each use instead of in a
+   * cell of its own: `shares().length`, not `once(() => shares().length)`.
+   * It does no costly work itself. It waits only because it reads something
+   * that waits, and that something already remembers its value, so a second
+   * cell would remember nothing new. A value the program named keeps its
+   * cell, and with it the name.
+   */
+  private inPlace(id: Id): boolean {
+    const n = this.t.item(id);
+    return this.isLazy(id) && isOp(n) && !n.name && !isCostly(n);
   }
 
   /**

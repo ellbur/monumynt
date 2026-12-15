@@ -585,11 +585,10 @@ function pair(rows, weights) {
     }
     return { scaled, total };
   });
-  const length = once(() => fromWeights().scaled.length);
   const result = [];
   for (const row of rows) {
     for (const cell of row) {
-      result.push(cell * length() / fromWeights().total);
+      result.push(cell * fromWeights().scaled.length / fromWeights().total);
     }
   }
   return result;
@@ -599,6 +598,61 @@ function pair(rows, weights) {
     { scale: (w: number) => w * 10 },
   );
   assert.deepEqual(compileDetails(program).eager, []);
+});
+
+test('a cheap value that only reads a cell gets no cell of its own, unless the program named it', () => {
+  const build = (name?: string) => {
+    const b = new Builder('spread');
+    const row = b.uncollect(b.input('rows'));
+    const cell = b.uncollect(row.el, { name: 'cell' });
+    const weight = b.uncollect(b.input('weights'));
+    const total = b.sum(b.collect(weight.flow, b.call('weigh', [weight.el])), { name: 'total' });
+    const half = b.binary('/', total, 2, name ? { name } : {});
+    return b.finish({ result: b.collect(b.join(row.flow, cell.flow), b.binary('-', cell.el, half)) });
+  };
+  const cellOfTotal = `
+  const total = once(() => {
+    let total = 0;
+    for (const weight of weights) {
+      total += weigh(weight);
+    }
+    return total;
+  });`;
+  const inputs = { rows: [[3], [6]], weights: [1, 2] };
+  // the total is already remembered: halving it again at each use costs nothing anyone can see
+  expect(
+    build(),
+    `${ONCE}
+function spread(rows, weights) {${cellOfTotal}
+  const result = [];
+  for (const row of rows) {
+    for (const cell of row) {
+      result.push(cell - total() / 2);
+    }
+  }
+  return result;
+}
+`,
+    inputs,
+    { weigh: (w: number) => w * 2 },
+  );
+  expect(
+    build('half'),
+    `${ONCE}
+function spread(rows, weights) {${cellOfTotal}
+  const half = once(() => total() / 2);
+  const result = [];
+  for (const row of rows) {
+    for (const cell of row) {
+      result.push(cell - half());
+    }
+  }
+  return result;
+}
+`,
+    inputs,
+    { weigh: (w: number) => w * 2 },
+  );
 });
 
 test('a loop needed only by loops that take its own steps does not wait, however many they are', () => {

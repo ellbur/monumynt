@@ -265,12 +265,13 @@ The cell is kept as tidy as the `if` block is, by the same rules:
 - **What only the waiting loop needs waits inside the cell with it**: a call that fetches its list, another loop whose list only it reads, and an `if (list.length > 0)` for a call it needs on each step.
 - **One loop, one cell.** A loop that hands back two things (a list and its total, say) is one cell returning both, read as `fromWeights().total`.
 - **Only when no `if` will do.** A loop needed by one loop one level down still goes in that loop's `if` block.
+- **No cell for a value that only reads a cell.** A cheap value worked out from a waiting one is written out at each use: `shares().length`, not `once(() => shares().length)`. The costly part is already remembered. (A value the program named keeps its cell, to keep the name.)
 
 Two questions are kept apart to make this work. *When* a value is needed decides whether it waits and how. *Where* it must be written is the narrowest block holding every place that needs it, so a waiting value that reads a list sitting inside an `if` block is written in that block too, next to the list.
 
 **What is not handled yet.** Two cases, both about one `for` doing more than was asked. A first loop that saves values for a second loop works all of them out, even if the second loop uses some only on some steps, or may not run. And one `for` that fills two lists wanted for different reasons fills both when either is asked for. The compiler knows when it has done this and says so: `compileDetails(program).eager` lists the nodes. It is empty for every example here, and for about 97 in 100 random programs.
 
-**An `if` instead of a cell, more often?** A cell is always right but wordy. An `if` is plain but only right when the code can tell in advance, cheaply, whether anything will ask. There are more such cases than the one handled now (for the budgets: `if (months.some((month) => month.length > 0))`), and each has a price. They are laid out, undecided, as the first open question in [intermediate-language.md](intermediate-language.md).
+**An `if` instead of a cell, more often? No.** A cell is always right but wordy; an `if` is plain but only right when the code can tell in advance, cheaply, whether anything will ask. More such cases could be found (for the budgets: `if (months.some((month) => month.length > 0))`), and it was decided not to chase them: a total like this usually feeds a result that waits in a cell itself, so the `if` would rarely make the code plainer. The reasoning is the first entry under open questions in [intermediate-language.md](intermediate-language.md).
 
 ## Choices worth a second look
 

@@ -274,6 +274,7 @@ The rules that keep it tidy are the ones the `if` block already had, applied to 
 - **One loop, one cell.** A loop that hands back a list and its total is one cell that returns both (`fromWeights().total`).
 - **Only when no `if` will do.** A loop needed by one loop one level down still goes in that loop's `if` block, as before.
 - **A loop needed only by loops that take its own steps does not wait at all**, however many of them there are. The total of `weights`, read by two loops over `weights`, is a plain loop in front of them.
+- **No cell for a value that only reads a cell.** A cheap value worked out from a waiting one (`shares().length`, `total() / 2`) is written out at each use. The costly part is already remembered, so a second cell would remember nothing new. A value the program named keeps a cell, and with it the name (`const half = once(() => total() / 2)`).
 
 Behind this are two questions the back end now keeps apart. *When* is a value needed: on every step, when one loop takes a step, or under a condition only its users know. That decides whether it waits, and how. *Where* must it be written: in the narrowest block that holds every place that needs it. That is what lets a waiting value read a list that itself sits inside an `if` block: the cell is written in that block, next to the list. Reasons nest for this purpose: a step of a loop only happens where the loop is written, so anything needed "when the inner loop takes a step" is also inside whatever block the inner loop is in.
 
@@ -323,42 +324,16 @@ Two more were caught during step 5. A first loop was saving values whose only re
 
 ## Open questions
 
-1. **When can an `if` stand in for a `once` cell?** A cell is always right, and it is the wordy form: a helper, a wrapper, and `total()` at every use. An `if` is the plain form, and it is only right when the code can find out, cheaply and in advance, whether anything is going to ask. Today it can in one case: one loop, in the same block, taking a step. (Raised 2026-12-15 with the decision to let loops wait in cells: "in some cases ... it may be possible to replace the once cell with an if, although that won't always be possible". Not decided; the candidates are here so they can be chosen between.)
+1. **Should an `if` stand in for a `once` cell more often? Decided 2026-12-15: no.** A cell is always right, and it is the wordy form: a helper, a wrapper, and `total()` at every use. An `if` is the plain form, and it is only right when the code can find out, cheaply and in advance, whether anything is going to ask. Today it can in one case (one loop, in the same block, taking a step), and that is where it stays.
 
-   Take the budget example. The total is needed exactly when some month has an expense. Three ways an `if` could say more than it does now:
+   Two ways to widen it were on the table, both exact, and neither is being built:
 
-   - **Ask the whole nest.** "Does any month have an expense" can be asked directly, and it stops at the first month that has one:
+   - **Ask the whole nest.** In the budget example the total is needed exactly when some month has an expense, and that can be asked directly: `if (months.some((month) => month.length > 0))`. It only works when each inner list is cheap to reach from the outer entry, and it costs a second look at `months` and a callback in the output.
+   - **Ask several lists.** A value two unrelated loops need could wait in `if (orders.length > 0 || refunds.length > 0)` around both loops. It gets heavy past two or three lists.
 
-     ```js
-     let total = 0;
-     if (months.some((month) => month.length > 0)) {
-       for (const budget of budgets) {
-         total += budget;
-       }
-     }
-     ```
+   Why not: it would buy little. A total like this usually feeds a result that is itself only wanted now and then, so the loops around it end up in a cell anyway, and with cells already in sight one more is no loss of readability. The cases an `if` could rescue are the few where the total's cell stands alone. And once flows can skip steps (case and option flows), whether anything asks will depend on the data in each step, which no test in advance can know. The cell is the form that keeps working.
 
-     Exact, and no `total()` anywhere. It works when each inner list is cheap to reach from the outer entry (the entry itself, or a field of it). It does not work when the inner list comes from a call or from another loop: asking in advance would do that work twice. The price is a second look at `months`, and a callback in the output, which the compiler has so far avoided.
-
-   - **Ask several lists.** A value two unrelated loops need (the table of rates in the "two loops need" example) is needed exactly when either list has an entry:
-
-     ```js
-     const charges = [];
-     const credits = [];
-     if (orders.length > 0 || refunds.length > 0) {
-       const rates = loadRates(region);
-       for (const order of orders) { ... }
-       for (const refund of refunds) { ... }
-     }
-     ```
-
-     Exact. It pulls both loops into one block and gets heavy past two or three lists. When the loops take the same steps it is one test, `if (xs.length > 0)`, around both.
-
-   - **Settle for close.** `if (months.length > 0)` is right except when every month is empty. That gives up the guarantee, so it is not on the table unless the work is the kind nobody can observe, which is the next point.
-
-   And one way that needs no `if` at all: **decide a loop of cheap steps is itself cheap.** Adding up numbers makes no calls. By the rule that lets arithmetic run early ("nobody can tell whether it ran"), nobody can tell here either, except by the time it takes. Loops are treated as costly because that time has no bound. This was the alternative to cells, and cells were chosen; it is noted because it is the same question as "settle for close".
-
-   Where no `if` can do it: when whether anything asks depends on values only known along the way. An inner list fetched per step is one case. The larger one is still to come: once a flow can skip steps (case and option flows), "needed" will depend on the data in each step, and finding out in advance means running the loop twice. So the cell stays as the form that is always available, and the question is only how many cases are worth lifting out of it.
+   What was checked while deciding: an inner `once` *is* dropped when the outer cell running makes it certain to be needed (it is then written plainly inside the outer cell; see "A loop that waits"). In the budget shape it is not certain: if the shares are asked for and no month has an expense, the loops run, find nothing, and nobody reads the total. So both cells stay there. Dropping the inner one would mean settling for "right unless every list is empty", which gives up the guarantee and was not chosen.
 
 2. **Saved lists are needed whole.** By rule 3, a second loop that walks saved values needs all of them, even if it uses some only on some steps. The compiler reports these cases (`compileDetails(program).eager`) rather than getting them exactly right. Is "saved values may be worked out for steps that turn out not to use them" acceptable, given the first loop was working most of them out anyway?
 3. **One `for`, several fills, not all wanted.** A `for` cannot skip one of its pushes. If a loop fills two lists and only one turns out to be needed, the other is filled for nothing. Also reported, not solved. Splitting the loop would fix it at the price of walking twice.
