@@ -2,7 +2,7 @@
 // The printer adds brackets only where precedence needs them, so
 // `(a + b) * c` and `a + b * c` both come out as a person would write them.
 
-import type { BinaryOperator, Json, UnaryOperator } from './ops.js';
+import type { BinaryOperator, Json, Op, UnaryOperator } from './ops.js';
 
 export type Expr =
   | { t: 'id'; name: string }
@@ -19,6 +19,9 @@ export type Expr =
 
 export type Stmt =
   | { t: 'const'; name: string; init: Expr }
+  | { t: 'let'; name: string; init: Expr }
+  /** `name += value` */
+  | { t: 'add'; name: string; value: Expr }
   /** `binding` is a name, or a pattern such as `{ order, cost }`. */
   | { t: 'forOf'; binding: string; iterable: Expr; body: Stmt[] }
   | { t: 'if'; test: Expr; body: Stmt[] }
@@ -33,6 +36,28 @@ export const path = (dotted: string): Expr => {
   const [first, ...rest] = dotted.split('.');
   return rest.reduce<Expr>((object, name) => ({ t: 'member', object, name }), id(first));
 };
+
+/** The JavaScript an op stands for, given its arguments. */
+export function op(o: Op, args: Expr[]): Expr {
+  switch (o.kind) {
+    case 'binary':
+      return { t: 'binary', op: o.operator, left: args[0], right: args[1] };
+    case 'unary':
+      return { t: 'unary', op: o.operator, arg: args[0] };
+    case 'call':
+      return { t: 'call', callee: path(o.fn), args };
+    case 'method':
+      return { t: 'call', callee: { t: 'member', object: args[0], name: o.name }, args: args.slice(1) };
+    case 'field':
+      return { t: 'member', object: args[0], name: o.name };
+    case 'index':
+      return { t: 'index', object: args[0], index: args[1] };
+    case 'array':
+      return { t: 'array', items: args };
+    case 'object':
+      return { t: 'object', props: o.keys.map((k, i) => [k, args[i]] as [string, Expr]) };
+  }
+}
 
 // Precedence: higher binds tighter.
 const BINARY: Record<BinaryOperator, number> = {
@@ -139,6 +164,12 @@ function statement(s: Stmt, indent: string, out: string[]) {
   switch (s.t) {
     case 'const':
       out.push(`${indent}const ${s.name} = ${expr(s.init)};`);
+      break;
+    case 'let':
+      out.push(`${indent}let ${s.name} = ${expr(s.init)};`);
+      break;
+    case 'add':
+      out.push(`${indent}${s.name} += ${expr(s.value)};`);
       break;
     case 'expr':
       out.push(`${indent}${expr(s.expr)};`);

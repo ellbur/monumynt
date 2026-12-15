@@ -1,15 +1,23 @@
-// When a flow has to be walked twice, the second pass reads what the first
-// one saved instead of working it out again.
+// Step 1 of the back end: a loop that needs its own result gets a second
+// loop, and the second loop reads what the first one saved instead of
+// working it out again. Intermediate language in, intermediate language out.
 //
-// The problem. Take "each order's share of the total cost". The total needs
-// every cost, so the loop over orders must finish before any share can be
-// worked out, and a second loop does the shares. That second loop needs each
-// order's cost again. The diagram has ONE cost node per order: it is
-// dataflow, so the value exists once and is used twice. Working it out a
-// second time is not what the diagram says.
+// The problem. Take "each order's share of the total cost":
 //
-// What this does. It rewrites the program so the second pass is a flow of
-// its own, opened from a list the first pass filled:
+//   costs, result <- loop order in orders:
+//       cost = order.price * order.quantity
+//       yield costs: cost
+//       yield result: cost / total
+//   total = sum(costs)
+//
+// The total needs every cost, so the loop must finish before any share can
+// be worked out, and a second loop does the shares. That second loop needs
+// each order's cost again. There is ONE definition of `cost` per order, and
+// rule 2 says it is worked out once. Working it out a second time is not
+// what the program says.
+//
+// What this does. It rewrites the function so the second pass is a loop of
+// its own, over a list the first pass filled:
 //
 //   - The first pass saves, once per step, the values the second pass needs
 //     and that it worked out anyway. One value: a plain list of it. Several:
@@ -17,273 +25,254 @@
 //   - The second pass walks that list. "Run the loop again and see the
 //     values from last time" is exactly a loop over what was saved, in the
 //     same order.
-//   - A flow inside the flow is treated the same way, one level down: its
+//   - A loop inside the loop is treated the same way, one level down: its
 //     saved list is one of the values the outer step saves.
 //   - Nothing is saved for its own sake. A value only the second pass needs
 //     is worked out there, from saved values. If all it needs is the element,
 //     the original list is simply walked again: that list is the storage.
-//   - If the program already collects exactly the value to be saved, that
-//     list is used and no new one is made.
+//   - If the function already has a list of exactly the value to be saved,
+//     that list is used and no new one is made.
 //
-// The result is an ordinary program in which no collect feeds back into its
-// own flow, so when compile.ts writes the code every flow is one loop.
-// (compile.ts finds the flows that need this, one at a time, outermost
-// first, and calls `replay` for each until none is left.)
-// Two flows that came from one this way are *aligned*: the same steps in the
-// same order. Here that is true by construction and nothing checks it.
+// The result means the same, and in it no loop needs its own result, so
+// when compile.ts writes the code every loop is one `for`. (compile.ts finds
+// the loops that need this, one at a time, outermost first, and calls
+// `replay` for each until none is left.) Two loops that came from one this
+// way take the same steps in the same order. Here that is true by
+// construction and nothing checks it.
 
-import type { Analysis, FlowId } from './analyze.js';
-import { inputRefs, refKey, type Node, type NodeId, type NodeOf, type Program, type Ref } from './program.js';
+import { needs, sameVal, type Flat, type Id, type Item, type ItemOf, type Path, type Table, type Val } from './il.js';
 
-type Collect = NodeOf<'collect'>;
+type Fill = ItemOf<'fill'>;
 
-/** One flow in one loop body whose collects cannot all share a loop. */
+/** One loop in one block whose fills cannot all share a `for`. */
 export interface Split {
-  /** How many flows the body is inside; the flow sits at this index of its values' stacks. */
+  /** How many loops the block is inside. */
   depth: number;
-  flow: FlowId;
-  /** Collects that go in the first loop. */
-  early: Collect[];
-  /** Collects that have to wait for a finished list from the first loop. */
-  late: Collect[];
+  loop: Id;
+  /** Fills that go in the first pass. */
+  early: Fill[];
+  /** Fills that have to wait for a finished list from the first pass. */
+  late: Fill[];
 }
 
-/** What the compiler remembers about the nodes it made. */
+/** What the back end remembers about the things it made. */
 export interface Made {
-  /** A made node that stands for an original one, and takes its variable name. */
-  aliasOf: Map<NodeId, NodeId>;
-  /** An uncollect over a list of one saved value per step, and the node that value came from. */
-  elementIs: Map<NodeId, NodeId>;
-  /** Uncollects that walk values a first loop saved (rather than a list the program asked to walk). */
-  reads: Set<NodeId>;
+  /** A made thing that stands for an original one, and takes its variable name. */
+  aliasOf: Map<Id, Id>;
+  /** A loop over a list of one saved value per step, and the definition that value came from. */
+  elementIs: Map<Id, Id>;
+  /** Loops that walk values a first pass saved (rather than a list the program asked to walk). */
+  reads: Set<Id>;
   /** Lists introduced to carry values from one pass to the next. */
-  saved: Set<NodeId>;
-  /** Per uncollect that walks saved records: the field reads that unpack a record. */
-  fields: Map<NodeId, Array<{ key: string; node: NodeId; at: number }>>;
+  saved: Set<Id>;
+  /** Per loop that walks saved records: the field reads that unpack a record. */
+  fields: Map<Id, Array<{ key: string; def: Id; at: number }>>;
   /** The same, from the field read's side. */
-  fieldOf: Map<NodeId, { uncollect: NodeId; key: string; at: number }>;
+  fieldOf: Map<Id, { loop: Id; key: string; at: number }>;
   count: number;
 }
 
 export const nothingMade = (): Made => ({ aliasOf: new Map(), elementIs: new Map(), reads: new Set(), saved: new Set(), fields: new Map(), fieldOf: new Map(), count: 0 });
 
-/** How the second pass walks a flow: over the original list again, or over what the first pass saved. */
-type Shape = { kind: 'again' } | { kind: 'saved'; list: Ref; values: Ref[] };
+/** How the second pass walks a loop: over the original list again, or over what the first pass saved. */
+type Shape = { kind: 'again' } | { kind: 'saved'; list: Id; values: Id[] };
 
 /**
- * Rewrites the program so the late collects of `split` read a flow of their
- * own. `nameOf` gives the variable name a node will have: saved records use
- * it for their keys, so `{ order, cost }` can be written and read back as is.
+ * Rewrites the function so the late fills of `split` are filled by a loop
+ * of their own. `nameOf` gives the variable name a thing will have: saved
+ * records use it for their keys, so `{ order, cost }` can be written and
+ * read back as is.
  */
-export function replay(a: Analysis, split: Split, made: Made, nameOf: (n: Node, find: (id: NodeId) => Node) => string): Program {
+export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, find: (id: Id) => Item) => string): Flat {
   const d = split.depth;
-  const inside = (r: Ref) => a.stack(r).length > d;
-  const flowStack = (h: FlowId) => a.flowWire({ node: h, port: 'flow' }).stack;
-  /** The flow just outside `h`, unless that is outside this loop. */
-  const parentOf = (h: FlowId) => (flowStack(h).length - 1 > d ? flowStack(h)[flowStack(h).length - 2] : undefined);
-  /** The flows a collect walks from this body's loop inward (`below`: leaving out the loop itself). */
-  const walked = (k: Collect, below: boolean) => {
-    const wire = a.flowWire(k.flow);
-    return wire.stack.slice(Math.max(wire.outside, below ? d + 1 : d));
-  };
+  const inside = (v: Val) => t.depth(v) > d;
+  /** The body of a loop, as a path. */
+  const bodyOf = (h: Id): Path => [...t.loop(h).in, h];
+  /** The loop just outside `h`, unless that is outside this block. */
+  const parentOf = (h: Id) => (t.loop(h).in.length > d ? t.loop(h).in[t.loop(h).in.length - 1] : undefined);
+  /** The loops that fill `k`, from this block's loop inward (`below`: leaving out the loop itself). */
+  const walked = (k: Fill, below: boolean) => k.site.slice(Math.max(k.outside, below ? d + 1 : d));
 
-  const added: Node[] = [];
-  const addedById = new Map<NodeId, Node>();
-  const add = <N extends Node>(n: N): N => (added.push(n), addedById.set(n.id, n), n);
+  const added: Item[] = [];
+  const addedById = new Map<Id, Item>();
+  const add = <I extends Item>(item: I): I => (added.push(item), addedById.set(item.id, item), item);
   const newId = (kind: string) => `${kind}#${++made.count}`;
-  const find = (id: NodeId) => addedById.get(id) ?? a.node(id);
-  const nodeOf = (r: Ref) => find(r.node);
-  const name = (r: Ref) => nameOf(nodeOf(r), find);
+  const find = (id: Id) => addedById.get(id) ?? t.item(id);
+  const name = (id: Id) => nameOf(find(id), find);
 
   // 1. What the first pass works out anyway.
-  const earlyValues = new Set<string>();
-  const earlyFlows = new Set<FlowId>([split.flow]);
-  const markEarly = (r: Ref) => {
-    if (!inside(r) || earlyValues.has(refKey(r))) return;
-    earlyValues.add(refKey(r));
-    const n = a.node(r.node);
-    if (n.kind === 'op') n.args.forEach(markEarly);
-    else if (n.kind === 'collect') markEarlyCollect(n);
+  const earlyValues = new Set<Id>();
+  const earlyLoops = new Set<Id>([split.loop]);
+  const markEarly = (v: Val) => {
+    if ('lit' in v || !inside(v) || earlyValues.has(v.ref)) return;
+    earlyValues.add(v.ref);
+    const n = t.item(v.ref);
+    if (n.kind === 'def') n.args.forEach(markEarly);
+    else if (n.kind === 'fill') markEarlyFill(n);
   };
-  const markEarlyCollect = (k: Collect) => {
+  const markEarlyFill = (k: Fill) => {
     for (const h of walked(k, false)) {
-      earlyFlows.add(h);
-      markEarly(a.uncollect(h).source);
+      earlyLoops.add(h);
+      markEarly(t.loop(h).over);
     }
     markEarly(k.value);
   };
-  split.early.forEach(markEarlyCollect);
-  const isEarly = (r: Ref) => {
-    const n = a.node(r.node);
-    return n.kind === 'uncollect' ? earlyFlows.has(n.id) : earlyValues.has(refKey(r));
-  };
+  split.early.forEach(markEarlyFill);
+  const isEarly = (id: Id) => (t.item(id).kind === 'loop' ? earlyLoops.has(id) : earlyValues.has(id));
 
-  // 2. What the second pass needs of it. Walking back from the late collects:
+  // 2. What the second pass needs of it. Walking back from the late fills:
   //    a value the first pass has is saved, at the level of its innermost
-  //    flow; anything else will be worked out in the second pass, so its own
+  //    loop; anything else will be worked out in the second pass, so its own
   //    inputs are needed in turn.
-  const savedAt = new Map<FlowId, Ref[]>();
-  const lateFlows = new Set<FlowId>([split.flow]);
-  const save = (h: FlowId, r: Ref) => {
+  const savedAt = new Map<Id, Id[]>();
+  const lateLoops = new Set<Id>([split.loop]);
+  const save = (h: Id, id: Id) => {
     const list = savedAt.get(h) ?? [];
     savedAt.set(h, list);
-    if (!list.some((x) => refKey(x) === refKey(r))) list.push(r);
+    if (!list.includes(id)) list.push(id);
   };
-  const seen = new Set<string>();
-  const need = (r: Ref) => {
-    if (!inside(r) || seen.has(refKey(r))) return;
-    seen.add(refKey(r));
-    const stack = a.stack(r);
-    if (isEarly(r)) return save(stack[stack.length - 1], r);
-    const n = a.node(r.node);
-    if (n.kind === 'op') n.args.forEach(need);
-    else if (n.kind === 'collect') needCollect(n);
-    // otherwise the element of a flow only the second pass walks
+  const seen = new Set<Id>();
+  const need = (v: Val) => {
+    if ('lit' in v || !inside(v) || seen.has(v.ref)) return;
+    seen.add(v.ref);
+    const path = t.path(v);
+    if (isEarly(v.ref)) return save(path[path.length - 1], v.ref);
+    const n = t.item(v.ref);
+    if (n.kind === 'def') n.args.forEach(need);
+    else if (n.kind === 'fill') needFill(n);
+    // otherwise the entry of a loop only the second pass walks
   };
-  const needCollect = (k: Collect) => {
+  const needFill = (k: Fill) => {
     need(k.value);
-    for (const h of walked(k, true)) lateFlows.add(h);
+    for (const h of walked(k, true)) lateLoops.add(h);
   };
-  split.late.forEach(needCollect);
+  split.late.forEach(needFill);
 
-  // 3. Decide, flow by flow, how the second pass walks it. A flow is taken
+  // 3. Decide, loop by loop, how the second pass walks it. A loop is taken
   //    only after everything downstream of it and everything inside it, so
   //    by then all that will ever be saved at its level is known: deciding a
-  //    flow only ever adds needs upstream of it, or to the flow around it.
-  const order = dependencyOrder(a.program);
-  const shapes = new Map<FlowId, Shape>();
-  const savedIn = new Map<string, FlowId>();
-  const flows = a.program.nodes.filter((n) => n.kind === 'uncollect').sort((x, y) => order.get(y.id)! - order.get(x.id)!);
-  for (const u of flows) {
+  //    loop only ever adds needs upstream of it, or to the loop around it.
+  const order = dependencyOrder(t.fn);
+  const shapes = new Map<Id, Shape>();
+  const savedIn = new Map<Id, Id>();
+  const loops = t.fn.items.filter((n) => n.kind === 'loop').sort((x, y) => order.get(y.id)! - order.get(x.id)!);
+  for (const u of loops) {
     const h = u.id;
-    if (!lateFlows.has(h)) continue;
+    if (!lateLoops.has(h)) continue;
     const values = savedAt.get(h) ?? [];
-    // Nothing saved but (at most) the element: walk the original list again.
-    if (!earlyFlows.has(h) || values.every((v) => v.node === h)) {
+    // Nothing saved but (at most) the entry: walk the original list again.
+    if (!earlyLoops.has(h) || values.every((v) => v === h)) {
       shapes.set(h, { kind: 'again' });
-      need(u.source);
+      need(u.over);
       continue;
     }
     const list = savedList(h, values);
     shapes.set(h, { kind: 'saved', list, values });
-    for (const v of values) savedIn.set(refKey(v), h);
+    for (const v of values) savedIn.set(v, h);
     const p = parentOf(h);
     if (p) save(p, list); // the inner list is one more value of the outer step
   }
 
-  /** The list the first pass fills for flow `h`: an existing collect of exactly this, or a new one. */
-  function savedList(h: FlowId, values: Ref[]): Ref {
-    const flow = { node: h, port: 'flow' };
+  /** The list the first pass fills for loop `h`: an existing list of exactly this, or a new one. */
+  function savedList(h: Id, values: Id[]): Id {
+    const site = bodyOf(h);
     if (values.length === 1) {
-      const has = a.program.nodes.find((n) => n.kind === 'collect' && refKey(n.flow) === refKey(flow) && refKey(n.value) === refKey(values[0]));
-      if (has) return { node: has.id, port: 'out' };
+      const has = t.fn.items.find((n) => n.kind === 'fill' && n.how === 'list' && n.outside === site.length - 1 && n.site.join(' ') === site.join(' ') && sameVal(n.value, { ref: values[0] }));
+      if (has) return has.id;
     }
     let value = values[0];
-    if (values.length > 1) {
-      const record = add({ id: newId('op'), kind: 'op', op: { kind: 'object', keys: values.map(name) }, args: values });
-      value = { node: record.id, port: 'out' };
-    }
-    const list = add({ id: newId('saved'), kind: 'collect', how: 'list', flow, value });
+    if (values.length > 1) value = add({ kind: 'def', id: newId('op'), op: { kind: 'object', keys: values.map(name) }, args: values.map((ref) => ({ ref })), in: site }).id;
+    const list = add({ kind: 'fill', id: newId('saved'), how: 'list', site, outside: site.length - 1, value: { ref: value } });
     made.saved.add(list.id);
-    return { node: list.id, port: 'out' };
+    return list.id;
   }
 
-  // 4. Build the second pass: a copy of what it needs, on flows of its own.
-  const lateFlowId = new Map<FlowId, NodeId>();
-  const lateFlow = (h: FlowId): NodeId => {
-    const had = lateFlowId.get(h);
+  // 4. Build the second pass: a copy of what it needs, in loops of its own.
+  const lateLoopId = new Map<Id, Id>();
+  const lateLoop = (h: Id): Id => {
+    const had = lateLoopId.get(h);
     if (had) return had;
-    const u = a.uncollect(h), shape = shapes.get(h)!, p = parentOf(h);
+    const u = t.loop(h), shape = shapes.get(h)!, p = parentOf(h);
     const id = newId('uncollect');
-    lateFlowId.set(h, id);
-    const within = p ? { node: lateFlow(p), port: 'flow' } : shape.kind === 'again' ? u.within : undefined;
-    const source = shape.kind === 'again' ? late(u.source) : p ? late(shape.list) : shape.list;
-    add({ id, kind: 'uncollect', flow: u.flow, source, ...(within ? { within } : {}) });
+    lateLoopId.set(h, id);
+    const within = latePath(u.in);
+    const over = shape.kind === 'again' ? late(u.over) : p ? late({ ref: shape.list }) : { ref: shape.list };
+    add({ kind: 'loop', id, over, in: within });
     if (shape.kind === 'saved' || made.reads.has(h)) made.reads.add(id);
-    if (shape.kind === 'again') made.aliasOf.set(id, h); // the same element, under the same name
-    else if (shape.values.length === 1) made.elementIs.set(id, shape.values[0].node); // one saved value per step: the element *is* that value
+    if (shape.kind === 'again') made.aliasOf.set(id, h); // the same entry, under the same name
+    else if (shape.values.length === 1) made.elementIs.set(id, shape.values[0]); // one saved value per step: the entry *is* that value
     return id;
   };
+  /** The second pass's version of a block: the same, with its own loops from this block's loop inward. */
+  const latePath = (path: Path): Path => path.map((h, i) => (i < d ? h : lateLoop(h)));
 
-  const lateValue = new Map<string, Ref>();
+  const lateValue = new Map<Id, Val>();
   /** The second pass's version of a value. */
-  const late = (r: Ref): Ref => {
-    const isAdded = addedById.has(r.node);
-    if (!isAdded && !inside(r)) return r;
-    const had = lateValue.get(refKey(r));
+  const late = (v: Val): Val => {
+    if ('lit' in v) return v;
+    if (!addedById.has(v.ref) && !inside(v)) return v;
+    const had = lateValue.get(v.ref);
     if (had) return had;
-    const made_ = build(r);
-    lateValue.set(refKey(r), made_);
-    return made_;
+    const built = build(v.ref);
+    lateValue.set(v.ref, built);
+    return built;
   };
-  const build = (r: Ref): Ref => {
-    const h = savedIn.get(refKey(r));
+  const build = (id: Id): Val => {
+    const h = savedIn.get(id);
     if (h !== undefined) {
       const shape = shapes.get(h) as Extract<Shape, { kind: 'saved' }>;
-      const el = { node: lateFlow(h), port: 'el' };
-      if (shape.values.length === 1) return el;
-      const key = name(r);
-      const read = add({ id: newId('op'), kind: 'op', op: { kind: 'field', name: key }, args: [el] });
-      made.aliasOf.set(read.id, r.node);
-      field(el.node, key, read.id, shape.values.findIndex((v) => refKey(v) === refKey(r)));
-      return { node: read.id, port: 'out' };
+      const el = lateLoop(h);
+      if (shape.values.length === 1) return { ref: el };
+      const key = name(id);
+      const read = add({ kind: 'def', id: newId('op'), op: { kind: 'field', name: key }, args: [{ ref: el }], in: latePath(bodyOf(h)) });
+      made.aliasOf.set(read.id, id);
+      field(el, key, read.id, shape.values.indexOf(id));
+      return { ref: read.id };
     }
-    const n = a.node(r.node);
+    const n = t.item(id);
     switch (n.kind) {
-      case 'uncollect':
-        return { node: lateFlow(n.id), port: 'el' };
-      case 'op': {
-        const copy = add({ id: newId('op'), kind: 'op', op: n.op, args: n.args.map(late) });
+      case 'loop':
+        return { ref: lateLoop(n.id) };
+      case 'def': {
+        const copy = add({ kind: 'def', id: newId('op'), op: n.op, args: n.args.map(late), in: latePath(n.in) });
         made.aliasOf.set(copy.id, n.id);
         // a field read that unpacked a saved record still does, on the list walked again
-        const was = made.fieldOf.get(n.id);
-        if (was && copy.args[0].node === lateFlowId.get(was.uncollect)) field(copy.args[0].node, was.key, copy.id, was.at);
-        return { node: copy.id, port: 'out' };
+        const was = made.fieldOf.get(n.id), first = copy.args[0];
+        if (was && first && 'ref' in first && first.ref === lateLoopId.get(was.loop)) field(first.ref, was.key, copy.id, was.at);
+        return { ref: copy.id };
       }
-      case 'collect': {
-        const copy = add({ id: newId(made.saved.has(n.id) ? 'saved' : 'collect'), kind: 'collect', how: n.how, flow: lateWire(n.flow), value: late(n.value) });
+      case 'fill': {
+        const copy = add({ kind: 'fill', id: newId(made.saved.has(n.id) ? 'saved' : 'collect'), how: n.how, site: latePath(n.site), outside: n.outside, value: late(n.value) });
         made.aliasOf.set(copy.id, n.id);
         if (made.saved.has(n.id)) made.saved.add(copy.id);
-        return { node: copy.id, port: 'out' };
+        return { ref: copy.id };
       }
       default:
-        throw new Error(`replay: ${n.id} cannot be inside a flow`);
+        throw new Error(`replay: ${n.id} cannot be inside a loop`);
     }
   };
-  /** Notes that `node` reads field `key` (the record's `at`-th) of the records `uncollect` walks. */
-  const field = (uncollect: NodeId, key: string, node: NodeId, at: number) => {
-    if (!made.fields.has(uncollect)) made.fields.set(uncollect, []);
-    made.fields.get(uncollect)!.push({ key, node, at });
-    made.fieldOf.set(node, { uncollect, key, at });
+  /** Notes that `def` reads field `key` (the record's `at`-th) of the records `loop` walks. */
+  const field = (loop: Id, key: string, def: Id, at: number) => {
+    if (!made.fields.has(loop)) made.fields.set(loop, []);
+    made.fields.get(loop)!.push({ key, def, at });
+    made.fieldOf.set(def, { loop, key, at });
   };
 
-  const lateWires = new Map<string, Ref>();
-  /** The second pass's version of a flow wire. */
-  const lateWire = (r: Ref): Ref => {
-    if (a.flowWire(r).stack.length <= d) return r; // a flow around this loop: unchanged
-    const had = lateWires.get(refKey(r));
-    if (had) return had;
-    const n = a.node(r.node);
-    const wire = n.kind === 'join' ? { node: add({ id: newId('join'), kind: 'join', outer: lateWire(n.outer), inner: lateWire(n.inner) }).id, port: 'out' } : { node: lateFlow(n.id), port: 'flow' };
-    lateWires.set(refKey(r), wire);
-    return wire;
-  };
-
-  const moved = new Map<NodeId, Node>(split.late.map((k) => [k.id, { ...k, flow: lateWire(k.flow), value: late(k.value) }]));
-  return { ...a.program, nodes: [...a.program.nodes.map((n) => moved.get(n.id) ?? n), ...added] };
+  const moved = new Map<Id, Item>(split.late.map((k) => [k.id, { ...k, site: latePath(k.site), value: late(k.value) }]));
+  return { ...t.fn, items: [...t.fn.items.map((n) => moved.get(n.id) ?? n), ...added] };
 }
 
-/** A number per node, larger than those of everything the node depends on. */
-function dependencyOrder(program: Program): Map<NodeId, number> {
-  const byId = new Map(program.nodes.map((n) => [n.id, n]));
-  const order = new Map<NodeId, number>();
+/** A number per item, larger than those of everything the item needs. */
+function dependencyOrder(fn: Flat): Map<Id, number> {
+  const byId = new Map(fn.items.map((n) => [n.id, n]));
+  const order = new Map<Id, number>();
   let next = 0;
-  const visit = (id: NodeId) => {
+  const visit = (id: Id) => {
     if (order.has(id)) return;
     order.set(id, -1);
-    for (const i of inputRefs(byId.get(id)!)) visit(i.ref.node);
+    for (const dep of needs(byId.get(id)!)) visit(dep);
     order.set(id, next++);
   };
-  program.nodes.forEach((n) => visit(n.id));
+  fn.items.forEach((n) => visit(n.id));
   return order;
 }

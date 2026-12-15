@@ -1,6 +1,6 @@
 // Runs compiled JavaScript: for tests and for showing sample runs.
 
-import { compile } from './compile.js';
+import { compile } from './pipeline.js';
 import type { Externs } from './interpret.js';
 import type { Json, Program } from './program.js';
 

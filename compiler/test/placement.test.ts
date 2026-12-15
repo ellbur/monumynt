@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Builder, compile, compileDetails, interpret, lower, type Program } from '../src/index.js';
+import { Builder, compile, compileDetails, interpret, interpretIL, lower, type Program } from '../src/index.js';
 import { examples, externs } from '../src/examples.js';
 import { run } from '../src/run.js';
 
@@ -277,7 +277,7 @@ function knot(xs, ys) {
 test('the program as rewritten for its second loops means the same as the original', () => {
   for (const example of examples) {
     const lowered = lower(example.program);
-    assert.deepEqual(interpret(lowered.program, example.inputs, externs), interpret(example.program, example.inputs, externs), example.program.name);
+    assert.deepEqual(interpretIL(lowered.fn, example.inputs, externs), interpret(example.program, example.inputs, externs), example.program.name);
     assert.equal(lowered.rewrites > 0, ['costShares', 'invoice', 'gridShares'].includes(example.program.name), example.program.name);
   }
 });

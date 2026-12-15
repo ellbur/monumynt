@@ -1,86 +1,91 @@
-// Program -> JavaScript.
+// The back end: intermediate language -> JavaScript.
 //
-// The aim is code a person would write, shaped like the diagram:
+// The intermediate language (il.ts) says what a function means and nothing
+// about when anything runs. Everything here is that second question, and
+// none of it knows about diagrams or flows. The aim is code a person would
+// write:
 //
-//   an uncollect   is a `for ... of` loop
-//   a collect      is a list declared before the loop and a `push` inside it
-//   an op          is an expression: written where it is used if it is used
+//   a loop         is a `for ... of` loop
+//   a fill         is a list declared before the loop and a `push` inside it
+//                  (or, for a sum, a `let` and a `+=`)
+//   a definition   is an expression: written where it is used if it is used
 //                  once, otherwise a `const`
 //
-// What the compiler has to decide is *where each statement goes*. A value's
-// flow stack (analyze.ts) says which loops it sits inside, so a node lands
-// in the loop body for its stack and nowhere deeper: something worked out
-// from inputs alone stays outside every loop, as the diagram shows it.
-// Inside one body, statements are ordered so each comes after what it uses.
+// A definition goes in the block it is written in and nowhere deeper:
+// something worked out from the parameters alone stays outside every loop.
+// Inside one block, statements are ordered so each comes after what it uses.
 //
-// Two things need more care, both to do with loops:
+// Three things need more care, all to do with loops:
 //
-// 1. One uncollect, several collects. They share one loop, because that is
-//    what the diagram shows: one flow, read more than once.
+// 1. One loop, several fills. They share one `for`, because the loop is
+//    written once.
 //
-// 2. A collect that feeds back into its own flow. If the list gathered by
-//    one collect is used inside the same flow (say, to divide each element
-//    by the total), no single loop can do it: the list is not finished
-//    until the loop ends. The flow then needs two passes. `phases` below
-//    finds this; store.ts rewrites the program so the second pass walks
-//    what the first one saved, and nothing is worked out twice. That is
-//    repeated until no flow needs a second pass, and only then is code
-//    emitted.
+// 2. A loop that needs its own result. If a list filled by a loop is used
+//    inside that same loop (say, to divide each entry by the total), no
+//    single `for` can do it: the list is not finished until the loop ends.
+//    The loop then needs two passes. `phases` below finds this; store.ts
+//    rewrites the function so the second pass walks what the first one
+//    saved, and nothing is worked out twice. That is repeated until no loop
+//    needs a second pass, and only then is code emitted.
 //
-// 3. A costly value that is only needed inside a loop. The diagram does not
-//    say when a node runs, only what it feeds, so a node runs if and only
-//    if something needs its value. A call made outside a loop, used only
-//    inside it, must not run when the loop takes no steps. See "When is a
-//    value needed" below: such a value goes in an `if (list.length > 0)`
-//    block with the loop, or, where one `if` cannot say it, in a `once`
-//    cell that works the value out the first time it is asked for.
+// 3. A costly value that is only needed inside a loop. A definition is
+//    worked out if and only if something needs its value (rule 2). A call
+//    written outside a loop, used only inside it, must not run when the
+//    loop takes no steps. See "When is a value needed" below: such a value
+//    goes in an `if (list.length > 0)` block with the loop, or, where one
+//    `if` cannot say it, in a `once` cell that works the value out the
+//    first time it is asked for.
 //
 // Ops are taken to be pure, so leaving one out when nothing uses it changes
 // nothing. A JavaScript exception is not part of the language: only cost
 // decides what has to wait, so arithmetic and field reads never do.
 
-import { analyze, type Analysis, type FlowId } from './analyze.js';
-import { isIdentifier } from './ops.js';
+import { flatten, needs, nest, reads, table, type Flat, type Fn, type Id, type Item, type ItemOf, type Path, type Table, type Val } from './il.js';
+import { printIL } from './il-print.js';
 import * as js from './js.js';
-import { inputRefs, refKey, type Node, type NodeId, type NodeOf, type Program, type Ref } from './program.js';
+import { Names } from './names.js';
 import { nothingMade, replay, type Split } from './store.js';
 
-type Collect = NodeOf<'collect'>;
+type Fill = ItemOf<'fill'>;
+type Def = ItemOf<'def'>;
 
-/** What a loop body (or the function body) has been asked to produce. */
+/** A definition that does some work: an op, not a constant. */
+const isOp = (n: Item): n is Def => n.kind === 'def' && n.op.kind !== 'const';
+
+/** What a block (a loop body, or the function body) has been asked to produce. */
 interface Wanted {
-  /** Values to hand back: the program's outputs. Only at the top. */
-  values: Ref[];
-  /** Collects that push in this very body. */
-  pushes: Collect[];
-  /** Collects that push somewhere deeper: their loops run through this body. */
-  through: Collect[];
+  /** Values to hand back: the function's results. Only at the top. */
+  values: Val[];
+  /** Fills whose yield is in this very block. */
+  pushes: Fill[];
+  /** Fills whose yield is somewhere deeper: their loops run through this block. */
+  through: Fill[];
 }
 
 /**
- * A thing to place in one body.
- *   op:     a `const` (or an expression written inline at its one use)
+ * A thing to place in one block.
+ *   def:    a `const` (or an expression written at its one use)
  *   push:   `list.push(value)`
- *   target: a collect that needs a loop in this body. Targets over the same
- *           flow share a loop where they can.
+ *   target: a fill that needs a `for` in this block. Targets of the same
+ *           loop share a `for` where they can.
  */
 interface Unit {
   key: string;
-  kind: 'op' | 'push' | 'target';
-  node: Node;
-  /** Values used right here, in this body. */
-  uses: Ref[];
+  kind: 'def' | 'push' | 'target';
+  item: Item;
+  /** Values used right here, in this block. */
+  uses: Val[];
   /** Values used from inside the target's loop: they must have a name out here. */
-  usesInside: Ref[];
-  /** For a target: the flow to loop over in this body, and the list being walked. */
-  flow?: FlowId;
-  source?: Ref;
+  usesInside: Val[];
+  /** For a target: the loop to write in this block, and the list it walks. */
+  loop?: Id;
+  source?: Val;
 }
 
 /**
- * When a value is needed, counted per step of the body it lives in:
+ * When a value is needed, counted per step of the block it is written in:
  *   always     every step
- *   in:<flow>  exactly when the loop over that flow, in the same body, takes at least one step
+ *   in:<loop>  exactly when that loop, in the same block, takes at least one step
  *   lazy       under some other condition, known only where the value is used
  */
 type Need = 'always' | 'lazy' | `in:${string}`;
@@ -101,236 +106,162 @@ const onceHelper = (name: string) => `function ${name}(compute) {
 }
 `;
 
-interface Loop {
+/** One `for`: a loop, in one of its passes, with the fills it serves. */
+interface For {
   key: string;
-  flow: FlowId;
-  /** 0 for a flow's first loop in a body; more if it has to wait for an earlier one. */
+  loop: Id;
+  /** 0 for a loop's first `for` in a block; more if it has to wait for an earlier one. */
   pass: number;
-  source: Ref;
+  source: Val;
   targets: Unit[];
 }
 
-const RESERVED = new Set(
-  ('break case catch class const continue debugger default delete do else enum export extends false finally for function if import in ' +
-    'instanceof new null return super switch this throw true try typeof var void while with yield let static await async of ' +
-    'undefined NaN Infinity arguments eval').split(' '),
-);
-
 class Compiler {
-  private a: Analysis;
-  private names = new Map<string, string>();
-  private taken = new Set<string>(RESERVED);
-  /** Unnamed nodes that are outputs borrow the output's name. */
-  private outputName = new Map<string, string>();
-  /** Nodes made while giving second passes their saved values (store.ts). */
+  private fn: Flat;
+  private t: Table;
+  /** Things made while giving second passes their saved values (store.ts). */
   private made = nothingMade();
-  /** While looking for a flow that needs a second pass: walk the bodies, emit nothing. */
+  private names: Names;
+  /** While looking for a loop that needs a second pass: walk the blocks, emit nothing. */
   private dry = false;
   private split: Split | undefined;
-  /** Loops over saved records that unpack them in the loop header: the field reads, per uncollect. */
-  private unpacked = new Map<NodeId, Array<{ key: string; node: NodeId }>>();
-  /** Set once the program is final and `plan` has run: from then on, values wait until they are needed. */
+  /** Loops over saved records that unpack them in the loop header: the field reads, per loop. */
+  private unpacked = new Map<Id, Array<{ key: string; def: Id }>>();
+  /** Set once the function is final and `plan` has run: from then on, values wait until they are needed. */
   private planned = false;
-  private live = new Set<NodeId>();
-  /** The live nodes that read a value wire, by the wire's key. */
-  private users = new Map<string, Node[]>();
-  /** The live collects that close a flow, so need a loop over it. */
-  private closing = new Map<FlowId, Collect[]>();
-  private needs = new Map<string, Need>();
-  private loopNeeds = new Map<FlowId, Need>();
-  private waits = new Map<NodeId, boolean>();
-  /** Flows whose loop sits in an `if (list.length > 0)` block. */
-  private guarded = new Set<FlowId>();
+  private live = new Set<Id>();
+  /** The live things that read a value, by the value's id. */
+  private users = new Map<Id, Item[]>();
+  /** The live fills a loop helps to fill. */
+  private filling = new Map<Id, Fill[]>();
+  private needs = new Map<Id, Need>();
+  private loopNeeds = new Map<Id, Need>();
+  private waits = new Map<Id, boolean>();
+  /** Loops whose `for` sits in an `if (list.length > 0)` block. */
+  private guarded = new Set<Id>();
   /** The name of the `once` helper, if the code uses it. */
   private onceName: string | undefined;
-  /** Loops and collects that run even when their list may not be needed: what the two forms cannot yet express. */
-  eager: NodeId[] = [];
-  /** How many times a flow was given a second pass of its own. */
+  /** Loops and fills that run even when their list may not be needed: what the two forms cannot yet express. */
+  eager: Id[] = [];
+  /** How many times a loop was given a second pass of its own. */
   rewrites = 0;
   /** How many lists were introduced to carry values to a second pass. */
   get savedLists(): number {
     return this.made.saved.size;
   }
 
-  constructor(private program: Program) {
-    this.a = analyze(program);
-    // Names the compiled code must not shadow: the function itself, inputs, and anything a call reaches for.
-    this.taken.add(program.name);
-    for (const n of program.nodes) {
-      if (n.kind === 'input') this.taken.add(n.name);
-      if (n.kind === 'op' && n.op.kind === 'call') this.taken.add(n.op.fn.split('.')[0]);
-    }
-    for (const o of program.outputs) if (isIdentifier(o.name) && !this.outputName.has(refKey(o.value))) this.outputName.set(refKey(o.value), o.name);
+  constructor(fn: Fn) {
+    this.fn = flatten(fn);
+    this.t = table(this.fn);
+    this.names = new Names(this.fn, (id) => this.t.item(id), this.made);
   }
 
-  // -- Names ----------------------------------------------------------------
-
-  private fresh(hint: string, numbered = false): string {
-    for (let i = 1; ; i++) {
-      const name = i === 1 && !numbered ? hint : `${hint}${i}`;
-      if (!this.taken.has(name)) {
-        this.taken.add(name);
-        return name;
-      }
-    }
-  }
-
-  /** The variable that holds a node's value. A node keeps one name wherever it is emitted. */
-  private nameOf(n: Node): string {
-    if (n.kind === 'input') return n.name;
-    const original = this.made.aliasOf.get(n.id);
-    if (original !== undefined) return this.nameOf(this.find(original));
-    let name = this.names.get(n.id);
-    if (name) return name;
-    // The element of a saved list is the value that was saved: it keeps that value's name, if the first loop gave it one.
-    const was = this.made.elementIs.get(n.id);
-    if (was !== undefined && this.hasName(this.find(was))) return this.nameOf(this.find(was));
-    const given = n.kind === 'join' ? undefined : n.name;
-    const borrowed = n.kind === 'uncollect' ? undefined : this.outputName.get(`${n.id}.out`);
-    if (given) name = this.fresh(given);
-    else if (borrowed) name = this.fresh(borrowed);
-    else if (n.kind === 'uncollect') name = this.fresh(this.elementHint(n));
-    else if (n.kind === 'collect') name = this.fresh(this.made.saved.has(n.id) ? this.savedHint(n) : 'list');
-    else if (n.kind === 'op' && n.op.kind === 'field') name = this.fresh(n.op.name);
-    else name = this.fresh('t', true);
-    this.names.set(n.id, name);
-    return name;
-  }
-
-  /** Whether a node already has a variable, or is sure to get one: false for a value so far only written inline. */
-  private hasName(n: Node): boolean {
-    const original = this.made.aliasOf.get(n.id);
-    if (original !== undefined) return this.hasName(this.find(original));
-    return n.kind === 'input' || n.kind === 'collect' || this.names.has(n.id) || (n.kind !== 'join' && n.name !== undefined);
-  }
-
-  /** `offsets` for a list that saves each step's `offset`; `savedOrders` for records saved per order; otherwise `saved`. */
-  private savedHint(n: Collect): string {
-    const value = this.find(n.value.node);
-    if (value.kind === 'op' && value.op.kind === 'object') {
-      // a record of several values, one per step of the flow: named after the flow's element
-      const element = this.nameOf(this.find(n.flow.node));
-      return /^(item|t)\d*$/.test(element) ? 'saved' : `saved${element[0].toUpperCase()}${element.slice(1)}s`;
-    }
-    if (value.kind === 'collect') return 'saved'; // a list of lists
-    const of = this.nameOf(value);
-    return /^t\d+$/.test(of) || /s$/.test(of) ? 'saved' : `${of}s`;
-  }
-
-  /** A node by id, including one a rewrite in progress has just made. */
-  private find: (id: NodeId) => Node = (id) => this.a.node(id);
-
-  /** `row` for the elements of `rows`; otherwise `item`. */
-  private elementHint(n: NodeOf<'uncollect'>): string {
-    const src = this.a.node(n.source.node);
-    const of = src.kind === 'join' ? undefined : src.name ?? (src.kind === 'op' && src.op.kind === 'field' ? src.op.name : undefined);
-    return of && /[a-z]s$/i.test(of) && !/ss$/i.test(of) && of.length > 1 ? of.slice(0, -1) : 'item';
+  private nameOf(n: Item): string {
+    return this.names.of(n);
   }
 
   // -- What a loop needs from outside it --------------------------------------
 
   /**
-   * The values a collect's loop reaches for from outside, when that loop sits
-   * in a body `depth` flows deep: everything with a stack no deeper than
-   * that, found by walking back from the pushed value through whatever lives
-   * inside the loop. The list the loop itself walks is not included.
+   * The values a fill's loop reaches for from outside, when that loop is
+   * written in a block `depth` loops deep: everything that lives no deeper
+   * than that, found by walking back from the yielded value through whatever
+   * lives inside the loop. The list the loop itself walks is not included.
    */
-  private usedFromOutside(k: Collect, depth: number): Ref[] {
-    const found = new Map<string, Ref>();
-    const seen = new Set<string>();
-    const visit = (r: Ref) => {
-      if (seen.has(refKey(r))) return;
-      seen.add(refKey(r));
-      if (this.a.stack(r).length <= depth) return void found.set(refKey(r), r);
-      const n = this.a.node(r.node);
-      if (n.kind === 'op') n.args.forEach(visit);
-      else if (n.kind === 'collect') this.insideOf(n, this.a.stack(r).length).forEach(visit);
-      // an element: the collect that covers its flow has already brought in its source
+  private usedFromOutside(k: Fill, depth: number): Val[] {
+    const found = new Map<Id, Val>();
+    const seen = new Set<Id>();
+    const visit = (v: Val) => {
+      if ('lit' in v || seen.has(v.ref)) return;
+      seen.add(v.ref);
+      if (this.t.depth(v) <= depth) return void found.set(v.ref, v);
+      const n = this.t.item(v.ref);
+      if (n.kind === 'def') n.args.forEach(visit);
+      else if (n.kind === 'fill') this.insideOf(n, this.t.depth(v)).forEach(visit);
+      // an entry: the fill of its loop has already brought in the list it walks
     };
     this.insideOf(k, depth + 1).forEach(visit);
     return [...found.values()];
   }
 
-  /** What a collect consumes: its value, and the list walked by each flow it covers from stack index `from` on. */
-  private insideOf(k: Collect, from: number): Ref[] {
-    const wire = this.a.flowWire(k.flow);
-    return [k.value, ...wire.stack.slice(Math.max(from, wire.outside)).map((f) => this.a.uncollect(f).source)];
+  /** What a fill consumes: its value, and the list walked by each loop that fills it, from the `from`-th loop around its yield on. */
+  private insideOf(k: Fill, from: number): Val[] {
+    return [k.value, ...k.site.slice(Math.max(from, k.outside)).map((h) => this.t.loop(h).over)];
   }
 
-  // -- One body ---------------------------------------------------------------
+  // -- One block ----------------------------------------------------------------
 
   /**
-   * The statements of one body: the function body (`stack` empty) or the body
-   * of the loop over the last flow of `stack`.
+   * The statements of one block: the function body (`path` empty) or the body
+   * of the last loop of `path`.
    */
-  private body(stack: FlowId[], wanted: Wanted, finish?: (value: (r: Ref) => js.Expr) => js.Stmt[]): js.Stmt[] {
-    const a = this.a, depth = stack.length;
-    const here = (r: Ref) => a.stack(r).length === depth;
+  private body(path: Path, wanted: Wanted, finish?: (value: (v: Val) => js.Expr) => js.Stmt[]): js.Stmt[] {
+    const t = this.t, depth = path.length;
+    const here = (v: Val) => t.depth(v) === depth;
 
-    // 1. Find everything that has to be placed in this body.
+    // 1. Find everything that has to be placed in this block.
     const units = new Map<string, Unit>();
-    /** The unit that produces a value in this body, if a statement is needed for it at all. */
-    const producer = (r: Ref): Unit | undefined => {
-      if (!here(r)) return undefined; // it has a name further out already
-      const n = a.node(r.node);
-      if (this.made.fieldOf.has(n.id) && this.unpacked.has(this.made.fieldOf.get(n.id)!.uncollect)) return undefined; // unpacked in the loop header
-      if (n.kind === 'op' || (n.kind === 'const' && n.name)) return units.get(`op:${n.id}`) ?? add({ key: `op:${n.id}`, kind: 'op', node: n, uses: n.kind === 'op' ? n.args : [], usesInside: [] });
-      if (n.kind === 'collect') return target(n);
-      return undefined; // an input, a plain constant, or this loop's own element
+    /** The unit that produces a value in this block, if a statement is needed for it at all. */
+    const producer = (v: Val): Unit | undefined => {
+      if ('lit' in v || !here(v)) return undefined; // a constant, or something with a name further out already
+      const n = t.item(v.ref);
+      if (this.made.fieldOf.has(n.id) && this.unpacked.has(this.made.fieldOf.get(n.id)!.loop)) return undefined; // unpacked in the loop header
+      if (n.kind === 'def') return units.get(`def:${n.id}`) ?? add({ key: `def:${n.id}`, kind: 'def', item: n, uses: n.args, usesInside: [] });
+      if (n.kind === 'fill') return target(n);
+      return undefined; // a parameter, or this loop's own entry
     };
     const add = (u: Unit): Unit => {
       units.set(u.key, u);
       [...u.uses, ...u.usesInside].forEach(producer);
       return u;
     };
-    const target = (k: Collect): Unit => {
+    const target = (k: Fill): Unit => {
       const had = units.get(`target:${k.id}`);
       if (had) return had;
-      const flow = a.flowWire(k.flow).stack[depth];
-      const source = a.uncollect(flow).source;
-      return add({ key: `target:${k.id}`, kind: 'target', node: k, uses: [source], usesInside: this.usedFromOutside(k, depth), flow, source });
+      const loop = k.site[depth];
+      const source = t.loop(loop).over;
+      return add({ key: `target:${k.id}`, kind: 'target', item: k, uses: [source], usesInside: this.usedFromOutside(k, depth), loop, source });
     };
     wanted.values.forEach(producer);
     const sinks = [
       ...wanted.through.map(target),
-      ...wanted.pushes.map((k) => add({ key: `push:${k.id}`, kind: 'push', node: k, uses: [k.value], usesInside: [] })),
-    ].sort((x, y) => a.position(x.node.id) - a.position(y.node.id));
+      ...wanted.pushes.map((k) => add({ key: `push:${k.id}`, kind: 'push', item: k, uses: [k.value], usesInside: [] })),
+    ].sort((x, y) => t.position(x.item.id) - t.position(y.item.id));
 
     const dependencies = (u: Unit) => [...new Set([...u.uses, ...u.usesInside].map(producer).filter((d): d is Unit => !!d))];
 
-    // 2. Share loops. Collects over one flow go in one loop, unless one of them
+    // 2. Share loops. Fills of one loop go in one `for`, unless one of them
     //    needs another's finished list: then it waits for a later pass.
     const loops = this.phases([...units.values()], dependencies);
-    const loopOf = (u: Unit) => loops.get(u.key)!;
-    const pushDepth = (k: Collect) => a.flowWire(k.flow).stack.length;
-    /** What the body of a loop is asked for. */
-    const inner = (l: Loop): Wanted => {
-      const collects = l.targets.map((t) => t.node as Collect);
-      return { values: [], pushes: collects.filter((k) => pushDepth(k) === depth + 1), through: collects.filter((k) => pushDepth(k) > depth + 1) };
+    const forOf = (u: Unit) => loops.get(u.key)!;
+    /** What the body of a `for` is asked for. */
+    const inner = (l: For): Wanted => {
+      const fills = l.targets.map((u) => u.item as Fill);
+      return { values: [], pushes: fills.filter((k) => k.site.length === depth + 1), through: fills.filter((k) => k.site.length > depth + 1) };
     };
     const late = [...loops.values()].find((l) => l.pass > 0);
     if (this.dry) {
-      // Looking for a flow that needs a second pass: report the outermost, emit nothing.
+      // Looking for a loop that needs a second pass: report the outermost, emit nothing.
       if (late && !this.split) {
-        const collects = (pick: (l: Loop) => boolean) => [...new Set(loops.values())].filter((l) => l.flow === late.flow && pick(l)).flatMap((l) => l.targets.map((t) => t.node as Collect));
-        this.split = { depth, flow: late.flow, early: collects((l) => l.pass === 0), late: collects((l) => l.pass > 0) };
+        const fills = (pick: (l: For) => boolean) => [...new Set(loops.values())].filter((l) => l.loop === late.loop && pick(l)).flatMap((l) => l.targets.map((u) => u.item as Fill));
+        this.split = { depth, loop: late.loop, early: fills((l) => l.pass === 0), late: fills((l) => l.pass > 0) };
       }
-      if (!this.split) for (const l of new Set(loops.values())) this.body([...stack, l.flow], inner(l));
+      if (!this.split) for (const l of new Set(loops.values())) this.body([...path, l.loop], inner(l));
       return [];
     }
-    if (late) throw new Error(`compile: ${late.flow} still needs a second pass`);
+    if (late) throw new Error(`compile: ${late.loop} still needs a second pass`);
 
-    // 3. Decide what gets a name. An unnamed op used exactly once, by something
-    //    in this same body, is written at its use. Anything used from inside a
-    //    loop keeps a name, so it is worked out once, before the loop.
+    // 3. Decide what gets a name. An unnamed definition used exactly once, by
+    //    something in this same block, is written at its use. Anything used
+    //    from inside a loop keeps a name, so it is worked out once, before the loop.
     const usedHere = new Map<string, number>();
     const pinned = new Set<string>();
-    const count = (r: Ref) => {
-      const p = producer(r);
+    const count = (v: Val) => {
+      const p = producer(v);
       if (p) usedHere.set(p.key, (usedHere.get(p.key) ?? 0) + 1);
     };
-    const pin = (r: Ref) => {
-      const p = producer(r);
+    const pin = (v: Val) => {
+      const p = producer(v);
       if (p) pinned.add(p.key);
     };
     for (const u of units.values()) {
@@ -340,15 +271,15 @@ class Compiler {
     for (const l of new Set(loops.values())) count(l.source);
     wanted.values.forEach(wanted.values.length > 1 ? pin : count);
     // A loop in an `if` block needs its list by name, for the test.
-    for (const l of new Set(loops.values())) if (this.guarded.has(l.flow)) pin(l.source);
-    const inline = (u: Unit) => u.kind === 'op' && u.node.kind === 'op' && !u.node.name && !pinned.has(u.key) && usedHere.get(u.key) === 1 && !this.isLazy(u.node.id);
+    for (const l of new Set(loops.values())) if (this.guarded.has(l.loop)) pin(l.source);
+    const inline = (u: Unit) => u.kind === 'def' && !u.item.name && !pinned.has(u.key) && usedHere.get(u.key) === 1 && !this.isLazy(u.item.id);
 
-    const value = (r: Ref): js.Expr => {
-      const n = a.node(r.node);
-      if (n.kind === 'const' && !n.name) return js.lit(n.value);
+    const value = (v: Val): js.Expr => {
+      if ('lit' in v) return js.lit(v.lit);
+      const n = t.item(v.ref);
       if (this.isLazy(n.id)) return { t: 'call', callee: js.id(this.nameOf(n)), args: [] }; // a `once` cell: ask it
-      const p = producer(r);
-      return p && inline(p) ? this.expression(n as NodeOf<'op'>, value) : js.id(this.nameOf(n));
+      const p = producer(v);
+      return p && inline(p) ? this.expression(n as Def, value) : js.id(this.nameOf(n));
     };
 
     // 4. Emit, each thing straight after what it depends on. A statement that
@@ -356,46 +287,49 @@ class Compiler {
     const out: js.Stmt[] = [];
     let into = out;
     const done = new Set<string>();
-    const open = new Set<FlowId>();
-    const loopOver = new Map<FlowId, Loop>([...loops.values()].map((l) => [l.flow, l]));
-    /** The `if` block a unit belongs in, named by the flow whose loop the block holds. */
-    const home = (u: Unit) => (u.kind === 'op' ? this.homeOf(u.node.id) : u.kind === 'target' ? this.loopHome(u.flow!) : undefined);
-    /** Whether a unit sits in the block of `flow`, or in a block inside that one. */
-    const within = (u: Unit, flow: FlowId) => {
-      for (let h = home(u); h !== undefined; h = this.loopHome(h)) if (h === flow) return true;
+    const open = new Set<Id>();
+    const forOver = new Map<Id, For>([...loops.values()].map((l) => [l.loop, l]));
+    /** The `if` block a unit belongs in, named by the loop the block holds. */
+    const home = (u: Unit) => (u.kind === 'def' ? this.homeOf(u.item.id) : u.kind === 'target' ? this.loopHome(u.loop!) : undefined);
+    /** Whether a unit sits in the block of `loop`, or in a block inside that one. */
+    const within = (u: Unit, loop: Id) => {
+      for (let h = home(u); h !== undefined; h = this.loopHome(h)) if (h === loop) return true;
       return false;
     };
     const emit = (u: Unit) => {
-      if (u.kind === 'target') return emitLoop(loopOf(u));
+      if (u.kind === 'target') return emitFor(forOf(u));
       if (done.has(u.key)) return;
       const h = home(u);
       if (h !== undefined && !open.has(h)) {
-        emitLoop(loopOver.get(h)!); // the block is written as a whole, and this is part of it
-        if (!done.has(u.key)) throw new Error(`compile: ${u.node.id} was left out of its block`);
+        emitFor(forOver.get(h)!); // the block is written as a whole, and this is part of it
+        if (!done.has(u.key)) throw new Error(`compile: ${u.item.id} was left out of its block`);
         return;
       }
       done.add(u.key);
       dependencies(u).forEach(emit);
-      if (u.kind === 'push') into.push({ t: 'expr', expr: { t: 'call', callee: { t: 'member', object: js.id(this.nameOf(u.node)), name: 'push' }, args: [value((u.node as Collect).value)] } });
-      else if (!inline(u)) {
-        const init = u.node.kind === 'const' ? js.lit(u.node.value) : this.expression(u.node as NodeOf<'op'>, value);
+      if (u.kind === 'push') {
+        const k = u.item as Fill;
+        if (k.how === 'sum') into.push({ t: 'add', name: this.nameOf(k), value: value(k.value) });
+        else into.push({ t: 'expr', expr: { t: 'call', callee: { t: 'member', object: js.id(this.nameOf(k)), name: 'push' }, args: [value(k.value)] } });
+      } else if (!inline(u)) {
+        const init = this.expression(u.item as Def, value);
         // a `once` cell: the value is worked out the first time something asks for it
-        into.push({ t: 'const', name: this.nameOf(u.node), init: this.isLazy(u.node.id) ? { t: 'call', callee: js.id(this.once()), args: [{ t: 'arrow', body: init }] } : init });
+        into.push({ t: 'const', name: this.nameOf(u.item), init: this.isLazy(u.item.id) ? { t: 'call', callee: js.id(this.once()), args: [{ t: 'arrow', body: init }] } : init });
       }
     };
-    const emitLoop = (l: Loop) => {
+    const emitFor = (l: For) => {
       if (done.has(l.key)) return;
-      const outer = this.loopHome(l.flow);
-      if (outer !== undefined && !open.has(outer)) return emitLoop(loopOver.get(outer)!); // this loop is part of another's block
+      const outer = this.loopHome(l.loop);
+      if (outer !== undefined && !open.has(outer)) return emitFor(forOver.get(outer)!); // this loop is part of another's block
       done.add(l.key);
       const needs = l.targets.flatMap(dependencies);
-      const guard = this.guarded.has(l.flow);
+      const guard = this.guarded.has(l.loop);
       if (guard) {
         // What the block reaches for from outside is worked out before the `if`, where the rest of the body can see it.
         const seen = new Set<string>();
         const hoist = (u: Unit) => {
-          for (const d of u.kind === 'target' ? loopOf(u).targets.flatMap(dependencies) : dependencies(u)) {
-            if (!within(d, l.flow)) emit(d);
+          for (const d of u.kind === 'target' ? forOf(u).targets.flatMap(dependencies) : dependencies(u)) {
+            if (!within(d, l.loop)) emit(d);
             else if (!seen.has(d.key)) {
               seen.add(d.key);
               hoist(d);
@@ -404,27 +338,32 @@ class Compiler {
         };
         l.targets.forEach(hoist);
       } else needs.forEach(emit);
-      // The lists that begin here: those whose flow wire starts at this body.
-      for (const t of l.targets) if (a.flowWire((t.node as Collect).flow).outside === depth) into.push({ t: 'const', name: this.nameOf(t.node), init: { t: 'array', items: [] } });
+      // The fills that begin here: those this loop declares.
+      for (const u of l.targets) {
+        const k = u.item as Fill;
+        if (k.outside !== depth) continue;
+        if (k.how === 'sum') into.push({ t: 'let', name: this.nameOf(k), init: js.lit(0) });
+        else into.push({ t: 'const', name: this.nameOf(k), init: { t: 'array', items: [] } });
+      }
       // A loop over saved records unpacks them in its header: `for (const { order, cost } of saved)`.
-      const fields = this.unpacked.get(l.flow);
+      const fields = this.unpacked.get(l.loop);
       const binding = fields
-        ? `{ ${fields.map((f) => [f.key, this.nameOf(a.node(f.node))]).map(([key, name]) => (key === name ? key : `${key}: ${name}`)).join(', ')} }`
-        : this.nameOf(a.uncollect(l.flow));
-      const loop = (): js.Stmt => ({ t: 'forOf', binding, iterable: value(l.source), body: this.body([...stack, l.flow], inner(l)) });
+        ? `{ ${fields.map((f) => [f.key, this.nameOf(t.item(f.def))]).map(([key, name]) => (key === name ? key : `${key}: ${name}`)).join(', ')} }`
+        : this.nameOf(t.loop(l.loop));
+      const loop = (): js.Stmt => ({ t: 'forOf', binding, iterable: value(l.source), body: this.body([...path, l.loop], inner(l)) });
       if (!guard) return void into.push(loop());
       // `if (list.length > 0) { what only the loop needs; the loop }`
       const outside = into;
       into = [];
-      open.add(l.flow);
+      open.add(l.loop);
       needs.forEach(emit);
       into.push(loop());
       outside.push({ t: 'if', test: { t: 'binary', op: '>', left: { t: 'member', object: value(l.source), name: 'length' }, right: js.lit(0) }, body: into });
-      open.delete(l.flow);
+      open.delete(l.loop);
       into = outside;
     };
-    for (const r of wanted.values) {
-      const p = producer(r);
+    for (const v of wanted.values) {
+      const p = producer(v);
       if (p) emit(p);
     }
     sinks.forEach(emit);
@@ -462,158 +401,150 @@ class Compiler {
   // nobody can tell whether they ran, so they stay put, unless they need a
   // value that waits, or the block they would join exists anyway.
 
-  /** Sets up the questions below. Called once, when the program is final. */
+  /** Everything the results depend on. */
+  private reachable(): Set<Id> {
+    const live = new Set<Id>();
+    const reach = (id: Id) => {
+      if (live.has(id)) return;
+      live.add(id);
+      needs(this.t.item(id)).forEach(reach);
+    };
+    for (const r of this.fn.results) if ('ref' in r.value) reach(r.value.ref);
+    return live;
+  }
+
+  /** Sets up the questions below. Called once, when the function is final. */
   private plan() {
-    const a = this.a;
-    const byId = new Map(this.program.nodes.map((n) => [n.id, n]));
-    const reach = (id: NodeId) => {
-      if (this.live.has(id)) return;
-      this.live.add(id);
-      for (const i of inputRefs(byId.get(id)!)) reach(i.ref.node);
-    };
-    this.program.outputs.forEach((o) => reach(o.value.node));
-    const reads = (user: Node, r: Ref) => {
-      if (!this.users.has(refKey(r))) this.users.set(refKey(r), []);
-      this.users.get(refKey(r))!.push(user);
-    };
-    for (const n of this.program.nodes) {
+    const t = this.t;
+    this.live = this.reachable();
+    for (const n of this.fn.items) {
       if (!this.live.has(n.id)) continue;
-      if (n.kind === 'op') n.args.forEach((r) => reads(n, r));
-      else if (n.kind === 'uncollect') reads(n, n.source);
-      else if (n.kind === 'collect') {
-        reads(n, n.value);
-        const wire = a.flowWire(n.flow);
-        for (const f of wire.stack.slice(wire.outside)) this.closing.set(f, [...(this.closing.get(f) ?? []), n]);
-      }
+      for (const v of reads(n)) if ('ref' in v) this.users.set(v.ref, [...(this.users.get(v.ref) ?? []), n]);
+      if (n.kind === 'fill') for (const h of n.site.slice(n.outside)) this.filling.set(h, [...(this.filling.get(h) ?? []), n]);
     }
     this.planned = true;
-    for (const n of this.program.nodes) {
+    for (const n of this.fn.items) {
       if (!this.live.has(n.id)) continue;
-      if (n.kind === 'op') {
+      if (isOp(n)) {
         const need = this.need(n.id);
         if (need.startsWith('in:') && this.mustWait(n.id)) this.guarded.add(need.slice(3));
-      } else if (n.kind === 'uncollect') {
+      } else if (n.kind === 'loop') {
         const need = this.loopNeed(n.id);
         if (need.startsWith('in:')) this.guarded.add(need.slice(3));
         // What neither form can say yet: these run whether or not their lists turn out to be needed.
         if (need === 'lazy') this.eager.push(n.id);
-        const index = a.flowWire({ node: n.id, port: 'flow' }).stack.length - 1;
-        for (const k of this.closing.get(n.id) ?? []) {
-          if (a.flowWire(k.flow).outside !== index) continue;
+        for (const k of this.filling.get(n.id) ?? []) {
+          if (k.outside !== n.in.length) continue;
           const own = this.need(k.id);
           // A list wanted only when another loop takes a step is filled for nothing if that loop takes none.
           // Not so if the other loop has the same steps as this one: then no steps there means no pushes here.
           // Nor if the value it gathers is worked out on every step anyway, for something else: the push costs nothing.
           const sameSteps = own.startsWith('in:') && this.sameSteps(own.slice(3)) === this.sameSteps(n.id);
-          const madeAnyway = this.live.has(k.value.node) && (a.node(k.value.node).kind !== 'op' || this.needOf(k.value, k) === 'always');
+          const madeAnyway = 'lit' in k.value || (this.live.has(k.value.ref) && (!isOp(t.item(k.value.ref)) || this.needOf(k.value.ref, k) === 'always'));
           if (own !== need && !sameSteps && !madeAnyway) this.eager.push(k.id);
         }
         // A loop over saved values makes the first loop work all of them out. That is only right if
         // every step of this loop uses each one. If a saved value is used only now and then, the
         // first loop may have worked it out for nothing.
-        if (this.made.reads.has(n.id)) {
-          const fields = (this.made.fields.get(n.id) ?? []).filter((f) => this.live.has(f.node));
-          const always = fields.length ? fields.every((f) => this.need(f.node) === 'always') : this.needOf({ node: n.id, port: 'el' }) === 'always';
-          if (!always) this.eager.push(n.source.node);
+        if (this.made.reads.has(n.id) && 'ref' in n.over) {
+          const fields = (this.made.fields.get(n.id) ?? []).filter((f) => this.live.has(f.def));
+          const always = fields.length ? fields.every((f) => this.need(f.def) === 'always') : this.needOf(n.id) === 'always';
+          if (!always) this.eager.push(n.over.ref);
         }
       }
     }
   }
 
   /**
-   * A name shared by flows that take the same steps in the same body: two
+   * A name shared by loops that take the same steps in the same block: two
    * loops over one list, or a loop over a list that another loop filled with
    * one entry per step (as a second loop over saved values does).
    */
-  private sameSteps(flow: FlowId): string {
-    const a = this.a, u = a.uncollect(flow);
-    const body = a.flowWire({ node: flow, port: 'flow' }).stack.length - 1;
-    const source = a.node(u.source.node);
-    if (source.kind === 'collect' && source.flow.port === 'flow' && a.stack(u.source).length === body) return this.sameSteps(source.flow.node);
-    return `${refKey(u.source)}@${body}`;
+  private sameSteps(loop: Id): string {
+    const u = this.t.loop(loop), depth = u.in.length;
+    const source = 'ref' in u.over ? this.t.item(u.over.ref) : undefined;
+    if (source?.kind === 'fill' && source.how === 'list' && source.site.length === source.outside + 1 && source.outside === depth) return this.sameSteps(source.site[source.outside]);
+    return `${'ref' in u.over ? u.over.ref : JSON.stringify(u.over.lit)}@${depth}`;
   }
 
-  /** When the value of an op, a named constant or a collect is needed, per step of the body it lives in. */
-  private need(id: NodeId): Need {
-    return this.needOf({ node: id, port: 'out' });
+  /** When the value of a definition or a fill is needed, per step of the block it belongs to. */
+  private need(id: Id): Need {
+    return this.needOf(id);
   }
 
-  /** The same for any value wire, an element included. With `except`: as if that user were not there. */
-  private needOf(wire: Ref, except?: Node): Need {
-    const had = except ? undefined : this.needs.get(refKey(wire));
+  /** The same for any value, the entry of a loop included. With `except`: as if that user were not there. */
+  private needOf(id: Id, except?: Item): Need {
+    const had = except ? undefined : this.needs.get(id);
     if (had) return had;
-    const a = this.a, depth = a.stack(wire).length;
-    // A use in the same body passes its own need on. A use one loop down, on every step of that loop,
+    const depth = this.t.depth({ ref: id });
+    // A use in the same block passes its own need on. A use one loop down, on every step of that loop,
     // means "when that loop takes a step". Anything else is only known at the use.
-    const from = (stack: FlowId[], user: () => Need): Need => (stack.length === depth ? user() : stack.length === depth + 1 && user() === 'always' ? `in:${stack[depth]}` : 'lazy');
+    const from = (path: Path, user: () => Need): Need => (path.length === depth ? user() : path.length === depth + 1 && user() === 'always' ? `in:${path[depth]}` : 'lazy');
     let need: Need | undefined;
-    if (this.program.outputs.some((o) => refKey(o.value) === refKey(wire))) need = 'always';
-    for (const m of this.users.get(refKey(wire)) ?? []) {
+    if (this.fn.results.some((r) => 'ref' in r.value && r.value.ref === id)) need = 'always';
+    for (const m of this.users.get(id) ?? []) {
       if (m === except) continue;
-      if (m.kind === 'op') need = both(need, from(a.stack({ node: m.id, port: 'out' }), () => this.need(m.id)));
-      else if (m.kind === 'collect') need = both(need, from(a.flowWire(m.flow).stack, () => 'always'));
-      else if (m.kind === 'uncollect') need = both(need, from(a.flowWire({ node: m.id, port: 'flow' }).stack.slice(0, -1), () => this.loopNeed(m.id)));
+      if (m.kind === 'def') need = both(need, from(m.in, () => this.need(m.id)));
+      else if (m.kind === 'fill') need = both(need, from(m.site, () => 'always'));
+      else if (m.kind === 'loop') need = both(need, from(m.in, () => this.loopNeed(m.id)));
     }
     if (except) return need ?? 'lazy'; // asked without one of its users: not something to remember
     need ??= 'always';
-    this.needs.set(refKey(wire), need);
+    this.needs.set(id, need);
     return need;
   }
 
-  /** When the loop over a flow is needed, per step of the body the loop sits in: when any of its lists is. */
-  private loopNeed(flow: FlowId): Need {
-    const had = this.loopNeeds.get(flow);
+  /** When a loop is needed, per step of the block it is written in: when any of its lists is. */
+  private loopNeed(loop: Id): Need {
+    const had = this.loopNeeds.get(loop);
     if (had) return had;
-    const index = this.a.flowWire({ node: flow, port: 'flow' }).stack.length - 1;
+    const depth = this.t.loop(loop).in.length;
     let need: Need | undefined;
-    for (const k of this.closing.get(flow) ?? []) {
-      const outside = this.a.flowWire(k.flow).outside;
-      // a list that lives further out is being filled for an outer loop: that is why this body runs at all
-      need = both(need, outside < index ? 'always' : this.need(k.id));
-    }
+    // a list that belongs further out is being filled for an outer loop: that is why this block runs at all
+    for (const k of this.filling.get(loop) ?? []) need = both(need, k.outside < depth ? 'always' : this.need(k.id));
     need ??= 'always';
-    this.loopNeeds.set(flow, need);
+    this.loopNeeds.set(loop, need);
     return need;
   }
 
-  /** Whether an op has to wait until it is needed: it is costly, or it needs something that waits. */
-  private mustWait(id: NodeId): boolean {
+  /** Whether a definition has to wait until it is needed: it is costly, or it needs something that waits. */
+  private mustWait(id: Id): boolean {
     const had = this.waits.get(id);
     if (had !== undefined) return had;
-    const n = this.a.node(id);
+    const n = this.t.item(id);
     let waits = false;
-    if (n.kind === 'op' && this.need(id) !== 'always') {
-      const depth = this.a.stack({ node: id, port: 'out' }).length;
+    if (isOp(n) && this.need(id) !== 'always') {
       const costly = n.op.kind === 'method' || (n.op.kind === 'call' && !n.op.fn.startsWith('Math.'));
-      waits = costly || n.args.some((r) => r.port === 'out' && (this.a.stack(r).length === depth ? this.mustWait(r.node) : this.isLazy(r.node)));
+      const waiting = (v: Val) => 'ref' in v && this.t.item(v.ref).kind !== 'loop' && (this.t.depth(v) === n.in.length ? this.mustWait(v.ref) : this.isLazy(v.ref));
+      waits = costly || n.args.some(waiting);
     }
     this.waits.set(id, waits);
     return waits;
   }
 
-  /** Whether a node is written as a `once` cell. */
-  private isLazy(id: NodeId): boolean {
-    return this.planned && this.a.node(id).kind === 'op' && this.need(id) === 'lazy' && this.mustWait(id);
+  /** Whether a definition is written as a `once` cell. */
+  private isLazy(id: Id): boolean {
+    return this.planned && isOp(this.t.item(id)) && this.need(id) === 'lazy' && this.mustWait(id);
   }
 
-  /** The `if` block an op or named constant is written in: the flow whose loop the block holds. */
-  private homeOf(id: NodeId): FlowId | undefined {
+  /** The `if` block a definition is written in: the loop the block holds. */
+  private homeOf(id: Id): Id | undefined {
     if (!this.planned) return undefined;
     const need = this.need(id);
     if (!need.startsWith('in:')) return undefined;
-    const flow = need.slice(3);
-    return this.guarded.has(flow) ? flow : this.loopHome(flow); // no block of its own: it goes where its loop goes
+    const loop = need.slice(3);
+    return this.guarded.has(loop) ? loop : this.loopHome(loop); // no block of its own: it goes where its loop goes
   }
 
   /** The `if` block a whole loop is written in, when its lists are only needed by another loop. */
-  private loopHome(flow: FlowId): FlowId | undefined {
+  private loopHome(loop: Id): Id | undefined {
     if (!this.planned) return undefined;
-    const need = this.loopNeed(flow);
+    const need = this.loopNeed(loop);
     return need.startsWith('in:') ? need.slice(3) : undefined;
   }
 
   private once(): string {
-    return (this.onceName ??= this.fresh('once'));
+    return (this.onceName ??= this.names.fresh('once'));
   }
 
   /** The helper functions the compiled code calls, as source text: empty unless a `once` cell was used. */
@@ -622,23 +553,23 @@ class Compiler {
   }
 
   /**
-   * Groups the collects that need a loop in one body into loops.
+   * Groups the fills that need a loop in one block into `for`s.
    *
-   * Collects over the same flow share a loop when they can. They cannot when
-   * one of them depends, however indirectly, on the finished list of another:
-   * that one has to wait for a later loop over the same flow. Two flows can
-   * also wait on each other: flow A needs a list from flow B, which needs a
-   * different list from flow A. Then one of them has to go first with only
-   * part of its collects.
+   * Fills of the same loop share a `for` when they can. They cannot when one
+   * of them depends, however indirectly, on the finished list of another:
+   * that one has to wait for a later pass over the same loop. Two loops can
+   * also wait on each other: loop A needs a list from loop B, which needs a
+   * different list from loop A. Then one of them has to go first with only
+   * part of its fills.
    *
-   * So the loops are scheduled one at a time. A collect is ready when every
-   * list it waits for is finished. Each round picks a flow and gives it a
-   * loop holding all its ready collects: a flow whose collects are all ready
-   * if there is one (that loop is whole, so nothing is lost by running it),
-   * otherwise the flow of the earliest ready collect. A flow's first loop is
+   * So the `for`s are scheduled one at a time. A fill is ready when every
+   * list it waits for is finished. Each round picks a loop and gives it a
+   * `for` holding all its ready fills: a loop whose fills are all ready if
+   * there is one (that `for` is whole, so nothing is lost by running it),
+   * otherwise the loop of the earliest ready fill. A loop's first `for` is
    * pass 0, its next pass 1, and so on.
    */
-  private phases(units: Unit[], dependencies: (u: Unit) => Unit[]): Map<string, Loop> {
+  private phases(units: Unit[], dependencies: (u: Unit) => Unit[]): Map<string, For> {
     // every target a unit depends on, directly or through other units
     const upstream = new Map<string, Set<Unit>>();
     const reach = (u: Unit): Set<Unit> => {
@@ -652,22 +583,22 @@ class Compiler {
       }
       return s;
     };
-    const position = (u: Unit) => this.a.position(u.node.id);
+    const position = (u: Unit) => this.t.position(u.item.id);
     let waiting = units.filter((u) => u.kind === 'target').sort((x, y) => position(x) - position(y));
     const finished = new Set<Unit>();
-    const passes = new Map<FlowId, number>();
-    const byUnit = new Map<string, Loop>();
+    const passes = new Map<Id, number>();
+    const byUnit = new Map<string, For>();
     while (waiting.length) {
       const ready = waiting.filter((u) => [...reach(u)].every((d) => finished.has(d)));
-      if (!ready.length) throw new Error('compile: collects wait on each other in a circle');
-      const whole = ready.find((u) => waiting.every((w) => w.flow !== u.flow || ready.includes(w)));
-      const flow = (whole ?? ready[0]).flow!;
-      const targets = ready.filter((u) => u.flow === flow);
-      const pass = passes.get(flow) ?? 0;
-      passes.set(flow, pass + 1);
-      const loop: Loop = { key: `loop:${flow}:${pass}`, flow, pass, source: targets[0].source!, targets };
+      if (!ready.length) throw new Error('compile: fills wait on each other in a circle');
+      const whole = ready.find((u) => waiting.every((w) => w.loop !== u.loop || ready.includes(w)));
+      const loop = (whole ?? ready[0]).loop!;
+      const targets = ready.filter((u) => u.loop === loop);
+      const pass = passes.get(loop) ?? 0;
+      passes.set(loop, pass + 1);
+      const l: For = { key: `for:${loop}:${pass}`, loop, pass, source: targets[0].source!, targets };
       for (const u of targets) {
-        byUnit.set(u.key, loop);
+        byUnit.set(u.key, l);
         finished.add(u);
       }
       waiting = waiting.filter((u) => !finished.has(u));
@@ -675,122 +606,103 @@ class Compiler {
     return byUnit;
   }
 
-  /** The JavaScript an op stands for. */
-  private expression(n: NodeOf<'op'>, value: (r: Ref) => js.Expr): js.Expr {
-    const args = n.args.map(value);
-    switch (n.op.kind) {
-      case 'binary':
-        return { t: 'binary', op: n.op.operator, left: args[0], right: args[1] };
-      case 'unary':
-        return { t: 'unary', op: n.op.operator, arg: args[0] };
-      case 'call':
-        return { t: 'call', callee: js.path(n.op.fn), args };
-      case 'method':
-        return { t: 'call', callee: { t: 'member', object: args[0], name: n.op.name }, args: args.slice(1) };
-      case 'field':
-        return { t: 'member', object: args[0], name: n.op.name };
-      case 'index':
-        return { t: 'index', object: args[0], index: args[1] };
-      case 'array':
-        return { t: 'array', items: args };
-      case 'object':
-        return { t: 'object', props: n.op.keys.map((k, i) => [k, args[i]] as [string, js.Expr]) };
-    }
+  /** The JavaScript a definition stands for. */
+  private expression(n: Def, value: (v: Val) => js.Expr): js.Expr {
+    return n.op.kind === 'const' ? js.lit(n.op.value) : js.op(n.op, n.args.map(value));
   }
 
-  /** The top of the walk: the function body, asked for the outputs. */
-  private top(finish?: (value: (r: Ref) => js.Expr) => js.Stmt[]): js.Stmt[] {
-    return this.body([], { values: this.program.outputs.map((o) => o.value), pushes: [], through: [] }, finish);
+  /** The top of the walk: the function body, asked for the results. */
+  private top(finish?: (value: (v: Val) => js.Expr) => js.Stmt[]): js.Stmt[] {
+    return this.body([], { values: this.fn.results.map((r) => r.value), pushes: [], through: [] }, finish);
   }
 
   /**
-   * Rewrites the program until no flow needs a second pass: each one found
-   * (outermost first) is given a flow of its own over what the first pass
-   * saved. Returns the program that is then emitted.
+   * Step 1. Rewrites the function until no loop needs a second pass: each
+   * one found (outermost first) is given a loop of its own over what the
+   * first pass saved. Returns the function that is then emitted.
    */
-  lower(): Program {
+  lower(): Flat {
     for (let round = 0; ; round++) {
-      if (round > 500) throw new Error('compile: giving second passes their own flows did not finish');
+      if (round > 500) throw new Error('compile: giving second passes their own loops did not finish');
       this.dry = true;
       this.split = undefined;
       this.top();
       this.dry = false;
       if (!this.split) break;
-      this.program = replay(this.a, this.split, this.made, (n, find) => {
-        this.find = find;
+      this.fn = replay(this.t, this.split, this.made, (n, find) => {
+        this.names.find = find;
         return this.nameOf(n);
       });
       this.rewrites++;
-      this.a = analyze(this.program);
-      this.find = (id) => this.a.node(id);
+      this.t = table(this.fn);
+      this.names.find = (id) => this.t.item(id);
     }
     // A loop over saved records unpacks them in its header, as long as the record is not also used whole.
-    const byId = new Map(this.program.nodes.map((n) => [n.id, n]));
-    const live = new Set<NodeId>();
-    const reach = (id: NodeId) => {
-      if (live.has(id)) return;
-      live.add(id);
-      for (const i of inputRefs(byId.get(id)!)) reach(i.ref.node);
-    };
-    this.program.outputs.forEach((o) => reach(o.value.node));
-    for (const [u, fields] of this.made.fields) {
-      const used = fields.filter((f) => live.has(f.node)).sort((x, y) => x.at - y.at);
-      const whole = [...live].some((id) => !used.some((f) => f.node === id) && inputRefs(byId.get(id)!).some((i) => i.ref.node === u && i.ref.port === 'el'));
-      if (used.length && !whole) this.unpacked.set(u, used);
+    const live = this.reachable();
+    for (const [loop, fields] of this.made.fields) {
+      const used = fields.filter((f) => live.has(f.def)).sort((x, y) => x.at - y.at);
+      const whole = [...live].some((id) => !used.some((f) => f.def === id) && reads(this.t.item(id)).some((v) => 'ref' in v && v.ref === loop));
+      if (used.length && !whole) this.unpacked.set(loop, used);
     }
-    return this.program;
+    return this.fn;
   }
 
+  /** The function after step 1, without what the rewrite left unused, and written out with the names the JavaScript will use. */
+  lowered(): { fn: Fn; text: string } {
+    const flat = this.lower();
+    const live = this.reachable();
+    const fn = nest({ ...flat, items: flat.items.filter((n) => n.kind === 'param' || live.has(n.id)) });
+    return { fn, text: printIL(fn, { names: this.names, unpacked: this.unpacked }) };
+  }
+
+  /** Steps 2 to 4: when things run, their order, their names. */
   compile(): js.Stmt {
-    const program = this.lower();
+    const fn = this.lower();
     this.plan();
-    const params = program.nodes.filter((n) => n.kind === 'input').map((n) => n.name);
+    const params = fn.items.flatMap((n) => (n.kind === 'param' ? [n.name] : []));
     const body = this.top((value) => {
-      if (program.outputs.length === 1) return [{ t: 'return', expr: value(program.outputs[0].value) }];
-      return [{ t: 'return', expr: { t: 'object', props: program.outputs.map((o) => [o.name, value(o.value)] as [string, js.Expr]) } }];
+      if (fn.results.length === 1) return [{ t: 'return', expr: value(fn.results[0].value) }];
+      return [{ t: 'return', expr: { t: 'object', props: fn.results.map((r) => [r.name, value(r.value)] as [string, js.Expr]) } }];
     });
-    return { t: 'function', name: program.name, params, body };
+    return { t: 'function', name: fn.name, params, body };
   }
 }
 
 /**
- * The program as it is just before code is emitted: the same meaning, with
- * every second pass over a flow turned into a flow of its own that walks
- * what the first pass saved (store.ts). `rewrites` counts how many times
- * that was done, and `saved` the lists introduced to do it. For tests and
- * for looking at.
+ * The function as it is after step 1: the same meaning, with every second
+ * pass over a loop turned into a loop of its own that walks what the first
+ * pass saved (store.ts). `rewrites` counts how many times that was done,
+ * and `saved` the lists introduced to do it. For tests and for looking at.
  */
-export function lower(program: Program): { program: Program; rewrites: number; saved: number } {
-  const c = new Compiler(program);
-  return { program: c.lower(), rewrites: c.rewrites, saved: c.savedLists };
+export function lowerIL(fn: Fn): { fn: Fn; rewrites: number; saved: number; text: string } {
+  const c = new Compiler(fn);
+  return { ...c.lowered(), rewrites: c.rewrites, saved: c.savedLists };
 }
 
-/** The compiled program as a syntax tree: one function declaration. Any helper it calls is not included. */
-export function compileToAst(program: Program): js.Stmt {
-  return new Compiler(program).compile();
+/** The compiled function as a syntax tree: one function declaration. Any helper it calls is not included. */
+export function compileILToAst(fn: Fn): js.Stmt {
+  return new Compiler(fn).compile();
 }
 
 /**
- * The compiled program, with what the compiler can say about it:
- *   source  the JavaScript, as `compile` returns it
- *   eager   loops and collects that run even though their lists may turn out
+ * The compiled function, with what the back end can say about it:
+ *   source  the JavaScript, as `compileIL` returns it
+ *   eager   loops and fills that run even though their lists may turn out
  *           not to be needed, because neither an `if` block nor a `once` cell
- *           can hold them yet. Empty for most programs.
+ *           can hold them yet. Empty for most functions.
  */
-export function compileDetails(program: Program): { source: string; eager: NodeId[] } {
-  const c = new Compiler(program);
+export function compileILDetails(fn: Fn): { source: string; eager: Id[] } {
+  const c = new Compiler(fn);
   const ast = c.compile();
   const helpers = c.helpers();
   return { source: (helpers ? `${helpers}\n` : '') + js.print(ast), eager: c.eager };
 }
 
 /**
- * The compiled program as JavaScript source: one function, named after the
- * program, taking the inputs in order. It returns the output, or an object
- * of the outputs if there are several. If the function needs the `once`
- * helper, that comes first. Throws ProgramError if the program is not well
- * formed.
+ * The compiled function as JavaScript source: one function, taking the
+ * parameters in order. It returns the result, or an object of the results
+ * if there are several. If it needs the `once` helper, that comes first.
  */
-export function compile(program: Program): string {
-  return compileDetails(program).source;
+export function compileIL(fn: Fn): string {
+  return compileILDetails(fn).source;
 }

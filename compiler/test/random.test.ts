@@ -226,7 +226,7 @@ test('1000 random programs: compiled code agrees with the interpreter, and each 
       assert.deepEqual(run(program, inputs, externs), expected);
       // the program as rewritten for its second passes still means the same
       const lowered = lower(program);
-      assert.deepEqual(interpret(lowered.program, inputs, externs), meaning, 'the rewritten program means something else');
+      assert.deepEqual(interpretIL(lowered.fn, inputs, externs), meaning, 'the rewritten program means something else');
       if (lowered.rewrites) passes++;
       if (lowered.saved) saved++;
 

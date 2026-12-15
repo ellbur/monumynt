@@ -13,7 +13,7 @@ import { parseDiagram } from '../../render/src/dsl/index.js';
 import { layout } from '../../render/src/layout/index.js';
 import { render } from '../../render/src/model.js';
 import { svgRenderer } from '../../render/src/svg/index.js';
-import { compile } from '../src/compile.js';
+import { compile } from '../src/pipeline.js';
 import { toDiagram } from '../src/diagram.js';
 import { examples } from '../src/examples.js';
 import * as js from '../src/js.js';
