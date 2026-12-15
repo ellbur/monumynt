@@ -14,12 +14,18 @@
 //               flow, in its colour: a relationship, not a wire
 //   collect     a closing bracket
 //   join        the join symbol
+//   split       a box naming the cases, left to right. Under it each case
+//               has its case wire, with the case's value (if it has one)
+//               just left of it
+//   merge       the cases' values running into one, each case wire ending
+//               beside its value
 //
 // Left to right carries meaning in the language: a flow wire sits left of
 // the values in it. The `order` lines at the end ask the layout for that.
 
 import { analyze, isPrefix } from './analyze.js';
-import { argName, inputRefs, outputPorts, refKey, type BinaryOperator, type Json, type Node, type NodeOf, type Program, type Ref } from './program.js';
+import { casesOf } from './ops.js';
+import { argName, caseOfPort, inputRefs, outputPorts, refKey, type BinaryOperator, type Json, type Node, type NodeOf, type Program, type Ref } from './program.js';
 
 const SYMBOL: Partial<Record<BinaryOperator, string>> = { '*': '×', '/': '÷', '-': '−', '===': '=', '!==': '≠', '<=': '≤', '>=': '≥' };
 
@@ -40,7 +46,7 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
   const uses = new Map<string, Array<{ node: Node; input: string }>>();
   for (const n of program.nodes)
     for (const i of inputRefs(n)) {
-      if (n.kind === 'uncollect' && i.name === 'within') continue;
+      if ((n.kind === 'uncollect' || n.kind === 'split') && i.name === 'within') continue;
       const k = refKey(i.ref);
       if (!uses.has(k)) uses.set(k, []);
       uses.get(k)!.push({ node: n, input: i.name });
@@ -58,6 +64,14 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
     ids.set(n.id, id);
   }
   const id = (n: string) => ids.get(n)!;
+  /** A split's output port as the diagram names it: `v0`, `c0` for the first case's value and case. */
+  const port = (r: Ref): string => {
+    const n = a.node(r.node);
+    if (n.kind !== 'split') return r.port;
+    const names = casesOf(n.how);
+    return r.port.endsWith('.case') && names.includes(caseOfPort(r.port)) ? `c${names.indexOf(caseOfPort(r.port))}` : `v${names.indexOf(r.port)}`;
+  };
+  const splitOf = (m: NodeOf<'merge'>) => a.node(m.arms[0].case.node) as NodeOf<'split'>;
 
   // A plain constant that feeds one op is written into that op's label instead of being drawn.
   const folded = (r: Ref): Json | undefined => {
@@ -116,26 +130,44 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
       case 'join':
         lines.push(`${id(n.id)} join`);
         break;
+      case 'split': {
+        const names = casesOf(n.how);
+        const label = n.how.kind === 'tagged' ? `${n.how.field}: ${names.join(' | ')}` : names.join(' | ');
+        const ports = names.flatMap((_, i) => [...(n.how.kind === 'tagged' ? [`v${i}`] : []), `c${i}:case`]);
+        lines.push(`${id(n.id)} ${quote(label)} (in) -> (${ports.join(' ')})`);
+        break;
+      }
+      case 'merge': {
+        // arms in the split's order, so the wires between the two run straight
+        const names = casesOf(splitOf(n).how);
+        const arms = n.arms.map((arm, i) => ({ i, at: names.indexOf(caseOfPort(arm.case.port)) })).sort((x, y) => x.at - y.at);
+        lines.push(`${id(n.id)} "merge" (${arms.map(({ i }) => `v${i} c${i}:case`).join(' ')}) -> (out) { ${arms.map(({ i }) => `v${i} -> out`).join(', ')} }`);
+        break;
+      }
     }
   }
 
   // -- Wires: one line per output port, to everything it feeds ---------------
   for (const n of program.nodes)
-    for (const { port } of outputPorts(n)) {
-      const r = { node: n.id, port };
+    for (const p of outputPorts(n)) {
+      const r = { node: n.id, port: p.port };
       if (isFolded(r)) continue;
       const ends = [
         ...(uses.get(refKey(r)) ?? []).map((u) => `${id(u.node.id)}.${u.input}`),
         ...outputsOf(r).map((o) => quote(o.name)),
       ];
       if (ends.length === 0) continue;
-      const from = n.kind === 'input' ? quote(n.name) : `${id(n.id)}.${port}`;
+      const from = n.kind === 'input' ? quote(n.name) : `${id(n.id)}.${port(r)}`;
       lines.push(`${from} -> ${ends.join(', ')}`);
     }
 
   // -- Opened within another flow: a dotted line from that flow, in its colour
   for (const n of program.nodes)
-    if (n.kind === 'uncollect' && n.within) lines.push(`wire ${id(n.within.node)}.${n.within.port} ~~ ${id(n.id)}.flow :flow`, `${id(n.id)} below ${id(n.within.node)}`);
+    if ((n.kind === 'uncollect' || n.kind === 'split') && n.within) {
+      const kind = a.node(n.within.node).kind === 'split' ? 'case' : 'flow';
+      const to = n.kind === 'uncollect' ? `${id(n.id)}.flow` : `${id(n.id)}.in`;
+      lines.push(`wire ${id(n.within.node)}.${port(n.within)} ~~ ${to} :${kind}`, `${id(n.id)} below ${id(n.within.node)}`);
+    }
 
   // -- Left to right: a flow wire, then what is inside it --------------------
   if (options.order ?? true) {
@@ -147,6 +179,8 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
           return a.flowWire({ node: n.id, port: 'flow' }).stack.slice(0, -1);
         case 'join':
           return a.flowWire(n.outer).stack;
+        case 'split':
+          return a.caseWire({ node: n.id, port: outputPorts(n).find((p) => p.kind === 'case')!.port }).slice(0, -1);
         default:
           return a.stack({ node: n.id, port: 'out' });
       }
@@ -157,8 +191,20 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
       // The op and const boxes inside this flow, and the flows opened inside it, stay right of its wire.
       for (const n of program.nodes) {
         if (n === u || !drawn(n) || !isPrefix(stack, home(n))) continue;
-        if (n.kind === 'op' || n.kind === 'const') lines.push(`order wire ${id(u.id)}.flow < ${id(n.id)}`);
+        if (n.kind === 'op' || n.kind === 'const' || n.kind === 'split' || n.kind === 'merge') lines.push(`order wire ${id(u.id)}.flow < ${id(n.id)}`);
         if (n.kind === 'uncollect') lines.push(`order wire ${id(u.id)}.flow < wire ${id(n.id)}.flow`);
+      }
+    }
+    // A case wire sits right of what is inside its case.
+    for (const s of program.nodes) {
+      if (s.kind !== 'split') continue;
+      for (const p of outputPorts(s)) {
+        if (p.kind !== 'case') continue;
+        const r = { node: s.id, port: p.port }, stack = a.caseWire(r);
+        for (const n of program.nodes) {
+          if (n === s || !drawn(n) || !isPrefix(stack, home(n))) continue;
+          if (n.kind === 'op' || n.kind === 'const' || n.kind === 'split' || n.kind === 'merge') lines.push(`order ${id(n.id)} < wire ${id(s.id)}.${port(r)}`);
+        }
       }
     }
   }

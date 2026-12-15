@@ -69,10 +69,16 @@ export interface Made {
   fields: Map<Id, Array<{ key: string; def: Id; at: number }>>;
   /** The same, from the field read's side. */
   fieldOf: Map<Id, { loop: Id; key: string; at: number }>;
+  /**
+   * Things both passes may work out, each for itself: the first pass only
+   * works them out in one case of a split, so it cannot simply save them on
+   * every step. (Not handled yet: see `twice` in compile.ts.)
+   */
+  repeated: Set<Id>;
   count: number;
 }
 
-export const nothingMade = (): Made => ({ aliasOf: new Map(), elementIs: new Map(), reads: new Set(), saved: new Set(), fields: new Map(), fieldOf: new Map(), count: 0 });
+export const nothingMade = (): Made => ({ aliasOf: new Map(), elementIs: new Map(), reads: new Set(), saved: new Set(), fields: new Map(), fieldOf: new Map(), repeated: new Set(), count: 0 });
 
 /** How the second pass walks a loop: over the original list again, or over what the first pass saved. */
 type Shape = { kind: 'again' } | { kind: 'saved'; list: Id; values: Id[] };
@@ -100,24 +106,29 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
   const find = (id: Id) => addedById.get(id) ?? t.item(id);
   const name = (id: Id) => nameOf(find(id), find);
 
-  // 1. What the first pass works out anyway.
+  // 1. What the first pass works out anyway, on every step. The value for
+  //    one case of a choice is not that: the first pass works it out only
+  //    when the case comes up. Such a value is `maybe` early, and so is
+  //    everything only it needs.
   const earlyValues = new Set<Id>();
   const earlyLoops = new Set<Id>([split.loop]);
-  const markEarly = (v: Val) => {
-    if ('lit' in v || !inside(v) || earlyValues.has(v.ref)) return;
-    earlyValues.add(v.ref);
+  const maybeEarly = new Set<Id>();
+  const markEarly = (v: Val, sure = true) => {
+    if ('lit' in v || !inside(v)) return;
+    if (earlyValues.has(v.ref) || (!sure && maybeEarly.has(v.ref))) return;
+    (sure ? earlyValues : maybeEarly).add(v.ref);
     const n = t.item(v.ref);
-    if (n.kind === 'def') n.args.forEach(markEarly);
-    else if (n.kind === 'fill') markEarlyFill(n);
+    if (n.kind === 'def') n.args.forEach((arg, i) => markEarly(arg, sure && !(n.op.kind === 'choose' && i > 0)));
+    else if (n.kind === 'fill') markEarlyFill(n, sure);
   };
-  const markEarlyFill = (k: Fill) => {
+  const markEarlyFill = (k: Fill, sure = true) => {
     for (const h of walked(k, false)) {
-      earlyLoops.add(h);
-      markEarly(t.loop(h).over);
+      if (sure) earlyLoops.add(h);
+      markEarly(t.loop(h).over, sure);
     }
-    markEarly(k.value);
+    markEarly(k.value, sure);
   };
-  split.early.forEach(markEarlyFill);
+  split.early.forEach((k) => markEarlyFill(k));
   const isEarly = (id: Id) => (t.item(id).kind === 'loop' ? earlyLoops.has(id) : earlyValues.has(id));
 
   // 2. What the second pass needs of it. Walking back from the late fills:
@@ -137,6 +148,8 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
     seen.add(v.ref);
     const path = t.path(v);
     if (isEarly(v.ref)) return save(path[path.length - 1], v.ref);
+    // worked out by the first pass in some case only: the second pass works it out for itself
+    if (maybeEarly.has(v.ref)) made.repeated.add(made.aliasOf.get(v.ref) ?? v.ref);
     const n = t.item(v.ref);
     if (n.kind === 'def') n.args.forEach(need);
     else if (n.kind === 'fill') needFill(n);

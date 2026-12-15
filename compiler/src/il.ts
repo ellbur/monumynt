@@ -30,15 +30,39 @@
 // loop mentions `total`, which needs `costs`, which the same loop fills.
 // Nothing waits on itself, and that is all that is asked.
 
-import type { Json, Op } from './ops.js';
+import type { Json, Op, SplitKind } from './ops.js';
 
 export type Id = string;
 
 /** A value where it is used: something with an id, or a constant written in place. */
 export type Val = { ref: Id } | { lit: Json };
 
-/** What a definition works out: an op on its arguments, or a constant. */
-export type Work = Op | { kind: 'const'; value: Json };
+/**
+ * What a definition works out: an op on its arguments, a constant, or one
+ * of the two halves of a case split.
+ *
+ * A split is not a block here. It is two kinds of definition, tied
+ * together by the split's id:
+ *
+ *   as       `shape as circle`: the one argument, known to be in that case.
+ *            It has a value only when the argument is in the case, so it may
+ *            only be asked for then. (Everything that reads it is in turn
+ *            only needed by the matching arm of a `choose`: the front end
+ *            sees to that.)
+ *   choose   `choose(shape, circle: a, square: b)`: the first argument says
+ *            which case, then one argument per case, in the order of the
+ *            split's cases. Its value is the argument for that case. The
+ *            other arguments are not needed, and so by rule 2 are not
+ *            worked out.
+ *
+ * `how` says how a value shows its case. Nothing here turns that into a
+ * test: the back end writes the test when it writes the JavaScript.
+ */
+export type Work =
+  | Op
+  | { kind: 'const'; value: Json }
+  | { kind: 'as'; split: Id; how: SplitKind; case: string }
+  | { kind: 'choose'; split: Id; how: SplitKind };
 
 export interface Fn {
   name: string;

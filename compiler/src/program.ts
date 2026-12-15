@@ -6,8 +6,9 @@
 // inputs come from, as a Ref to an output port of another node. One output
 // port may feed any number of inputs: that is one wire, fanned out.
 //
-// Every output port is either a value port or a flow port (see
-// `outputPorts`). Cases are not here yet: this is the list flow only.
+// Every output port is a value port, a flow port or a case port (see
+// `outputPorts`). There is one kind of flow so far, the list flow, and two
+// kinds of case split.
 
 export type NodeId = string;
 
@@ -17,8 +18,8 @@ export interface Ref {
   port: string;
 }
 
-export type { BinaryOperator, Json, Op, UnaryOperator } from './ops.js';
-import type { Json, Op } from './ops.js';
+export type { BinaryOperator, Json, Op, SplitKind, UnaryOperator } from './ops.js';
+import { casesOf, type Json, type Op, type SplitKind } from './ops.js';
 
 /**
  * What an op node does: a plain op, or `sum`, the total of a list of
@@ -46,8 +47,8 @@ export type Node =
    * Opens a value into a flow. Ports: `flow` (the flow wire) and `el` (the
    * value wire that stands for each element).
    *
-   * `within` names a flow this one is nested inside. It is only needed when
-   * the source does not already sit in that flow: opening two unrelated
+   * `within` names a flow (or a case) this one is nested inside. It is only
+   * needed when the source does not already sit there: opening two unrelated
    * lists gives two unrelated flows, and `within` is how the program says
    * which one is the inner loop. `name` names the element.
    */
@@ -55,7 +56,26 @@ export type Node =
   /** Closes a flow: gathers `value`, once per step of `flow`, into a list. Port: `out`. */
   | { id: NodeId; kind: 'collect'; how: 'list'; flow: Ref; value: Ref; name?: string }
   /** Two nested flows become one. No values take part. Port: `out` (a flow). */
-  | { id: NodeId; kind: 'join'; outer: Ref; inner: Ref };
+  | { id: NodeId; kind: 'join'; outer: Ref; inner: Ref }
+  /**
+   * Splits a value into cases. The value itself says which case it is in
+   * (`how`): no test is wired in. Ports, per case: a case port
+   * (`casePort(name)`), and for a tagged split a value port (`name`) that
+   * carries the value, known to be in that case. A yes/no split has nothing
+   * more to hand on than the case itself, so it has case ports only.
+   *
+   * What is worked out from a case's value is inside that case, and stays
+   * there until a merge closes the split. `within` is as for an uncollect:
+   * it puts the split inside a flow or a case its source is not already in.
+   */
+  | { id: NodeId; kind: 'split'; how: SplitKind; source: Ref; within?: Ref }
+  /**
+   * Closes a split: one value out, whichever case it was. Each arm pairs a
+   * case wire with the value for that case, and the arms cover every case
+   * of one split, once each. Only the arm of the case the value is in is
+   * needed. Port: `out`.
+   */
+  | { id: NodeId; kind: 'merge'; arms: Array<{ case: Ref; value: Ref }>; name?: string };
 
 export type NodeOf<K extends Node['kind']> = Extract<Node, { kind: K }>;
 
@@ -71,7 +91,12 @@ export interface Program {
   outputs: Output[];
 }
 
-export type PortKind = 'value' | 'flow';
+export type PortKind = 'value' | 'flow' | 'case';
+
+/** The name of a split's case port for a case. */
+export const casePort = (name: string) => `${name}.case`;
+/** The case a case port is for. */
+export const caseOfPort = (port: string) => port.slice(0, -'.case'.length);
 
 /** The output ports of a node, left to right as they are drawn. */
 export function outputPorts(node: Node): Array<{ port: string; kind: PortKind }> {
@@ -80,13 +105,18 @@ export function outputPorts(node: Node): Array<{ port: string; kind: PortKind }>
       return [{ port: 'flow', kind: 'flow' }, { port: 'el', kind: 'value' }];
     case 'join':
       return [{ port: 'out', kind: 'flow' }];
+    case 'split':
+      return casesOf(node.how).flatMap((name) => [
+        ...(node.how.kind === 'tagged' ? [{ port: name, kind: 'value' as const }] : []),
+        { port: casePort(name), kind: 'case' as const },
+      ]);
     default:
       return [{ port: 'out', kind: 'value' }];
   }
 }
 
-/** The input wires of a node, with the kind each one must be. */
-export function inputRefs(node: Node): Array<{ name: string; ref: Ref; kind: PortKind }> {
+/** The input wires of a node, with the kind each one must be. `inside` is a flow wire or a case wire. */
+export function inputRefs(node: Node): Array<{ name: string; ref: Ref; kind: PortKind | 'inside' }> {
   switch (node.kind) {
     case 'input':
     case 'const':
@@ -95,9 +125,19 @@ export function inputRefs(node: Node): Array<{ name: string; ref: Ref; kind: Por
       return node.args.map((ref, i) => ({ name: argName(i), ref, kind: 'value' as const }));
     case 'uncollect':
       return [
-        ...(node.within ? [{ name: 'within', ref: node.within, kind: 'flow' as const }] : []),
+        ...(node.within ? [{ name: 'within', ref: node.within, kind: 'inside' as const }] : []),
         { name: 'in', ref: node.source, kind: 'value' as const },
       ];
+    case 'split':
+      return [
+        ...(node.within ? [{ name: 'within', ref: node.within, kind: 'inside' as const }] : []),
+        { name: 'in', ref: node.source, kind: 'value' as const },
+      ];
+    case 'merge':
+      return node.arms.flatMap((arm, i) => [
+        { name: `v${i}`, ref: arm.value, kind: 'value' as const },
+        { name: `c${i}`, ref: arm.case, kind: 'case' as const },
+      ]);
     case 'collect':
       return [{ name: 'flow', ref: node.flow, kind: 'flow' }, { name: 'el', ref: node.value, kind: 'value' }];
     case 'join':

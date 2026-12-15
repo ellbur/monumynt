@@ -1,19 +1,28 @@
 // Typed handles for writing programs by hand. The program itself is plain
-// data with string port names (program.ts); the builder hands back `Value`
-// and `Flow` handles, so a port name is never spelled out and TypeScript
-// refuses a flow where a value belongs.
+// data with string port names (program.ts); the builder hands back `Value`,
+// `Flow` and `Case` handles, so a port name is never spelled out and
+// TypeScript refuses a flow where a value belongs.
 //
 //   const b = new Builder('fahrenheit');
 //   const each = b.uncollect(b.input('temps'), { name: 'c' });
 //   const f = b.binary('+', b.binary('*', each.el, 1.8), 32);
 //   const program = b.finish({ fahrenheit: b.collect(each.flow, f) });
 //
+// A case split hands back one handle per case, and a merge closes it:
+//
+//   const b = new Builder('shipping');
+//   const order = b.input('order');
+//   const express = b.yesNo(b.field(order, 'express'));
+//   const cost = b.merge([[express.yes, b.binary('*', b.field(order, 'weight'), 3)], [express.no, 5]]);
+//   const program = b.finish({ cost });
+//
 // Sharing is by handle: use one handle twice and both uses are one wire.
 
-import type { BinaryOperator, Json, Node, NodeId, NodeOp, Program, Ref, UnaryOperator } from './program.js';
+import { casePort, type BinaryOperator, type Json, type Node, type NodeId, type NodeOp, type Program, type Ref, type UnaryOperator } from './program.js';
 
 export type Value = Ref & { readonly kind: 'value' };
 export type Flow = Ref & { readonly kind: 'flow' };
+export type Case = Ref & { readonly kind: 'case' };
 
 /** A value handle, or a plain number, string, boolean or null, which becomes a const node. */
 export type Arg = Value | number | string | boolean | null;
@@ -99,16 +108,16 @@ export class Builder {
   /** Gives the node behind a value a name, which the compiled code uses for its variable. */
   named(name: string, value: Value): Value {
     const node = this.nodes.find((n) => n.id === value.node)!;
-    if (node.kind === 'input' || node.kind === 'join') throw new Error(`${node.id} cannot be renamed`);
+    if (node.kind === 'input' || node.kind === 'join' || node.kind === 'split') throw new Error(`${node.id} cannot be renamed`);
     node.name = name;
     return value;
   }
 
   /**
    * Opens a list into a list flow and an element. `name` names the element;
-   * `within` nests the new flow inside another one (see program.ts).
+   * `within` nests the new flow inside another flow or a case (see program.ts).
    */
-  uncollect(source: Arg, opts: { name?: string; within?: Flow } = {}): { flow: Flow; el: Value } {
+  uncollect(source: Arg, opts: { name?: string; within?: Flow | Case } = {}): { flow: Flow; el: Value } {
     const id = this.id('uncollect');
     this.nodes.push({
       id, kind: 'uncollect', flow: 'list', source: this.arg(source),
@@ -130,6 +139,35 @@ export class Builder {
     const id = this.id('join');
     this.nodes.push({ id, kind: 'join', outer: plain(outer), inner: plain(inner) });
     return { node: id, port: 'out', kind: 'flow' };
+  }
+
+  /**
+   * Splits a value into two cases: `yes` if it is true (as JavaScript's `if`
+   * takes it), `no` otherwise. `within` puts the split inside a flow or a
+   * case the value is not already in.
+   */
+  yesNo(source: Arg, opts: { within?: Flow | Case } = {}): { yes: Case; no: Case } {
+    const id = this.id('split');
+    this.nodes.push({ id, kind: 'split', how: { kind: 'yesNo' }, source: this.arg(source), ...(opts.within ? { within: plain(opts.within) } : {}) });
+    return { yes: { node: id, port: casePort('yes'), kind: 'case' }, no: { node: id, port: casePort('no'), kind: 'case' } };
+  }
+
+  /**
+   * Splits a record by the case its `field` names: `b.tagged(shape, 'kind',
+   * ['circle', 'square'])` gives `circle` and `square`, each with the case
+   * wire and the record itself, known to be in that case.
+   */
+  tagged<K extends string>(source: Arg, field: string, cases: readonly K[], opts: { within?: Flow | Case } = {}): Record<K, { value: Value; case: Case }> {
+    const id = this.id('split');
+    this.nodes.push({ id, kind: 'split', how: { kind: 'tagged', field, cases: [...cases] }, source: this.arg(source), ...(opts.within ? { within: plain(opts.within) } : {}) });
+    return Object.fromEntries(cases.map((name) => [name, { value: this.value(id, name), case: { node: id, port: casePort(name), kind: 'case' } }])) as Record<K, { value: Value; case: Case }>;
+  }
+
+  /** Closes a split: each arm is a case and the value for that case. One value comes out, whichever case it was. */
+  merge(arms: Array<[Case, Arg]>, opts: { name?: string } = {}): Value {
+    const id = this.id('merge');
+    this.nodes.push({ id, kind: 'merge', arms: arms.map(([c, v]) => ({ case: plain(c), value: this.arg(v) })), ...opts });
+    return this.value(id);
   }
 
   /** Closes the program: the named values are its outputs. */

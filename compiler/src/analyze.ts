@@ -7,14 +7,24 @@
 // flows. In the compiled code the stack is exactly the nest of loops a
 // statement sits in.
 //
+// A case split adds to the stack too. What is worked out from a case's value
+// is inside that case, just as an element is inside its flow, so a stack is
+// really "everything this value is inside": flows and cases, outermost
+// first. A case is written `split1:circle`, the split node and the case. A
+// merge takes the case off again. In the compiled code a case is the branch
+// of an `if` (or of `? :`) a statement belongs to.
+//
 // This is also where a program is checked. Problems come back as data
 // (`check`), or thrown together as one ProgramError (`analyze`).
 
-import { isIdentifier } from './ops.js';
-import { inputRefs, outputPorts, refKey, type Node, type NodeId, type NodeOf, type Program, type Ref } from './program.js';
+import { casesOf, isIdentifier } from './ops.js';
+import { caseOfPort, casePort, inputRefs, outputPorts, refKey, type Node, type NodeId, type NodeOf, type Program, type Ref } from './program.js';
 
-/** A flow is named by the uncollect node that opened it. */
+/** A flow is named by the uncollect node that opened it. (Stacks hold cases as well: see `isCase`.) */
 export type FlowId = NodeId;
+
+/** A case in a stack: `split1:circle`. Node ids from the builder never hold a colon. */
+const caseEntry = (split: NodeId, name: string) => `${split}:${name}`;
 
 /**
  * What a flow wire stands for: `stack` is the flow stack of a value directly
@@ -46,10 +56,18 @@ export interface Analysis {
   node(id: NodeId): Node;
   /** Position in `program.nodes`, used to keep output in the author's order. */
   position(id: NodeId): number;
-  /** The flow stack of a value wire. */
+  /** The stack of a value wire: the flows and cases it is inside, outermost first. */
   stack(ref: Ref): FlowId[];
   flowWire(ref: Ref): FlowWire;
+  /** The stack of a value directly in the case a case wire stands for. */
+  caseWire(ref: Ref): FlowId[];
   uncollect(flow: FlowId): NodeOf<'uncollect'>;
+  /** Whether an entry of a stack is a case rather than a flow. */
+  isCase(entry: FlowId): boolean;
+  /** The split and the case an entry of a stack stands for. */
+  caseOf(entry: FlowId): { split: NodeOf<'split'>; name: string };
+  /** The flows of a stack, without the cases: the loops a statement sits in. */
+  flows(stack: FlowId[]): FlowId[];
 }
 
 export const isPrefix = (a: readonly string[], b: readonly string[]) => a.length <= b.length && a.every((x, i) => x === b[i]);
@@ -74,7 +92,7 @@ function run(program: Program): Result {
   if (!isIdentifier(program.name)) problems.push({ message: `the program's name "${program.name}" is not a JavaScript identifier` });
   const inputNames = new Set<string>();
   for (const n of program.nodes) {
-    const name = n.kind === 'join' ? undefined : n.name;
+    const name = n.kind === 'join' || n.kind === 'split' ? undefined : n.name;
     if (name !== undefined && !isIdentifier(name)) problems.push({ node: n.id, message: `${n.id}: the name "${name}" is not a JavaScript identifier` });
     if (n.kind === 'input') {
       if (n.name === program.name) problems.push({ node: n.id, message: `the input ${n.name} has the program's own name` });
@@ -88,6 +106,12 @@ function run(program: Program): Result {
     const arity = n.kind !== 'op' ? undefined : n.op.kind === 'binary' || n.op.kind === 'index' ? 2 : n.op.kind === 'unary' || n.op.kind === 'field' || n.op.kind === 'sum' ? 1 : undefined;
     if (n.kind === 'op' && arity !== undefined && n.args.length !== arity) problems.push({ node: n.id, message: `${n.id}: takes ${arity} argument${arity === 1 ? '' : 's'}, has ${n.args.length}` });
     if (n.kind === 'op' && n.op.kind === 'method' && n.args.length < 1) problems.push({ node: n.id, message: `${n.id}: a method call needs a value to call it on` });
+    if (n.kind === 'split' && n.how.kind === 'tagged') {
+      const cases = n.how.cases;
+      if (cases.length < 2) problems.push({ node: n.id, message: `${n.id}: a split needs at least two cases` });
+      if (new Set(cases).size !== cases.length) problems.push({ node: n.id, message: `${n.id}: two cases have the same name` });
+      if (cases.some((c) => typeof c !== 'string' || c === '' || c.includes(':'))) problems.push({ node: n.id, message: `${n.id}: a case name is a string with no colon in it` });
+    }
   }
   const outputNames = new Set<string>();
   for (const o of program.outputs) {
@@ -96,12 +120,13 @@ function run(program: Program): Result {
   }
 
   // -- Wires: every input comes from a real port of the right kind ---------
-  const wired = (owner: string, ref: Ref, want: 'value' | 'flow'): boolean => {
+  const wired = (owner: string, ref: Ref, want: 'value' | 'flow' | 'case' | 'inside'): boolean => {
     const src = nodes.get(ref.node);
     if (!src) return problems.push({ message: `${owner}: there is no node ${ref.node}` }), false;
     const port = outputPorts(src).find((p) => p.port === ref.port);
     if (!port) return problems.push({ message: `${owner}: ${ref.node} has no output port ${ref.port}` }), false;
-    if (port.kind !== want) return problems.push({ message: `${owner} needs a ${want} wire, but ${refKey(ref)} is a ${port.kind} wire` }), false;
+    if (want === 'inside' ? port.kind === 'value' : port.kind !== want)
+      return problems.push({ message: `${owner} needs a ${want === 'inside' ? 'flow or case' : want} wire, but ${refKey(ref)} is a ${port.kind} wire` }), false;
     return true;
   };
   const sound = new Set<NodeId>(); // nodes whose inputs are all properly wired
@@ -111,11 +136,17 @@ function run(program: Program): Result {
   // -- Flow stacks, in dependency order -------------------------------------
   const values = new Map<string, FlowId[]>();
   const flows = new Map<string, FlowWire>();
+  const cases = new Map<string, FlowId[]>();
+  const caseEntries = new Map<FlowId, { split: NodeOf<'split'>; name: string }>();
   const state = new Map<NodeId, 'visiting' | 'done' | 'failed'>();
   const flowName = (f: FlowId) => {
+    const c = caseEntries.get(f);
+    if (c) return `the ${c.name} case of ${c.split.id}`;
     const u = nodes.get(f) as NodeOf<'uncollect'>;
     return u.name ? `${f} (${u.name})` : f;
   };
+  /** How to get a value out of the innermost thing it is inside. */
+  const close = (f: FlowId) => (caseEntries.has(f) ? 'merge' : 'collect');
 
   /** The deeper of two stacks, or undefined if neither is inside the other. */
   const deeper = (a: FlowId[], b: FlowId[]) => (isPrefix(a, b) ? b : isPrefix(b, a) ? a : undefined);
@@ -145,6 +176,19 @@ function run(program: Program): Result {
 
     const v = (r: Ref) => values.get(refKey(r))!;
     const f = (r: Ref) => flows.get(refKey(r))!;
+    /** The stack a `within` wire asks for: a flow wire's, or a case wire's. */
+    const within = (r: Ref | undefined) => (!r ? [] : (flows.get(refKey(r))?.stack ?? cases.get(refKey(r))!));
+    /** Why two stacks cannot be combined. */
+    const apart = (x: FlowId[], y: FlowId[]) => {
+      let i = 0;
+      while (x[i] === y[i]) i++;
+      const cx = caseEntries.get(x[i]), cy = caseEntries.get(y[i]);
+      if (cx && cy && cx.split === cy.split) return `a value in the ${cx.name} case of ${cx.split.id} with one in the ${cy.name} case: no value is in both. Merge them first.`;
+      return (
+        `values from two flows with no nesting between them (${fork(x, y)}). ` +
+        `Say which is inside the other by opening one \`within\` the other.`
+      );
+    };
     switch (n.kind) {
       case 'input':
       case 'const':
@@ -154,29 +198,59 @@ function run(program: Program): Result {
         let stack: FlowId[] = [];
         for (const a of n.args) {
           const d = deeper(stack, v(a));
-          if (!d)
-            return fail(
-              `${id} combines values from two flows with no nesting between them (${fork(stack, v(a))}). ` +
-                `Say which is the inner loop by opening one uncollect \`within\` the other's flow.`,
-            );
+          if (!d) return fail(`${id} combines ${apart(stack, v(a))}`);
           stack = d;
         }
         values.set(`${id}.out`, stack);
         break;
       }
       case 'uncollect': {
-        const around = n.within ? f(n.within).stack : [];
+        const around = within(n.within);
         const base = deeper(v(n.source), around);
-        if (!base) return fail(`${id}: its source and the flow it is opened within are in unrelated flows (${fork(v(n.source), around)})`);
+        if (!base) return fail(`${id}: its source and what it is opened within are in unrelated flows (${fork(v(n.source), around)})`);
         flows.set(`${id}.flow`, { stack: [...base, id], outside: base.length });
         values.set(`${id}.el`, [...base, id]);
+        break;
+      }
+      case 'split': {
+        const around = within(n.within);
+        const base = deeper(v(n.source), around);
+        if (!base) return fail(`${id}: its source and what it is split within are in unrelated flows (${fork(v(n.source), around)})`);
+        for (const name of casesOf(n.how)) {
+          const entry = caseEntry(id, name);
+          caseEntries.set(entry, { split: n, name });
+          cases.set(`${id}.${casePort(name)}`, [...base, entry]);
+          if (n.how.kind === 'tagged') values.set(`${id}.${name}`, [...base, entry]);
+        }
+        break;
+      }
+      case 'merge': {
+        if (!n.arms.length) return fail(`${id}: a merge needs an arm for each case`);
+        const split = nodes.get(n.arms[0].case.node) as NodeOf<'split'>;
+        if (n.arms.some((arm) => arm.case.node !== split.id)) return fail(`${id}: its arms are cases of different splits. A merge closes one split.`);
+        const names = n.arms.map((arm) => caseOfPort(arm.case.port));
+        const twice = names.find((name, i) => names.indexOf(name) !== i);
+        if (twice !== undefined) return fail(`${id}: two arms for the ${twice} case of ${split.id}`);
+        const left = casesOf(split.how).filter((name) => !names.includes(name));
+        if (left.length) return fail(`${id}: no arm for the ${left.join(', ')} case${left.length > 1 ? 's' : ''} of ${split.id}`);
+        for (const arm of n.arms) {
+          const inCase = cases.get(refKey(arm.case))!, stack = v(arm.value);
+          if (isPrefix(stack, inCase)) continue;
+          const name = caseOfPort(arm.case.port);
+          if (isPrefix(inCase, stack)) return fail(`${id}: the value for the ${name} case is still inside ${flowName(stack[inCase.length])}: ${close(stack[inCase.length])} that first`);
+          return fail(`${id}: the value for the ${name} case is not in that case (${fork(stack, inCase)} have no nesting between them)`);
+        }
+        values.set(`${id}.out`, cases.get(refKey(n.arms[0].case))!.slice(0, -1));
         break;
       }
       case 'collect': {
         const wire = f(n.flow), stack = v(n.value);
         if (!isPrefix(stack, wire.stack)) {
           if (isPrefix(wire.stack, stack))
-            return fail(`${id} closes ${flowName(wire.stack[wire.stack.length - 1])}, but its value is still inside ${flowName(stack[wire.stack.length])}. Collect or join that inner flow first.`);
+            return fail(
+              `${id} closes ${flowName(wire.stack[wire.stack.length - 1])}, but its value is still inside ${flowName(stack[wire.stack.length])}. ` +
+                (caseEntries.has(stack[wire.stack.length]) ? 'Merge that split first.' : 'Collect or join that inner flow first.'),
+            );
           return fail(`${id}: its value is not in the flow being collected (${fork(stack, wire.stack)} have no nesting between them)`);
         }
         values.set(`${id}.out`, wire.stack.slice(0, wire.outside));
@@ -196,7 +270,7 @@ function run(program: Program): Result {
   for (const n of program.nodes) visit(n.id);
   for (const o of soundOutputs) {
     const stack = values.get(refKey(o.value));
-    if (stack?.length) problems.push({ node: o.value.node, message: `output ${o.name} is still inside ${flowName(stack[stack.length - 1])}: collect it first` });
+    if (stack?.length) problems.push({ node: o.value.node, message: `output ${o.name} is still inside ${flowName(stack[stack.length - 1])}: ${close(stack[stack.length - 1])} it first` });
   }
 
   const missing = (what: string): never => {
@@ -210,7 +284,11 @@ function run(program: Program): Result {
       position: (id) => positions.get(id) ?? missing(`node ${id}`),
       stack: (ref) => values.get(refKey(ref)) ?? missing(`value wire ${refKey(ref)}`),
       flowWire: (ref) => flows.get(refKey(ref)) ?? missing(`flow wire ${refKey(ref)}`),
+      caseWire: (ref) => cases.get(refKey(ref)) ?? missing(`case wire ${refKey(ref)}`),
       uncollect: (flow) => nodes.get(flow) as NodeOf<'uncollect'>,
+      isCase: (entry) => caseEntries.has(entry),
+      caseOf: (entry) => caseEntries.get(entry) ?? missing(`case ${entry}`),
+      flows: (stack) => stack.filter((entry) => !caseEntries.has(entry)),
     },
   };
 }

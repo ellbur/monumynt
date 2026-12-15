@@ -30,15 +30,23 @@ function rng(seed: number) {
   };
 }
 
-/** A value wire and how many lists deep its type is: 0 a number, 1 a list of numbers, ... */
+/** A value wire and how many lists deep its type is: 0 a number, 1 a list of numbers, ... With `record`, the numbers are tagged records instead. */
 interface Typed {
   ref: Ref;
   depth: number;
+  record?: boolean;
 }
 
-const inputs = { xs: [1, 2, 3], ys: [4, 5], grid: [[1, 2], [3], [], [4, 5, 6]], k: 10, none: [] };
+/** A tagged record: `kind` and `side` each name a case, and each case has the same fields to read. */
+const piece = (kind: string, side: string, n: number, items: number[]) => ({ kind, side, n, items });
+const inputs = {
+  xs: [1, 2, 3], ys: [4, 5], grid: [[1, 2], [3], [], [4, 5, 6]], k: 10, none: [], zero: 0,
+  pieces: [piece('a', 'l', 2, [1, 2]), piece('b', 'r', 0, []), piece('c', 'l', 5, [3]), piece('a', 'r', 7, [4, 5, 6])],
+  piece: piece('b', 'l', 3, [7, 8]),
+};
+const TAGS = { kind: ['a', 'b', 'c'], side: ['l', 'r'] };
 
-function randomProgram(seed: number, size: number): Program {
+function randomProgram(seed: number, size: number, cases = false): Program {
   const rand = rng(seed);
   const pick = <T>(xs: T[]): T => xs[Math.floor(rand() * xs.length)];
   const out = (node: string, port = 'out'): Ref => ({ node, port });
@@ -50,8 +58,17 @@ function randomProgram(seed: number, size: number): Program {
     { id: 'k', kind: 'input', name: 'k' },
     { id: 'none', kind: 'input', name: 'none' }, // an empty list: loops over it take no steps
   ];
-  const values: Typed[] = [{ ref: out('xs'), depth: 1 }, { ref: out('ys'), depth: 1 }, { ref: out('grid'), depth: 2 }, { ref: out('k'), depth: 0 }, { ref: out('none'), depth: 1 }];
+  const values: Typed[] = [
+    { ref: out('xs'), depth: 1 }, { ref: out('ys'), depth: 1 }, { ref: out('grid'), depth: 2 }, { ref: out('k'), depth: 0 }, { ref: out('none'), depth: 1 },
+  ];
+  if (cases) {
+    nodes.push({ id: 'zero', kind: 'input', name: 'zero' }, { id: 'pieces', kind: 'input', name: 'pieces' }, { id: 'piece', kind: 'input', name: 'piece' }); // `zero`: a number that is "no" when split
+    values.push({ ref: out('zero'), depth: 0 }, { ref: out('pieces'), depth: 1, record: true }, { ref: out('piece'), depth: 0, record: true });
+  }
+  const given = nodes.length;
   const flows: Ref[] = [];
+  /** The splits made so far, each with its case wires. */
+  const splits: Array<{ id: string; cases: Ref[] }> = [];
   const of = (depth: (d: number) => boolean) => values.filter((v) => depth(v.depth));
 
   const isPrefix = (x: string[], y: string[]) => x.length <= y.length && x.every((f, i) => f === y[i]);
@@ -59,13 +76,18 @@ function randomProgram(seed: number, size: number): Program {
   /** Mostly the newest few, so programs grow on from what was just made instead of starting over. */
   const recent = <T>(xs: T[]): T => (rand() < 0.6 ? pick(xs.slice(-4)) : pick(xs));
 
-  for (let i = 0; nodes.length < size + 5 && i < size * 20; i++) {
+  for (let i = 0; nodes.length < size + given && i < size * 20; i++) {
     const id = `n${nodes.length}`;
     const a = analyze({ name: 'p', nodes, outputs: [] });
     let node!: Node, made: Typed | undefined, flow: Ref | undefined;
     const before: Array<{ node: Node; made: Typed }> = [];
-    const numbers = of((d) => d === 0), lists = of((d) => d >= 1);
-    switch (pick(['op', 'op', 'op', 'uncollect', 'uncollect', 'uncollect', 'collect', 'collect', 'collect', 'collect', 'join', 'join', 'sum', 'sum', 'length', 'feedback'])) {
+    const also: Typed[] = [];
+    const numbers = of((d) => d === 0).filter((v) => !v.record), lists = of((d) => d >= 1), records = of((d) => d === 0).filter((v) => v.record);
+    /** Flow wires and case wires a new uncollect or split could be opened within, given where its source is. */
+    const around = (source: Ref) => [...flows.filter((f) => related(a.flowWire(f).stack, a.stack(source))), ...splits.flatMap((s) => s.cases).filter((c) => related(a.caseWire(c), a.stack(source)))];
+    const kinds = ['op', 'op', 'op', 'uncollect', 'uncollect', 'uncollect', 'collect', 'collect', 'collect', 'collect', 'join', 'join', 'sum', 'sum', 'length', 'feedback'];
+    if (cases) kinds.push('yesNo', 'tagged', 'tagged', 'field', 'field', 'field', 'merge', 'merge', 'merge', 'merge');
+    switch (pick(kinds)) {
       case 'op': {
         const left = recent(numbers);
         const right = recent(numbers.filter((v) => related(a.stack(v.ref), a.stack(left.ref))));
@@ -75,9 +97,9 @@ function randomProgram(seed: number, size: number): Program {
       }
       case 'uncollect': {
         const source = recent(lists);
-        const around = flows.filter((f) => related(a.flowWire(f).stack, a.stack(source.ref)));
-        node = { id, kind: 'uncollect', flow: 'list', source: source.ref, ...(around.length && rand() < 0.4 ? { within: recent(around) } : {}) };
-        made = { ref: out(id, 'el'), depth: source.depth - 1 };
+        const within = around(source.ref);
+        node = { id, kind: 'uncollect', flow: 'list', source: source.ref, ...(within.length && rand() < 0.4 ? { within: recent(within) } : {}) };
+        made = { ref: out(id, 'el'), depth: source.depth - 1, record: source.record };
         flow = out(id, 'flow');
         break;
       }
@@ -88,7 +110,7 @@ function randomProgram(seed: number, size: number): Program {
         const deepest = inside.filter((v) => a.stack(v.ref).length === stack.length);
         const value = deepest.length && rand() < 0.8 ? recent(deepest) : recent(inside);
         node = { id, kind: 'collect', how: 'list', flow: f, value: value.ref };
-        made = { ref: out(id), depth: value.depth + 1 };
+        made = { ref: out(id), depth: value.depth + 1, record: value.record };
         break;
       }
       case 'join': {
@@ -102,7 +124,7 @@ function randomProgram(seed: number, size: number): Program {
         break;
       }
       case 'sum': {
-        node = { id, kind: 'op', op: { kind: 'sum' }, args: [recent(of((d) => d === 1)).ref] };
+        node = { id, kind: 'op', op: { kind: 'sum' }, args: [recent(of((d) => d === 1).filter((v) => !v.record)).ref] };
         made = { ref: out(id), depth: 0 };
         break;
       }
@@ -127,11 +149,54 @@ function randomProgram(seed: number, size: number): Program {
         node = { id, kind: 'op', op: { kind: 'field', name: 'length' }, args: [recent(lists).ref] };
         made = { ref: out(id), depth: 0 };
         break;
+      case 'yesNo': {
+        const source = recent(numbers);
+        const within = around(source.ref);
+        node = { id, kind: 'split', how: { kind: 'yesNo' }, source: source.ref, ...(within.length && rand() < 0.4 ? { within: recent(within) } : {}) };
+        splits.push({ id, cases: [out(id, 'yes.case'), out(id, 'no.case')] });
+        break;
+      }
+      case 'tagged': {
+        const source = recent(records);
+        const within = around(source.ref);
+        const field = pick(['kind', 'side'] as const);
+        node = { id, kind: 'split', how: { kind: 'tagged', field, cases: TAGS[field] }, source: source.ref, ...(within.length && rand() < 0.3 ? { within: recent(within) } : {}) };
+        splits.push({ id, cases: TAGS[field].map((name) => out(id, `${name}.case`)) });
+        for (const name of TAGS[field]) also.push({ ref: out(id, name), depth: 0, record: true });
+        break;
+      }
+      case 'field': {
+        // a number or a list read out of a record: most useful on a record that is in a case
+        const source = recent(records);
+        const name = pick(['n', 'n', 'items']);
+        node = { id, kind: 'op', op: { kind: 'field', name }, args: [source.ref] };
+        made = { ref: out(id), depth: name === 'n' ? 0 : 1 };
+        break;
+      }
+      case 'merge': {
+        // one value per case, all of one type, each in its case or outside it
+        if (!splits.length) continue;
+        const split = recent(splits);
+        const fits = split.cases.map((c) => values.filter((v) => isPrefix(a.stack(v.ref), a.caseWire(c))));
+        const type = (v: Typed) => `${v.depth}${v.record ? 'r' : ''}`;
+        const types = [...new Set(fits[0].map(type))].filter((ty) => fits.every((vs) => vs.some((v) => type(v) === ty)));
+        if (!types.length) continue;
+        const ty = rand() < 0.7 && types.includes('0') ? '0' : pick(types);
+        const arms = split.cases.map((c, n) => {
+          const all = fits[n].filter((v) => type(v) === ty);
+          const inCase = all.filter((v) => a.stack(v.ref).length === a.caseWire(c).length);
+          return { case: c, value: (inCase.length && rand() < 0.8 ? recent(inCase) : recent(all)).ref };
+        });
+        node = { id, kind: 'merge', arms };
+        made = { ref: out(id), depth: Number(ty[0]), record: ty.endsWith('r') };
+        break;
+      }
     }
     assert.deepEqual(check({ name: 'p', nodes: [...nodes, ...before.map((x) => x.node), node], outputs: [] }), [], `seed ${seed}: the generator made an ill-formed program`);
     nodes.push(...before.map((x) => x.node), node);
     values.push(...before.map((x) => x.made));
     if (made) values.push(made);
+    values.push(...also);
     if (flow) flows.push(flow);
   }
 
@@ -185,6 +250,7 @@ function steps(program: Program): Map<string, number> {
   for (const n of program.nodes) {
     if (n.kind !== 'op' || n.op.kind !== 'binary') continue;
     const stack = a.stack({ node: n.id, port: 'out' });
+    if (stack.some((entry) => a.isCase(entry))) continue; // inside a case: no simple count of steps to hold it to
     if (!stack.length) {
       result.set(n.id, 1);
       continue;
@@ -209,11 +275,11 @@ function steps(program: Program): Map<string, number> {
   return result;
 }
 
-test('1000 random programs: compiled code agrees with the interpreter, and each node runs exactly when it is needed', () => {
-  const count = Number(process.env.COUNT ?? 1000);
-  let loops = 0, passes = 0, nested = 0, saved = 0, guards = 0, cells = 0, exact = 0, eager = 0, cautious = 0;
+/** Compiles and checks `count` random programs, with or without case splits, and counts what they exercised. */
+function sweep(count: number, cases: boolean) {
+  let loops = 0, passes = 0, nested = 0, saved = 0, guards = 0, cells = 0, exact = 0, eager = 0, cautious = 0, twice = 0, choices = 0, branches = 0, merged = 0;
   for (let seed = 1; seed <= count; seed++) {
-    const program = randomProgram(seed, 6 + (seed % 20) + (seed > 1000 ? seed % 37 : 0));
+    const program = randomProgram(seed, 6 + (seed % 20) + (seed > 1000 ? seed % 37 : 0), cases);
     const asked = new Set<string>(), askedIL = new Set<string>();
     const meaning = interpret(program, inputs, externs, (node, step) => asked.add(`${node}@${step}`));
     const expected = program.outputs.length === 1 ? meaning[program.outputs[0].name] : meaning;
@@ -240,20 +306,26 @@ test('1000 random programs: compiled code agrees with the interpreter, and each 
       const ran = ticker(program);
       assert.deepEqual(run(counted, inputs, { ...externs, tick: ran.tick }), expected);
       const limits = steps(program);
-      for (const id of limits.keys()) {
+      const counted_ = program.nodes.flatMap((n) => (n.kind === 'op' && n.op.kind === 'binary' ? [n.id] : []));
+      const sure = !details.eager.length && !details.twice.length;
+      for (const id of counted_) {
         const times = ran.count.get(id) ?? 0;
-        // never more than once per step of its flows: nothing is worked out twice
-        assert.ok(times <= limits.get(id)!, `${id} ran ${times} times, and its flows take ${limits.get(id)} steps`);
+        // never more than once per step of its flows: nothing is worked out twice (unless the compiler says it could not manage that here)
+        if (limits.has(id) && !details.twice.length) assert.ok(times <= limits.get(id)!, `${id} ran ${times} times, and its flows take ${limits.get(id)} steps`);
         // and, unless the compiler says it could not manage it here, exactly once per step that needs it
-        if (!details.eager.length) assert.equal(times, needed.get(id)?.size ?? 0, `${id} ran ${times} times, and is needed ${needed.get(id)?.size ?? 0} times`);
+        if (sure) assert.equal(times, needed.get(id)?.size ?? 0, `${id} ran ${times} times, and is needed ${needed.get(id)?.size ?? 0} times`);
       }
-      if (details.eager.length) eager++;
+      if (details.twice.length) twice++;
+      if (!sure) eager++;
       else exact++;
       // reported as possibly running something for nothing, but on these inputs nothing did
-      if (details.eager.length && [...limits.keys()].every((id) => (ran.count.get(id) ?? 0) === (needed.get(id)?.size ?? 0))) cautious++;
-      if (/^\s*if \(/m.test(source)) guards++;
+      if (!sure && counted_.every((id) => (ran.count.get(id) ?? 0) === (needed.get(id)?.size ?? 0))) cautious++;
+      if (/^\s*if \(.*length > 0\) \{$/m.test(source)) guards++;
       if (source.includes('once(() =>')) cells++;
       source = compile(program);
+      if (source.includes(' ? ')) choices++;
+      if (source.includes('} else ')) branches++;
+      if (program.nodes.some((n) => n.kind === 'merge') && program.outputs.some((o) => reaches(program, o.value, 'merge'))) merged++;
     } catch (e) {
       throw new Error(`seed ${seed}: ${(e as Error).message}\n${source}\n${JSON.stringify(program)}`);
     }
@@ -262,7 +334,26 @@ test('1000 random programs: compiled code agrees with the interpreter, and each 
     const headers = source.split('\n').filter((l) => l.trim().startsWith('for ('));
     if (headers.some((l) => l.startsWith('    '))) nested++;
   }
-  if (process.env.STATS) console.log({ loops, passes, nested, saved, guards, cells, exact, eager, cautious });
+  if (process.env.STATS) console.log({ cases, loops, passes, nested, saved, guards, cells, exact, eager, cautious, twice, choices, branches, merged });
+  return { loops, passes, nested, saved, guards, cells, exact, eager, cautious, twice, choices, branches, merged };
+}
+
+/** Whether a value depends on a node of some kind. */
+function reaches(program: Program, from: Ref, kind: Node['kind']): boolean {
+  const byId = new Map(program.nodes.map((n) => [n.id, n]));
+  const seen = new Set<string>();
+  const visit = (r: Ref): boolean => {
+    if (seen.has(r.node)) return false;
+    seen.add(r.node);
+    const n = byId.get(r.node)!;
+    return n.kind === kind || inputRefs(n).some((i) => visit(i.ref));
+  };
+  return visit(from);
+}
+
+test('1000 random programs: compiled code agrees with the interpreter, and each node runs exactly when it is needed', () => {
+  const count = Number(process.env.COUNT ?? 1000);
+  const { loops, passes, nested, saved, guards, cells, exact } = sweep(count, false);
   // The sample has to exercise what it claims to: plenty of loops, nested loops, flows with a second pass, saved lists,
   // values that wait in an `if` block, and values that wait in a `once` cell.
   assert.ok(loops > 600, `only ${loops} loops`);
@@ -271,5 +362,13 @@ test('1000 random programs: compiled code agrees with the interpreter, and each 
   assert.ok(saved > 15, `only ${saved} programs where a second pass reads a list the compiler introduced`);
   assert.ok(guards > 100, `only ${guards} programs with an \`if\` block`);
   assert.ok(cells > 3, `only ${cells} programs with a \`once\` cell`);
+  assert.ok(exact > count * 0.6, `only ${exact} programs where every node runs exactly when needed`);
+});
+
+test('1000 random programs with case splits: the same, and no value is worked out outside its case', () => {
+  const count = Number(process.env.COUNT ?? 1000);
+  const { loops, merged, exact } = sweep(count, true);
+  assert.ok(loops > 400, `only ${loops} loops`);
+  assert.ok(merged > count * 0.4, `only ${merged} programs whose result depends on a merge`);
   assert.ok(exact > count * 0.6, `only ${exact} programs where every node runs exactly when needed`);
 });

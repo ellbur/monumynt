@@ -14,17 +14,23 @@ export type Expr =
   | { t: 'index'; object: Expr; index: Expr }
   | { t: 'array'; items: Expr[] }
   | { t: 'object'; props: Array<[string, Expr]> }
+  /** `test ? then : otherwise` */
+  | { t: 'cond'; test: Expr; then: Expr; otherwise: Expr }
   /** `() => body` */
   | { t: 'arrow'; body: Expr };
 
 export type Stmt =
   | { t: 'const'; name: string; init: Expr }
-  | { t: 'let'; name: string; init: Expr }
+  /** `let name = init;`, or `let name;` for a variable that is given its value further down. */
+  | { t: 'let'; name: string; init?: Expr }
   /** `name += value` */
   | { t: 'add'; name: string; value: Expr }
+  /** `name = value` */
+  | { t: 'assign'; name: string; value: Expr }
   /** `binding` is a name, or a pattern such as `{ order, cost }`. */
   | { t: 'forOf'; binding: string; iterable: Expr; body: Stmt[] }
-  | { t: 'if'; test: Expr; body: Stmt[] }
+  /** With `otherwise`: `if (test) { body } else { otherwise }`. An `otherwise` that is one `if` is written `else if`. */
+  | { t: 'if'; test: Expr; body: Stmt[]; otherwise?: Stmt[] }
   /** `const name = wrap(() => { body });`: a value worked out by a block of statements, when asked. */
   | { t: 'cell'; name: string; wrap: string; body: Stmt[] }
   | { t: 'expr'; expr: Expr }
@@ -70,6 +76,7 @@ const BINARY: Record<BinaryOperator, number> = {
   '*': 12, '/': 12, '%': 12,
   '**': 13,
 };
+const COND = 0.5; // `a ? b : c`: looser than every operator, tighter than an arrow
 const UNARY = 14;
 const POSTFIX = 17; // calls, member access
 const PRIMARY = 18;
@@ -86,6 +93,8 @@ function precedence(e: Expr): number {
       return POSTFIX;
     case 'arrow':
       return 0;
+    case 'cond':
+      return COND;
     case 'lit':
       return typeof e.value === 'number' && (e.value < 0 || Object.is(e.value, -0)) ? UNARY : PRIMARY;
     default:
@@ -144,6 +153,9 @@ export function expr(e: Expr): string {
       return `${target(e.object)}[${expr(e.index)}]`;
     case 'array':
       return `[${e.items.map(expr).join(', ')}]`;
+    case 'cond':
+      // a choice inside the last branch reads on as `a ? x : b ? y : z`; anywhere else it gets brackets
+      return `${at(e.test, COND + 0.5)} ? ${at(e.then, COND + 0.5)} : ${at(e.otherwise, COND)}`;
     case 'arrow':
       return `() => ${e.body.t === 'object' ? `(${expr(e.body)})` : expr(e.body)}`;
     case 'object': {
@@ -168,7 +180,10 @@ function statement(s: Stmt, indent: string, out: string[]) {
       out.push(`${indent}const ${s.name} = ${expr(s.init)};`);
       break;
     case 'let':
-      out.push(`${indent}let ${s.name} = ${expr(s.init)};`);
+      out.push(s.init ? `${indent}let ${s.name} = ${expr(s.init)};` : `${indent}let ${s.name};`);
+      break;
+    case 'assign':
+      out.push(`${indent}${s.name} = ${expr(s.value)};`);
       break;
     case 'add':
       out.push(`${indent}${s.name} += ${expr(s.value)};`);
@@ -184,11 +199,26 @@ function statement(s: Stmt, indent: string, out: string[]) {
       for (const b of s.body) statement(b, indent + '  ', out);
       out.push(`${indent}}`);
       break;
-    case 'if':
-      out.push(`${indent}if (${expr(s.test)}) {`);
-      for (const b of s.body) statement(b, indent + '  ', out);
+    case 'if': {
+      let head = `${indent}if`;
+      for (let at: Stmt | undefined = s; at?.t === 'if'; ) {
+        out.push(`${head} (${expr(at.test)}) {`);
+        for (const b of at.body) statement(b, indent + '  ', out);
+        const rest: Stmt[] | undefined = at.otherwise;
+        if (rest?.length === 1 && rest[0].t === 'if') {
+          head = `${indent}} else if`;
+          at = rest[0];
+        } else {
+          if (rest) {
+            out.push(`${indent}} else {`);
+            for (const b of rest) statement(b, indent + '  ', out);
+          }
+          at = undefined;
+        }
+      }
       out.push(`${indent}}`);
       break;
+    }
     case 'cell':
       out.push(`${indent}const ${s.name} = ${s.wrap}(() => {`);
       for (const b of s.body) statement(b, indent + '  ', out);

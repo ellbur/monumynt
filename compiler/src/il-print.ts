@@ -15,9 +15,10 @@
 // is shown at its use. And although the order of a block means nothing, a
 // definition is moved up to sit before the entry that reads it.
 
-import { flatten, table, type Block, type Entry, type Fn, type Id, type Val } from './il.js';
+import { flatten, table, type Block, type Entry, type Fn, type Id, type Val, type Work } from './il.js';
 import * as js from './js.js';
 import { Names } from './names.js';
+import { casesOf } from './ops.js';
 
 export interface PrintOptions {
   /** The names to use, to match the JavaScript. Otherwise names are made up here. */
@@ -49,16 +50,26 @@ export function printIL(fn: Fn, options: PrintOptions = {}): string {
   for (const r of flat.results) fn.results.length > 1 && 'ref' in r.value ? elsewhere.add(r.value.ref) : use(r.value, []);
   const shownAtUse = (id: Id) => {
     const n = t.item(id);
+    if (n.kind === 'def' && n.op.kind === 'as') return true; // not a value of its own: always written where it is read
     return n.kind === 'def' && !n.name && uses.get(id) === 1 && !elsewhere.has(id) && !inHeader.has(id);
   };
 
+  /** What a definition works out, as an expression. The two halves of a case split are not JavaScript: they are written `shape as circle` and `choose(shape, circle: a, square: b)`. */
+  const work = (op: Work, args: Val[]): js.Expr => {
+    if (op.kind === 'const') return js.lit(op.value);
+    if (op.kind === 'as') return js.id(`(${show(args[0])} as ${op.case})`);
+    if (op.kind === 'choose') return js.id(`choose(${show(args[0])}, ${casesOf(op.how).map((name, i) => `${name}: ${show(args[i + 1])}`).join(', ')})`);
+    return js.op(op, args.map(expr));
+  };
   const expr = (v: Val): js.Expr => {
     if ('lit' in v) return js.lit(v.lit);
     const n = t.item(v.ref);
     if (n.kind !== 'def' || !shownAtUse(n.id)) return js.id(names.of(n));
-    return n.op.kind === 'const' ? js.lit(n.op.value) : js.op(n.op, n.args.map(expr));
+    return work(n.op, n.args);
   };
-  const show = (v: Val) => js.expr(expr(v));
+  function show(v: Val): string {
+    return js.expr(expr(v));
+  }
 
   const out: string[] = [`${fn.name}(${fn.params.map((p) => p.name).join(', ')}):`];
   const block = (entries: Block, indent: string) => {
@@ -74,7 +85,7 @@ export function printIL(fn: Fn, options: PrintOptions = {}): string {
     };
     const line = (e: Entry) => {
       if (e.kind === 'def') {
-        if (!shownAtUse(e.id) && !inHeader.has(e.id)) out.push(`${indent}${names.of(t.item(e.id))} = ${e.op.kind === 'const' ? js.expr(js.lit(e.op.value)) : js.expr(js.op(e.op, e.args.map(expr)))}`);
+        if (!shownAtUse(e.id) && !inHeader.has(e.id)) out.push(`${indent}${names.of(t.item(e.id))} = ${js.expr(work(e.op, e.args)).replace(/^\((.* as .*)\)$/, '$1')}`);
       } else if (e.kind === 'yield') out.push(`${indent}yield ${names.of(t.item(e.to))}: ${show(e.value)}`);
       else {
         const fills = e.fills.map((f) => names.of(t.item(f.id)) + (f.how === 'sum' ? ' (sum)' : ''));

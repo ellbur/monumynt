@@ -7,8 +7,8 @@
 // where statements go, and this makes none.
 
 import { analyze, type FlowId } from './analyze.js';
-import { apply, type Externs, type Json } from './ops.js';
-import type { NodeOf, Program, Ref } from './program.js';
+import { apply, caseOf, type Externs, type Json } from './ops.js';
+import { caseOfPort, type NodeOf, type Program, type Ref } from './program.js';
 
 export type { Externs };
 
@@ -35,7 +35,7 @@ export function interpret(
       case 'op':
         // a sum is not worked out at one step: it is gathered over the whole list
         if (n.op.kind === 'sum') return value(n.args[0], elements).reduce((total: number, x: number) => total + x, 0);
-        watch?.(n.id, a.stack(r).map((f) => positions.get(elements)?.get(f)).join(','));
+        watch?.(n.id, a.flows(a.stack(r)).map((f) => positions.get(elements)?.get(f)).join(','));
         return apply(n.op, n.args.map((x) => value(x, elements)), externs);
       case 'uncollect':
         return elements.get(n.id);
@@ -43,6 +43,18 @@ export function interpret(
         return collect(n, elements);
       case 'join':
         throw new Error('a join has no value');
+      case 'split': {
+        // the value itself, which only exists on this wire when it is in the wire's case
+        const whole = value(n.source, elements);
+        if (caseOf(n.how, whole) !== r.port) throw new Error(`${n.id}.${r.port} was asked for, but the value is in the ${caseOf(n.how, whole)} case`);
+        return whole;
+      }
+      case 'merge': {
+        // only the arm of the case the value is in is ever looked at
+        const split = a.node(n.arms[0].case.node) as NodeOf<'split'>;
+        const name = caseOf(split.how, value(split.source, elements));
+        return value(n.arms.find((arm) => caseOfPort(arm.case.port) === name)!.value, elements);
+      }
     }
   };
 

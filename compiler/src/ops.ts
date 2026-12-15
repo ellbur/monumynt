@@ -20,6 +20,25 @@ export type Op =
   | { kind: 'array' } //                             [a, b, ...]
   | { kind: 'object'; keys: string[] }; //           { key1: a, key2: b, ... }
 
+/**
+ * How a value is split into cases. The value itself says which case it is
+ * in: nothing else is wired in to decide.
+ *   yesNo    two cases, `yes` and `no`: is the value true (as JavaScript's `if` takes it)
+ *   tagged   a record whose `field` names its case: { kind: 'circle', radius: 2 }
+ */
+export type SplitKind = { kind: 'yesNo' } | { kind: 'tagged'; field: string; cases: string[] };
+
+/** The cases of a split, in order. */
+export const casesOf = (how: SplitKind): string[] => (how.kind === 'yesNo' ? ['yes', 'no'] : how.cases);
+
+/** Which case a value is in. */
+export function caseOf(how: SplitKind, value: any): string {
+  if (how.kind === 'yesNo') return value ? 'yes' : 'no';
+  const tag = value?.[how.field];
+  if (!how.cases.includes(tag)) throw new Error(`a value whose ${how.field} is ${JSON.stringify(tag)} is in none of the cases ${how.cases.join(', ')}`);
+  return tag;
+}
+
 /** Functions that `call` ops may name, beyond JavaScript's globals. */
 export type Externs = Record<string, unknown>;
 

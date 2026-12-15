@@ -5,7 +5,7 @@
 // runs before what, which is what the back end is checked against.
 
 import type { Block, Fill, Fn, Id, Loop, Val, Yield, Def } from './il.js';
-import { apply, type Externs, type Json } from './ops.js';
+import { apply, caseOf, casesOf, type Externs, type Json } from './ops.js';
 
 /** One step of one loop (or the single "step" of the function body). */
 interface Frame {
@@ -92,7 +92,14 @@ export function interpretIL(
     if (w.kind === 'def') {
       const { op, args } = w.def;
       if (op.kind === 'const') result = op.value;
-      else {
+      else if (op.kind === 'as') {
+        result = value(args[0], frame);
+        if (caseOf(op.how, result) !== op.case) throw new Error(`${v.ref} was asked for, but the value is in the ${caseOf(op.how, result)} case`);
+      } else if (op.kind === 'choose') {
+        // only the argument for the case that came up is ever asked for
+        const name = caseOf(op.how, value(args[0], frame));
+        result = value(args[1 + casesOf(op.how).indexOf(name)], frame);
+      } else {
         watch?.(v.ref, stepOf(frame));
         result = apply(op, args.map((a) => value(a, frame)), externs);
       }

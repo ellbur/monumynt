@@ -9,6 +9,11 @@
 //                  yield in the body of the innermost
 //   a sum          the same, kept as a running total instead of a list
 //   a join         nothing of its own: it only decided where a yield is written
+//   a split        an `as` definition for each case that hands on a value
+//   a merge        a `choose` definition
+//
+// A case is not a block. Something inside a case is written in the block of
+// the flows around it, and is simply not needed unless its case comes up.
 //
 // Which block a thing goes in comes straight from the flow stacks that
 // analyze.ts works out. Nothing here decides how many `for` loops there will
@@ -17,7 +22,8 @@
 
 import { analyze, type FlowWire } from './analyze.js';
 import type { Block, Entry, Fn, How, Loop, Val } from './il.js';
-import type { NodeOf, Program, Ref } from './program.js';
+import { casesOf } from './ops.js';
+import { caseOfPort, type NodeOf, type Program, type Ref } from './program.js';
 
 export function toIL(program: Program): Fn {
   const a = analyze(program);
@@ -32,8 +38,13 @@ export function toIL(program: Program): Fn {
 
   const val = (r: Ref): Val => {
     const n = a.node(r.node);
+    if (n.kind === 'split') return { ref: `${n.id}:${r.port}` }; // the value in one case
     return n.kind === 'const' && !n.name ? { lit: n.value } : { ref: n.id };
   };
+  /** The block a value is written in: the flows of its stack. The cases it is inside do not make blocks. */
+  const blockOf = (r: Ref) => a.flows(a.stack(r));
+  /** A flow wire with the cases around it left out. */
+  const loopsOf = (wire: FlowWire): FlowWire => ({ stack: a.flows(wire.stack), outside: a.flows(wire.stack.slice(0, wire.outside)).length });
   const named = (name: string | undefined) => (name === undefined ? {} : { name });
 
   const loops = new Map<string, { at: number; entry: Loop }>();
@@ -41,11 +52,12 @@ export function toIL(program: Program): Fn {
     if (n.kind !== 'uncollect') continue;
     const loop = { at: Infinity, entry: { kind: 'loop' as const, id: n.id, ...named(n.name), over: val(n.source), fills: [], body: [] } };
     loops.set(n.id, loop);
-    entries(a.stack({ node: n.id, port: 'el' }).slice(0, -1)).push(loop);
+    entries(blockOf({ node: n.id, port: 'el' }).slice(0, -1)).push(loop);
   }
 
   /** A fill of the outermost loop a flow wire covers, with its yield in the body of the innermost. */
-  const fill = (id: string, name: string | undefined, how: How, wire: FlowWire, value: Val, at: number) => {
+  const fill = (id: string, name: string | undefined, how: How, around: FlowWire, value: Val, at: number) => {
+    const wire = loopsOf(around);
     loops.get(wire.stack[wire.outside])!.entry.fills.push({ id, ...named(name), how });
     entries(wire.stack).push({ at, entry: { kind: 'yield', to: id, value } });
     // a loop is written where the first thing that needs it is
@@ -60,7 +72,7 @@ export function toIL(program: Program): Fn {
   const sum = (n: NodeOf<'op'>, at: number) => {
     const list = a.node(n.args[0].node);
     if (list.kind === 'collect') return fill(n.id, n.name, 'sum', a.flowWire(list.flow), val(list.value), at);
-    const each = `${n.id}:each`, stack = a.stack({ node: n.id, port: 'out' });
+    const each = `${n.id}:each`, stack = blockOf({ node: n.id, port: 'out' });
     const loop = { at, entry: { kind: 'loop' as const, id: each, over: val(n.args[0]), fills: [], body: [] } };
     loops.set(each, loop);
     entries(stack).push(loop);
@@ -74,8 +86,21 @@ export function toIL(program: Program): Fn {
         break;
       case 'op':
         if (n.op.kind === 'sum') sum(n, at);
-        else entries(a.stack({ node: n.id, port: 'out' })).push({ at, entry: { kind: 'def', id: n.id, ...named(n.name), op: n.op, args: n.args.map(val) } });
+        else entries(blockOf({ node: n.id, port: 'out' })).push({ at, entry: { kind: 'def', id: n.id, ...named(n.name), op: n.op, args: n.args.map(val) } });
         break;
+      case 'split':
+        if (n.how.kind === 'tagged')
+          for (const name of casesOf(n.how)) {
+            const r = { node: n.id, port: name };
+            entries(blockOf(r)).push({ at, entry: { kind: 'def', id: `${n.id}:${name}`, op: { kind: 'as', split: n.id, how: n.how, case: name }, args: [val(n.source)] } });
+          }
+        break;
+      case 'merge': {
+        const split = a.node(n.arms[0].case.node) as NodeOf<'split'>;
+        const arms = casesOf(split.how).map((name) => val(n.arms.find((arm) => caseOfPort(arm.case.port) === name)!.value));
+        entries(blockOf({ node: n.id, port: 'out' })).push({ at, entry: { kind: 'def', id: n.id, ...named(n.name), op: { kind: 'choose', split: split.id, how: split.how }, args: [val(split.source), ...arms] } });
+        break;
+      }
       case 'collect':
         fill(n.id, n.name, n.how, a.flowWire(n.flow), val(n.value), at);
         break;

@@ -44,6 +44,7 @@ import { flatten, needs, nest, reads, sameVal, table, type Flat, type Fn, type I
 import { printIL } from './il-print.js';
 import * as js from './js.js';
 import { Names } from './names.js';
+import { casesOf, type SplitKind } from './ops.js';
 import { nothingMade, replay, type Split } from './store.js';
 
 type Fill = ItemOf<'fill'>;
@@ -54,6 +55,15 @@ const isOp = (n: Item): n is Def => n.kind === 'def' && n.op.kind !== 'const';
 
 /** Work that someone could tell was done: a call, other than a `Math.` one. Arithmetic, field reads and building lists or records are not. */
 const isCostly = (n: Def) => n.op.kind === 'method' || (n.op.kind === 'call' && !n.op.fn.startsWith('Math.'));
+
+/** `shape as circle`: its argument under another name. It is never a statement of its own. */
+const isAs = (n: Item): boolean => n.kind === 'def' && n.op.kind === 'as';
+/** How many cases a `choose` picks between: 0 for anything else. */
+const choices = (n: Item) => (n.kind === 'def' && n.op.kind === 'choose' ? casesOf(n.op.how).length : 0);
+
+/** The test that a value is in a case: the value itself for yes/no, `shape.kind === 'circle'` for a tagged record. This is where the discriminator is written. */
+const caseTest = (how: SplitKind, value: js.Expr, name: string): js.Expr =>
+  how.kind === 'yesNo' ? value : { t: 'binary', op: '===', left: { t: 'member', object: value, name: how.field }, right: js.lit(name) };
 
 /** What a block (a loop body, or the function body) has been asked to produce. */
 interface Wanted {
@@ -90,9 +100,10 @@ interface Unit {
  *   always     every step
  *   in:<loop>  exactly when that loop, in the same block, takes at least one step
  *   cell:<loop>  exactly when that loop, which waits in a `once` cell in the same block, runs
+ *   pick:<choose>:<n>  exactly when that `choose`, in the same block, is needed and picks its n-th case
  *   lazy       under some other condition, known only where the value is used
  */
-type Need = 'always' | 'lazy' | `in:${string}` | `cell:${string}`;
+type Need = 'always' | 'lazy' | `in:${string}` | `cell:${string}` | `pick:${string}`;
 
 /** The helper a `once` cell uses. Emitted before the function when the function has such a cell. */
 const onceHelper = (name: string) => `function ${name}(compute) {
@@ -143,6 +154,8 @@ class Compiler {
   private looseFills = new Map<Id, Fill[]>();
   private loopNeeds = new Map<Id, Need>();
   private waits = new Map<Id, boolean>();
+  private bounds = new Map<Id, Set<string>>();
+  private folds = new Map<Id, boolean>();
   /** Loops whose `for` sits in an `if (list.length > 0)` block. */
   private guarded = new Set<Id>();
   /** The `once` cell a loop waits in, for a loop with more than one list to hand back: the cell's name. */
@@ -151,6 +164,17 @@ class Compiler {
   private onceName: string | undefined;
   /** Lists that may be filled, and saved values that may be worked out, when nothing turns out to need them: what the code cannot yet avoid. */
   eager: Id[] = [];
+  /**
+   * Costly things that may be worked out a second time. A loop that needs its own result gets a second
+   * loop, which reads what the first saved. What the first loop works out in one case of a split only
+   * is not saved, so a second loop that needs it too works it out again.
+   */
+  get twice(): Id[] {
+    return [...this.made.repeated].filter((id) => {
+      const n = this.t.item(id);
+      return n.kind === 'fill' || (n.kind === 'def' && isCostly(n));
+    });
+  }
   /** How many times a loop was given a second pass of its own. */
   rewrites = 0;
   /** How many lists were introduced to carry values to a second pass. */
@@ -274,19 +298,25 @@ class Compiler {
     };
     for (const u of units.values()) {
       // what a value written out at each use reads must have a name wherever those uses are
-      if (u.kind === 'def' && this.inPlace(u.item.id)) u.uses.forEach(pin);
+      // (so must what a case's value stands for: `shape as circle` is written as `shape`, wherever it is used)
+      if (u.kind === 'def' && (this.inPlace(u.item.id) || isAs(u.item))) u.uses.forEach(pin);
       else if (u.kind !== 'target') u.uses.forEach(count);
+      // a choice between more than two cases tests its value more than once
+      if (choices(u.item) > 2) pin(u.uses[0]);
       u.usesInside.forEach(pin);
     }
     for (const l of new Set(loops.values())) count(l.source);
     wanted.values.forEach(wanted.values.length > 1 ? pin : count);
     // A loop in an `if` block needs its list by name, for the test.
     for (const l of new Set(loops.values())) if (this.guarded.has(l.loop)) pin(l.source);
-    const inline = (u: Unit) => u.kind === 'def' && !u.item.name && !pinned.has(u.key) && usedHere.get(u.key) === 1 && !this.isLazy(u.item.id);
+    const inline = (u: Unit) =>
+      u.kind === 'def' && (isAs(u.item) || this.folded(u.item.id) || (!u.item.name && !pinned.has(u.key) && usedHere.get(u.key) === 1 && !this.isLazy(u.item.id)));
 
     const value = (v: Val): js.Expr => {
       if ('lit' in v) return js.lit(v.lit);
       const n = t.item(v.ref);
+      if (n.kind === 'def' && n.op.kind === 'as') return value(n.args[0]); // the same value, known to be in a case
+      if (this.made.fieldOf.has(n.id) && this.unpacked.has(this.made.fieldOf.get(n.id)!.loop)) return js.id(this.nameOf(n)); // unpacked in the loop header
       if (n.kind === 'def' && this.inPlace(n.id)) return this.expression(n, value); // only reads what is remembered already: no cell of its own
       if (this.isLazy(n.id)) return { t: 'call', callee: js.id(this.nameOf(n)), args: [] }; // a `once` cell: ask it
       if (n.kind === 'fill' && this.celled(n.site[n.outside])) return this.askCell(n); // filled by a loop that waits in a cell
@@ -528,7 +558,7 @@ class Compiler {
       // nothing only if asking for one is asking for all: one list, or several fed the same values.
       const asOne = fills.every((k) => JSON.stringify(k.site) === JSON.stringify(fills[0].site) && sameVal(k.value, fills[0].value));
       // Otherwise a list is wanted every time the loop runs if what makes the loop run is that list.
-      found = fills.filter((k) => (need === 'lazy' ? !asOne : this.pull(loop, k) !== need));
+      found = fills.filter((k) => (this.untestable(need) ? !asOne : this.pull(loop, k) !== need));
       this.looseFills.set(loop, found);
     }
     return found;
@@ -572,12 +602,27 @@ class Compiler {
       else found.add(path.length === depth + 1 && need() === 'always' ? `in:${path[depth]}` : 'lazy');
     };
     if (this.fn.results.some((r) => 'ref' in r.value && r.value.ref === id)) found.add('always');
+    /** The cases of each `choose` in this block that the value is the argument for. */
+    const picked = new Map<Id, Set<number>>();
     for (const m of this.users.get(id) ?? []) {
-      if (m.kind === 'def') from(m.in, () => this.reasons(m.id, strictly), () => this.needOf(m.id, strictly));
+      if (m.kind === 'def' && m.op.kind === 'choose') {
+        // The value that says which case: needed whenever the choice is. A case's own value: only when that case comes up.
+        if (sameVal(m.args[0], { ref: id })) from(m.in, () => this.reasons(m.id, strictly), () => this.needOf(m.id, strictly));
+        m.args.forEach((arg, i) => {
+          if (i === 0 || !sameVal(arg, { ref: id })) return;
+          if (m.in.length !== depth) return void found.add('lazy');
+          picked.set(m.id, (picked.get(m.id) ?? new Set()).add(i - 1));
+        });
+      } else if (m.kind === 'def') from(m.in, () => this.reasons(m.id, strictly), () => this.needOf(m.id, strictly));
       else if (m.kind === 'fill') {
         if (strictly && this.loose(m.site[m.outside]).includes(m)) continue;
         from(m.site, () => ['always'], () => 'always');
       } else if (m.kind === 'loop') from(m.in, () => [this.runs(m.id)], () => this.runs(m.id));
+    }
+    for (const [choose, cases] of picked) {
+      // needed in every case: needed whenever the choice is
+      if (cases.size === choices(this.t.item(choose))) for (const one of this.reasons(choose, strictly)) found.add(one);
+      else for (const n of cases) found.add(`pick:${choose}:${n}`);
     }
     return found;
   }
@@ -627,7 +672,13 @@ class Compiler {
 
   /** What a reason itself waits on, if anything. */
   private above(one: Need): Need | undefined {
-    const next = one.startsWith('in:') ? this.runs(one.slice(3)) : one.startsWith('cell:') ? this.where(one.slice(5)) : undefined;
+    const next = one.startsWith('in:')
+      ? this.runs(one.slice(3))
+      : one.startsWith('cell:')
+        ? this.where(one.slice(5))
+        : one.startsWith('pick:')
+          ? this.around(this.reasons(one.slice(5, one.lastIndexOf(':')))) // a case is only picked where its choice is made
+          : undefined;
     return next === 'always' || next === 'lazy' ? undefined : next;
   }
 
@@ -671,12 +722,17 @@ class Compiler {
   /** When a loop runs, as something others can wait for with it: a loop in a cell runs when the cell is asked. */
   private runs(loop: Id): Need {
     const need = this.loopNeed(loop);
-    return need === 'lazy' ? `cell:${loop}` : need;
+    return this.untestable(need) ? `cell:${loop}` : need;
+  }
+
+  /** Whether a need is one that no `if` in the block can test up front: something needed so has to wait to be asked. */
+  private untestable(need: Need): boolean {
+    return need === 'lazy' || need.startsWith('pick:');
   }
 
   /** Whether a loop waits in a `once` cell: its lists are needed under a condition no `if` here can test. */
   private celled(loop: Id): boolean {
-    return this.planned && this.loopNeed(loop) === 'lazy';
+    return this.planned && this.untestable(this.loopNeed(loop));
   }
 
   /** The name of the cell a loop waits in: the list's own name if the loop fills one list, else a name for them all. */
@@ -720,9 +776,74 @@ class Compiler {
     return waits;
   }
 
+  /**
+   * Whether a value only exists in one case of a split: it is `shape as
+   * circle`, or is worked out from something that is. Working it out in any
+   * other case is not just wasted, it is wrong (`shape.radius.length` of a
+   * square), so it is kept from running early however cheap it is.
+   */
+  private bound(id: Id): boolean {
+    return this.cases(id).size > 0;
+  }
+
+  /**
+   * The cases a value only exists in, each as `split:case`. `shape as
+   * circle` is in the circle case, and so is whatever reads it, until a
+   * `choose` over the same split takes it as the value for that case: what
+   * the choice hands on exists whichever case came up.
+   */
+  private cases(id: Id): Set<string> {
+    const had = this.bounds.get(id);
+    if (had) return had;
+    const found = new Set<string>();
+    this.bounds.set(id, found);
+    const n = this.t.item(id);
+    const from = (dep: Id, closes?: string) => {
+      for (const one of this.cases(dep)) if (one !== closes) found.add(one);
+    };
+    if (n.kind === 'def' && n.op.kind === 'as') found.add(`${n.op.split}:${n.op.case}`);
+    if (n.kind === 'def' && n.op.kind === 'choose') {
+      const op = n.op, names = casesOf(op.how);
+      n.args.forEach((arg, i) => 'ref' in arg && from(arg.ref, i === 0 ? undefined : `${op.split}:${names[i - 1]}`));
+    } else needs(n).forEach((dep) => from(dep));
+    return found;
+  }
+
+  /** Whether a definition must not run before it is needed: it has to wait, or it only exists in one case. */
+  private hides(id: Id): boolean {
+    return this.mustWait(id) || (isOp(this.t.item(id)) && this.bound(id));
+  }
+
+  /**
+   * Whether a definition is written inside the one expression that uses it,
+   * because that is the only way it runs exactly when it is needed: it is
+   * the value for one case of a choice, `test ? here : other`, or part of
+   * such a value.
+   */
+  private folded(id: Id): boolean {
+    if (!this.planned) return false;
+    let is = this.folds.get(id);
+    if (is === undefined) {
+      const n = this.t.item(id);
+      const users = this.users.get(id) ?? [];
+      const user = users[0];
+      is =
+        isOp(n) && !isAs(n) && !n.name && this.need(id).startsWith('pick:') && this.hides(id) &&
+        users.length === 1 && user.kind === 'def' && user.in.length === n.in.length &&
+        user.args.filter((v) => sameVal(v, { ref: id })).length === 1 &&
+        !this.fn.results.some((r) => sameVal(r.value, { ref: id })) &&
+        // not if its user writes it more than once
+        !isAs(user) && !(choices(user) > 2 && sameVal(user.args[0], { ref: id })) && !this.inPlace(user.id);
+      this.folds.set(id, is);
+    }
+    return is;
+  }
+
   /** Whether a definition is written as a `once` cell. */
   private isLazy(id: Id): boolean {
-    return this.planned && isOp(this.t.item(id)) && this.need(id) === 'lazy' && this.mustWait(id);
+    if (!this.planned || !isOp(this.t.item(id)) || isAs(this.t.item(id))) return false;
+    const need = this.need(id);
+    return this.hides(id) && (need === 'lazy' || (need.startsWith('pick:') && !this.folded(id)));
   }
 
   /**
@@ -746,6 +867,7 @@ class Compiler {
    */
   private blockFor(need: Need | undefined): string | undefined {
     if (!need || need.startsWith('cell:')) return need;
+    if (need.startsWith('pick:')) return this.blockFor(this.above(need)); // no block of its own: where its choice is
     if (!need.startsWith('in:')) return undefined;
     return this.guarded.has(need.slice(3)) ? `if:${need.slice(3)}` : this.blockFor(this.above(need));
   }
@@ -825,7 +947,18 @@ class Compiler {
 
   /** The JavaScript a definition stands for. */
   private expression(n: Def, value: (v: Val) => js.Expr): js.Expr {
-    return n.op.kind === 'const' ? js.lit(n.op.value) : js.op(n.op, n.args.map(value));
+    const op = n.op;
+    if (op.kind === 'const') return js.lit(op.value);
+    if (op.kind === 'as') return value(n.args[0]);
+    if (op.kind === 'choose') {
+      // `test ? a : b`, and for more cases `test1 ? a : test2 ? b : c`. The last case needs no test.
+      const names = casesOf(op.how);
+      return names.reduceRight<js.Expr | undefined>(
+        (rest, name, i) => (rest === undefined ? value(n.args[i + 1]) : { t: 'cond', test: caseTest(op.how, value(n.args[0]), name), then: value(n.args[i + 1]), otherwise: rest }),
+        undefined,
+      )!;
+    }
+    return js.op(op, n.args.map(value));
   }
 
   /** The top of the walk: the function body, asked for the results. */
@@ -907,12 +1040,16 @@ export function compileILToAst(fn: Fn): js.Stmt {
  *   eager   lists that may be filled, and saved values that may be worked
  *           out, when nothing turns out to need them: one `for` serves all
  *           the lists of its loop, wanted or not. Empty for most functions.
+ *   twice   costly values, and lists, that may be worked out a second time:
+ *           a second loop over what a first one saved needs them too, and
+ *           the first loop only works them out in one case of a split.
+ *           Empty for most functions.
  */
-export function compileILDetails(fn: Fn): { source: string; eager: Id[] } {
+export function compileILDetails(fn: Fn): { source: string; eager: Id[]; twice: Id[] } {
   const c = new Compiler(fn);
   const ast = c.compile();
   const helpers = c.helpers();
-  return { source: (helpers ? `${helpers}\n` : '') + js.print(ast), eager: c.eager };
+  return { source: (helpers ? `${helpers}\n` : '') + js.print(ast), eager: c.eager, twice: c.twice };
 }
 
 /**

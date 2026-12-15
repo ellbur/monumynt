@@ -25,8 +25,11 @@ export function compile(program: Program): string {
  *   eager   collects (by node id) whose lists may be filled, and saved
  *           values that may be worked out, when nothing turns out to need
  *           them. Empty for most programs.
+ *   twice   ops and collects (by node id) that may be worked out a second
+ *           time, where a flow needs its own result and the value is inside
+ *           a case. Empty for most programs.
  */
-export function compileDetails(program: Program): { source: string; eager: NodeId[] } {
+export function compileDetails(program: Program): { source: string; eager: NodeId[]; twice: NodeId[] } {
   return compileILDetails(toIL(program));
 }
 
