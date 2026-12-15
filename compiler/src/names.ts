@@ -94,7 +94,7 @@ export class Names {
     }
     if (value.kind === 'fill' && value.how === 'list') return 'saved'; // a list of lists
     const of = this.of(value);
-    return /^t\d+$/.test(of) || /s$/.test(of) ? 'saved' : `${of}s`;
+    return /^t\d+$/.test(of) || /s$/.test(of) ? 'saved' : /(sh|ch|x|z)$/.test(of) ? `${of}es` : `${of}s`;
   }
 
   /** `row` for the entries of `rows`; otherwise `item`. */

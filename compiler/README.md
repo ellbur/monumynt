@@ -8,7 +8,7 @@ A program in the core language is a diagram: nodes joined by value wires, flow w
 
 So far it covers the **list flow** (uncollect, collect and join over lists), **case splits** (a value split into cases and merged again), and pure operations on values. No option flow, no commute, no early stop, no threads.
 
-[`EXAMPLES.md`](EXAMPLES.md) shows nineteen programs, each as its diagram, in the intermediate language, and as its compiled code. It is the quickest way to see what this does.
+[`EXAMPLES.md`](EXAMPLES.md) shows twenty programs, each as its diagram, in the intermediate language, and as its compiled code. It is the quickest way to see what this does.
 
 ```
 npm install          # here, and once in ../render (the diagrams are drawn there)
@@ -334,7 +334,44 @@ The rules that keep this right and tidy:
 - **What only one case needs is written in that case's block**: calls, loops, the cheap steps between them. A loop in a case is an ordinary `for` in that block.
 - **Where no block can say it, a `once` cell.** A costly value that one case needs, where the split is inside a loop and the value is outside it, waits in a cell and is read inside the choice: `member ? price * rate() : price`. The same fallback as for loops.
 
-**What is not handled yet.** One case. A flow that needs its own result gets a second loop that reads what the first loop saved. A value the first loop works out *only in one case* cannot simply be saved on every step, so if the second loop needs that same value too, it works it out again. The answer is right; the work is done twice. The compiler knows and says so: `compileDetails(program).twice` lists the nodes. It was 7 in 20,000 random programs.
+**A second loop that needs what one case worked out.** Take parcels: a courier parcel has a fee that is costly to look up, a pickup parcel costs nothing, and the result is each parcel's share of the total. The total needs every fee, so a first loop has to finish before any share is known, and a second loop works out the shares. That second loop needs each courier fee again, and only courier parcels have one. So the first loop cannot save "the fee" on every step. It saves a small record per step that says which case the step was in and holds what that case worked out:
+
+```js
+function feeShares(parcels) {
+  let total = 0;
+  const savedParcels = [];
+  for (const parcel of parcels) {
+    let cost;
+    let savedParcel;
+    if (parcel.kind === 'courier') {
+      const fee = courierFee(parcel.region);
+      cost = fee;
+      savedParcel = { kind: 'courier', fee };
+    } else if (parcel.kind === 'pickup') {
+      cost = 0;
+      savedParcel = { kind: 'pickup' };
+    } else {
+      throw new Error(`unknown kind: ${parcel.kind}`);
+    }
+    total += cost;
+    savedParcels.push(savedParcel);
+  }
+  const result = [];
+  for (const savedParcel of savedParcels) {
+    result.push(savedParcel.kind === 'courier' ? savedParcel.fee / total : 0);
+  }
+  return result;
+}
+```
+
+Each fee is looked up once. The second loop asks the saved record which case it is, not the parcel, so the two can never disagree, and it needs no check for an unknown tag: the compiler wrote every record itself.
+
+- **A yes/no split** has no tag to copy, so the record holds the tested value under its own name: `{ rush, fee }` when it was a yes, `{ rush }` when not, read back as `savedOrder.rush ? savedOrder.fee / total : 0`.
+- **Records nest the way the program does.** A loop inside a case saves its list in that case's record (`{ kind: 'path', lengths }`). A split inside a case saves its record inside the outer one.
+- **One record per step.** Values every step works out go in the same record, in every case, so the first loop still pushes one thing.
+- **The price.** A first loop that fills a saved list has to run, so a total that could otherwise wait in a `once` cell until a step asks for it is now worked out even when no step turns out to need it (every parcel a pickup, say). Where that can cost real work, the compiler says so in `compileDetails(program).eager`.
+
+**What is not handled yet.** A value is still worked out a second time in three shapes: the first loop works it out in one case and the second loop needs it in every case (or in more cases than the first had it in); it is needed in two cases of three; or it sits outside an inner loop and is used only in a case inside that loop. The answer is right; the work is done twice. The compiler knows and says so: `compileDetails(program).twice` lists the nodes. It was 3 in 20,000 random programs with splits, and one in ten of 20,000 programs built to have a split inside a flow that needs its own result.
 
 Not built: early loop termination (a case wire stopping a flow), filtering, and a "may be missing" kind of split. Those wait for a look at how cases and the option flow meet.
 
@@ -365,6 +402,7 @@ These are decisions the code had to make that the design docs do not settle.
 - `src/il-interpret.ts` is the meaning of the intermediate language, also written the obvious way. It checks each half on its own: the front end is right if the two interpreters agree (same results, and the same steps asked of the same nodes), and the back end's rewrite is right if the function means the same before and after.
 - `test/random.test.ts` builds 1000 seeded random programs and requires four things of each. The intermediate language means what the diagram means. Compiled code and interpreter agree. The function as rewritten for its second loops still means the same (`lower`, run through the intermediate language's interpreter). And each node runs exactly when it is needed: every arithmetic node is turned into a counting call, the interpreter (which only works a value out when asked) reports the steps in which each one is needed, and the compiled code must run each exactly that many times. That one count catches a value worked out twice, and a value worked out when nothing needed it. Where the compiler reports `eager` nodes the exact count is not required, only "never more than once per step". The inputs include an empty list. The sample is checked to contain nested loops, second loops, saved lists, `if` blocks and `once` cells, and to be mostly exact. (`COUNT=20000 npm test` runs more, with larger programs.)
 - A second set of 1000 random programs has case splits in it: yes/no splits of numbers, tagged splits of records, field reads, merges, and lists opened inside cases. The same four things are required. The records are made so that reading a case's value outside its case would stop the program, not just waste work. Where the compiler reports `twice` nodes, "never more than once per step" is not required of that program.
+- A third set of 1000 is built to have a split inside a flow that needs its own result, the shape where a case's values are saved in a record. The general sets reach that shape in fewer than one program in a thousand, which is too few to trust. The same four things are required, and the sample is checked to contain saved records, most of them without anything worked out twice.
 - `test/cases.test.ts` fixes the JavaScript for the shapes of case split the examples do not show, and counts the costly calls each one makes.
 
 ## Layout of the code

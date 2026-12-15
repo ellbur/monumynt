@@ -32,6 +32,14 @@
 //     the original list is simply walked again: that list is the storage.
 //   - If the function already has a list of exactly the value to be saved,
 //     that list is used and no new one is made.
+//   - A value the first pass works out only in one case of a split cannot be
+//     saved on every step. The step saves a record per case instead, made by
+//     a `choose` over the split: { kind: 'courier', fee } or { kind: 'pickup' }.
+//     The second pass's chooses over that split ask the record, and read the
+//     value through `as`, so it is only ever read in its case. A yes/no split
+//     has no tag, so its record holds the tested value: { rush, fee } or
+//     { rush }. Loops and splits inside a case save their list or record
+//     inside that case's record.
 //
 // The result means the same, and in it no loop needs its own result, so
 // when compile.ts writes the code every loop is one `for`. (compile.ts finds
@@ -40,7 +48,8 @@
 // way take the same steps in the same order. Here that is true by
 // construction and nothing checks it.
 
-import { needs, sameVal, type Flat, type Id, type Item, type ItemOf, type Path, type Table, type Val } from './il.js';
+import { needs, sameVal, type Flat, type Id, type Item, type ItemOf, type Path, type Table, type Val, type Work } from './il.js';
+import { casesOf, type SplitKind } from './ops.js';
 
 type Fill = ItemOf<'fill'>;
 
@@ -72,13 +81,86 @@ export interface Made {
   /**
    * Things both passes may work out, each for itself: the first pass only
    * works them out in one case of a split, so it cannot simply save them on
-   * every step. (Not handled yet: see `twice` in compile.ts.)
+   * every step, and no case record could carry them (see `twice` in
+   * compile.ts): needed in more cases than they were worked out in, in
+   * several cases but not all, or outside the loop whose step has the case.
    */
   repeated: Set<Id>;
+  /**
+   * Per loop of a second pass: the reads, in its body, out of a saved record. `sure`: of something every
+   * case's record holds, because the first pass has it on every step. Otherwise of what one case saved.
+   */
+  caseReads: Map<Id, Array<{ def: Id; sure: boolean }>>;
   count: number;
 }
 
-export const nothingMade = (): Made => ({ aliasOf: new Map(), elementIs: new Map(), reads: new Set(), saved: new Set(), fields: new Map(), fieldOf: new Map(), repeated: new Set(), count: 0 });
+export const nothingMade = (): Made => ({ aliasOf: new Map(), elementIs: new Map(), reads: new Set(), saved: new Set(), fields: new Map(), fieldOf: new Map(), repeated: new Set(), caseReads: new Map(), count: 0 });
+
+/** The cases it takes to get somewhere, outermost first: `shape is a ring`, and inside that `filled is yes`. None: every step. */
+type Ctx = Array<{ split: Id; case: string }>;
+const key = (ctx: Ctx) => ctx.map((e) => JSON.stringify([e.split, e.case])).join(' ');
+/** Per thing, every list of cases it was reached in. */
+type Marks = Map<Id, Map<string, Ctx>>;
+const starts = (ctx: Ctx, by: Ctx) => by.length <= ctx.length && key(ctx.slice(0, by.length)) === key(by);
+/** Notes that a thing was reached in these cases. False if that says nothing new: it was already reached in fewer. */
+function note(marks: Marks, id: Id, ctx: Ctx): boolean {
+  if (!marks.has(id)) marks.set(id, new Map());
+  const had = marks.get(id)!;
+  if ([...had.values()].some((one) => starts(ctx, one))) return false;
+  had.set(key(ctx), ctx);
+  return true;
+}
+/**
+ * When a thing is reached, said simply: in the cases `base`, and then, if
+ * `split` is there, in one of `cases` of that split.
+ */
+interface When {
+  base: Ctx;
+  split?: Id;
+  cases?: string[];
+}
+const whenIn = (ctx: Ctx): When => (ctx.length ? { base: ctx.slice(0, -1), split: ctx[ctx.length - 1].split, cases: [ctx[ctx.length - 1].case] } : { base: [] });
+const sameWhen = (a: When, b: When) => key(a.base) === key(b.base) && a.split === b.split && (a.cases ?? []).join('\n') === (b.cases ?? []).join('\n');
+/** Whether being in the cases `ctx` is enough to be sure of `when`. */
+const within = (ctx: Ctx, when: When) =>
+  when.base.every((e) => ctx.some((x) => x.split === e.split && x.case === e.case)) && (when.split === undefined || ctx.some((x) => x.split === when.split && when.cases!.includes(x.case)));
+
+/**
+ * Says simply when a thing is reached, if that can be done. Reached in
+ * every case of a split is reached whenever the split is.
+ */
+function settle(marks: Map<string, Ctx> | undefined, hows: Map<Id, SplitKind>): When | 'mixed' | undefined {
+  if (!marks) return undefined;
+  let all = [...marks.values()];
+  for (let changed = true; changed; ) {
+    changed = false;
+    all = all.filter((ctx) => !all.some((one) => one !== ctx && one.length < ctx.length && starts(ctx, one)));
+    for (const ctx of all) {
+      if (!ctx.length) continue;
+      const before = ctx.slice(0, -1), s = ctx[ctx.length - 1].split;
+      const every = casesOf(hows.get(s)!).every((c) => all.some((one) => key(one) === key([...before, { split: s, case: c }])));
+      if (every && !all.some((one) => key(one) === key(before))) {
+        all.push(before);
+        changed = true;
+        break;
+      }
+    }
+  }
+  // (Reached in two cases of three is `mixed`: such a value could be saved in both records, but then
+  // nothing could say, where it is read back, that it is only there in those two.)
+  return all.length === 1 ? whenIn(all[0]) : 'mixed';
+}
+
+/** A split the first pass works out: how its value shows the case, the value, and where its choices are. */
+interface Kept {
+  how: SplitKind;
+  test: Val;
+  /** The block its choices are written in, and the cases they are reached in. Missing if the first pass has none of them. */
+  home?: Path;
+  ctx?: Ctx;
+  /** All its choices in this loop. */
+  asked: Id[];
+}
 
 /** How the second pass walks a loop: over the original list again, or over what the first pass saved. */
 type Shape = { kind: 'again' } | { kind: 'saved'; list: Id; values: Id[] };
@@ -106,84 +188,287 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
   const find = (id: Id) => addedById.get(id) ?? t.item(id);
   const name = (id: Id) => nameOf(find(id), find);
 
-  // 1. What the first pass works out anyway, on every step. The value for
-  //    one case of a choice is not that: the first pass works it out only
-  //    when the case comes up. Such a value is `maybe` early, and so is
-  //    everything only it needs.
-  const earlyValues = new Set<Id>();
-  const earlyLoops = new Set<Id>([split.loop]);
-  const maybeEarly = new Set<Id>();
-  const markEarly = (v: Val, sure = true) => {
-    if ('lit' in v || !inside(v)) return;
-    if (earlyValues.has(v.ref) || (!sure && maybeEarly.has(v.ref))) return;
-    (sure ? earlyValues : maybeEarly).add(v.ref);
-    const n = t.item(v.ref);
-    if (n.kind === 'def') n.args.forEach((arg, i) => markEarly(arg, sure && !(n.op.kind === 'choose' && i > 0)));
-    else if (n.kind === 'fill') markEarlyFill(n, sure);
+  // 1. What the first pass works out, and when. Most of it on every step.
+  //    The value for one case of a choice only when that case comes up, and
+  //    so with everything only it needs. So each thing is marked with the
+  //    cases it takes to reach it from a fill of the first pass: none (every
+  //    step), or `shape is a ring`, or a ring and then `filled is yes`.
+  const firstValues: Marks = new Map();
+  const firstLoops: Marks = new Map([[split.loop, new Map([['', []]])]]);
+  const hows = new Map<Id, SplitKind>();
+  /** The cases it takes to reach one case's value of a choice. Nothing, if it cannot be reached: a ring's value, where the shape is already known to be a dot. */
+  const enter = (ctx: Ctx, op: Extract<Work, { kind: 'choose' }>, arm: number): Ctx | undefined => {
+    hows.set(op.split, op.how);
+    const name = casesOf(op.how)[arm], known = ctx.find((e) => e.split === op.split);
+    return known === undefined ? [...ctx, { split: op.split, case: name }] : known.case === name ? ctx : undefined;
   };
-  const markEarlyFill = (k: Fill, sure = true) => {
-    for (const h of walked(k, false)) {
-      if (sure) earlyLoops.add(h);
-      markEarly(t.loop(h).over, sure);
-    }
-    markEarly(k.value, sure);
+  /** Follows what a value reads, case by case. `stop` says where to go no further. */
+  const follow = (values: Marks, loops: Marks, below: boolean, stop: (id: Id) => boolean) => {
+    const value = (v: Val, ctx: Ctx) => {
+      if ('lit' in v || !inside(v) || !note(values, v.ref, ctx) || stop(v.ref)) return;
+      const n = t.item(v.ref);
+      if (n.kind === 'def') {
+        const op = n.op;
+        n.args.forEach((arg, i) => {
+          const there = op.kind === 'choose' && i > 0 ? enter(ctx, op, i - 1) : ctx;
+          if (there) value(arg, there);
+        });
+      } else if (n.kind === 'fill') fill(n, ctx);
+    };
+    const fill = (k: Fill, ctx: Ctx) => {
+      for (const h of walked(k, below)) {
+        note(loops, h, ctx);
+        value(t.loop(h).over, ctx);
+      }
+      value(k.value, ctx);
+    };
+    return fill;
   };
-  split.early.forEach((k) => markEarlyFill(k));
-  const isEarly = (id: Id) => (t.item(id).kind === 'loop' ? earlyLoops.has(id) : earlyValues.has(id));
+  split.early.forEach((k) => follow(firstValues, firstLoops, false, () => false)(k, []));
+  /** When the first pass works a thing out: in which cases, `mixed` if no one list of cases says it, nothing if never. */
+  const when = (id: Id) => settle((t.item(id).kind === 'loop' ? firstLoops : firstValues).get(id), hows);
+  const isEarly = (id: Id) => {
+    const w = when(id);
+    return w !== undefined && w !== 'mixed' && w.split === undefined;
+  };
 
-  // 2. What the second pass needs of it. Walking back from the late fills:
-  //    a value the first pass has is saved, at the level of its innermost
-  //    loop; anything else will be worked out in the second pass, so its own
-  //    inputs are needed in turn.
-  const savedAt = new Map<Id, Id[]>();
-  const lateLoops = new Set<Id>([split.loop]);
-  const save = (h: Id, id: Id) => {
-    const list = savedAt.get(h) ?? [];
-    savedAt.set(h, list);
-    if (!list.includes(id)) list.push(id);
-  };
-  const seen = new Set<Id>();
-  const need = (v: Val) => {
-    if ('lit' in v || !inside(v) || seen.has(v.ref)) return;
-    seen.add(v.ref);
-    const path = t.path(v);
-    if (isEarly(v.ref)) return save(path[path.length - 1], v.ref);
-    // worked out by the first pass in some case only: the second pass works it out for itself
-    if (maybeEarly.has(v.ref)) made.repeated.add(made.aliasOf.get(v.ref) ?? v.ref);
-    const n = t.item(v.ref);
-    if (n.kind === 'def') n.args.forEach(need);
-    else if (n.kind === 'fill') needFill(n);
-    // otherwise the entry of a loop only the second pass walks
-  };
-  const needFill = (k: Fill) => {
-    need(k.value);
-    for (const h of walked(k, true)) lateLoops.add(h);
-  };
-  split.late.forEach(needFill);
+  //    And when the second pass may ask for each thing: the same walk from
+  //    the late fills. (It stops at what the first pass has on every step:
+  //    that is saved, and nothing it reads is asked for again.)
+  const lateValues: Marks = new Map();
+  const lateLoopMarks: Marks = new Map();
+  split.late.forEach((k) => follow(lateValues, lateLoopMarks, true, isEarly)(k, []));
+  /** Whether the second pass only asks for a thing when the first pass had it. */
+  const onlyIn = (asked: Map<string, Ctx> | undefined, had: When) => [...(asked?.values() ?? [])].every((late) => within(late, had));
 
-  // 3. Decide, loop by loop, how the second pass walks it. A loop is taken
-  //    only after everything downstream of it and everything inside it, so
-  //    by then all that will ever be saved at its level is known: deciding a
-  //    loop only ever adds needs upstream of it, or to the loop around it.
-  const order = dependencyOrder(t.fn);
-  const shapes = new Map<Id, Shape>();
-  const savedIn = new Map<Id, Id>();
-  const loops = t.fn.items.filter((n) => n.kind === 'loop').sort((x, y) => order.get(y.id)! - order.get(x.id)!);
-  for (const u of loops) {
-    const h = u.id;
-    if (!lateLoops.has(h)) continue;
-    const values = savedAt.get(h) ?? [];
-    // Nothing saved but (at most) the entry: walk the original list again.
-    if (!earlyLoops.has(h) || values.every((v) => v === h)) {
-      shapes.set(h, { kind: 'again' });
-      need(u.over);
+  //    A split the first pass works out is one where all its choices sit in
+  //    one block, test one value, and are reached in the same cases.
+  const inLoop = (n: Item): n is ItemOf<'def'> => n.kind === 'def' && n.in[d] === split.loop;
+  const kept = new Map<Id, Kept | 'no'>();
+  for (const n of t.fn.items) {
+    if (!inLoop(n) || n.op.kind !== 'choose') continue;
+    const s = n.op.split, had = kept.get(s), test = n.args[0];
+    if (had === 'no') continue;
+    if ('lit' in test || (had && !sameVal(had.test, test))) {
+      kept.set(s, 'no');
       continue;
     }
-    const list = savedList(h, values);
-    shapes.set(h, { kind: 'saved', list, values });
-    for (const v of values) savedIn.set(v, h);
-    const p = parentOf(h);
-    if (p) save(p, list); // the inner list is one more value of the outer step
+    const k: Kept = had ?? { how: n.op.how, test, asked: [] };
+    k.asked.push(n.id);
+    kept.set(s, k);
+    const w = when(n.id);
+    if (w === undefined) continue; // only the second pass has this one
+    // one inside a case of its own split is just a value of that case: it does not say where the split is
+    const inOwn = (ctx: Ctx) => ctx.some((e) => e.split === s);
+    if ([...firstValues.get(n.id)!.values()].every(inOwn)) continue;
+    const ctx = w === 'mixed' || (w.cases?.length ?? 1) > 1 ? undefined : w.split === undefined ? w.base : [...w.base, { split: w.split, case: w.cases![0] }];
+    if (ctx === undefined || inOwn(ctx) || (k.home && (k.home.join(' ') !== n.in.join(' ') || key(k.ctx!) !== key(ctx)))) kept.set(s, 'no');
+    else [k.home, k.ctx] = [n.in, ctx];
+  }
+
+  //    Where a thing the first pass has can be kept for the second. With
+  //    the step it belongs to, if it is worked out on every step of its
+  //    loop. With a case of a split, if it is worked out exactly when that
+  //    case comes up, and the second pass only asks for it in that case.
+  type Owner = { kind: 'loop'; h: Id } | { kind: 'case'; split: Id; cases: string[] };
+  const goodSplit = new Map<Id, boolean>();
+  const goodLoop = new Map<Id, boolean>();
+  const ownerFor = (w: When, path: Path): Owner | undefined => {
+    if (path.length <= d) return undefined;
+    const h = path[path.length - 1];
+    const runs = when(h);
+    if (runs === undefined || runs === 'mixed' || !loopKeeps(h)) return undefined;
+    if (sameWhen(w, runs)) return { kind: 'loop', h };
+    const s = w.split === undefined ? undefined : kept.get(w.split);
+    if (!s || s === 'no' || !s.home || s.home.join(' ') !== path.join(' ') || key(s.ctx!) !== key(w.base) || !splitKeeps(w.split!)) return undefined;
+    return { kind: 'case', split: w.split!, cases: w.cases! };
+  };
+  /** Whether what a loop saves can be handed on: the loop runs on every step of the one around it, or in one case there. */
+  const loopKeeps = (h: Id): boolean => {
+    if (h === split.loop) return true;
+    let is = goodLoop.get(h);
+    if (is === undefined) {
+      goodLoop.set(h, false);
+      const runs = when(h);
+      is = runs !== undefined && runs !== 'mixed' && onlyIn(lateLoopMarks.get(h), runs) && ownerFor(runs, t.loop(h).in) !== undefined;
+      goodLoop.set(h, is);
+    }
+    return is;
+  };
+  /** Whether a split can have a saved record: the record itself has somewhere to be kept, and the second pass only splits there. */
+  const splitKeeps = (s: Id): boolean => {
+    let is = goodSplit.get(s);
+    if (is === undefined) {
+      goodSplit.set(s, false);
+      const k = kept.get(s);
+      is = !!k && k !== 'no' && !!k.home && k.asked.every((id) => onlyIn(lateValues.get(id), whenIn(k.ctx!))) && ownerFor(whenIn(k.ctx!), k.home) !== undefined;
+      goodSplit.set(s, is);
+    }
+    return is;
+  };
+  const owner = (id: Id): Owner | undefined => {
+    const w = when(id);
+    if (w === undefined || w === 'mixed') return undefined;
+    const o = ownerFor(w, t.path({ ref: id }));
+    return o?.kind === 'case' && !onlyIn(lateValues.get(id), w) ? undefined : o;
+  };
+
+  /**
+   * Whether both passes may work a thing out on one step: the first pass
+   * has it in some case, and the second pass may ask for it in that case
+   * too. (Not if the first has it only for a ring and the second only asks
+   * for a dot.)
+   */
+  const mayRepeat = (id: Id): boolean => {
+    const w = when(id);
+    if (w === undefined) return false;
+    if (w === 'mixed') return true;
+    const agrees = (late: Ctx, split: Id, cases: string[]) => late.every((x) => x.split !== split || cases.includes(x.case));
+    return [...(lateValues.get(id)?.values() ?? [])].some((late) => w.base.every((e) => agrees(late, e.split, [e.case])) && (w.split === undefined || agrees(late, w.split, w.cases!)));
+  };
+
+  // 2. What the second pass needs of it. Walking back from the late fills:
+  //    a value the first pass has is saved, with its step or with its case;
+  //    anything else will be worked out in the second pass, so its own
+  //    inputs are needed in turn.
+  //
+  // 3. Then decide, loop by loop, how the second pass walks it. A loop is
+  //    taken only after everything downstream of it and everything inside
+  //    it, so by then all that will ever be saved at its level is known:
+  //    deciding a loop only ever adds needs upstream of it, or to the loop
+  //    around it.
+  //
+  //    A split whose cases save something gets a saved record, and the
+  //    second pass then tells the case from the record, not from the value
+  //    that was split. Which splits those are is only known at the end, and
+  //    it changes what is needed (the record, not the value), so this is
+  //    tried until it stops changing. Only the last try makes anything.
+  const order = dependencyOrder(t.fn);
+  const loops = t.fn.items.filter((n) => n.kind === 'loop').sort((x, y) => order.get(y.id)! - order.get(x.id)!);
+  const records = new Map<Id, Id>();
+  const recordOf = (s: Id, real: boolean): Id => {
+    if (!real) return `record of ${s}`;
+    let id = records.get(s);
+    if (id === undefined) {
+      const k = kept.get(s) as Kept;
+      // named after the step it is saved with (`savedOrder`), or, inside another case, after the value that was split
+      const o = ownerFor(whenIn(k.ctx!), k.home!)!;
+      const of = o.kind === 'loop' ? name(o.h) : 'ref' in k.test ? name(k.test.ref) : 'item';
+      // the choice itself is finished below, once it is known what each case saves
+      id = add({ kind: 'def', id: newId('op'), name: /^(item|t)\d*$/.test(of) ? 'saved' : `saved${of[0].toUpperCase()}${of.slice(1)}`, op: { kind: 'choose', split: s, how: k.how }, args: [k.test], in: k.home! }).id;
+      records.set(s, id);
+    }
+    return id;
+  };
+  const plan = (recorded: Set<Id>, real: boolean) => {
+    const savedAt = new Map<Id, Id[]>();
+    const caseSaved = new Map<Id, Map<string, Id[]>>();
+    const lateLoops = new Set<Id>([split.loop]);
+    const repeated = new Set<Id>();
+    const shapes = new Map<Id, Shape>();
+    const savedIn = new Map<Id, Id>();
+    const caseOf = new Map<Id, { split: Id; cases: string[]; sure?: true }>();
+    const push = (list: Id[], id: Id) => void (list.includes(id) || list.push(id));
+    const put = (o: Owner, id: Id, sure = false) => {
+      if (o.kind === 'loop') {
+        if (!savedAt.has(o.h)) savedAt.set(o.h, []);
+        return push(savedAt.get(o.h)!, id);
+      }
+      if (!caseSaved.has(o.split)) caseSaved.set(o.split, new Map());
+      const cases = caseSaved.get(o.split)!;
+      for (const c of o.cases) {
+        if (!cases.has(c)) cases.set(c, []);
+        push(cases.get(c)!, id);
+      }
+      caseOf.set(id, { split: o.split, cases: o.cases, ...(sure ? { sure } : {}) });
+      record(o.split);
+    };
+    /** The saved record of a split is one more value: of the step, or of the case the split is in. */
+    const recordsNeeded = new Set<Id>();
+    const record = (s: Id) => {
+      if (recordsNeeded.has(s)) return;
+      recordsNeeded.add(s);
+      const k = kept.get(s) as Kept;
+      put(ownerFor(whenIn(k.ctx!), k.home!)!, recordOf(s, real));
+    };
+    const seen = new Set<Id>();
+    const need = (v: Val) => {
+      if ('lit' in v || !inside(v) || seen.has(v.ref)) return;
+      seen.add(v.ref);
+      const o = owner(v.ref);
+      if (o) return put(o, v.ref);
+      // worked out by the first pass, but not so that it can be kept: the second pass works it out for itself
+      if (mayRepeat(v.ref)) repeated.add(made.aliasOf.get(v.ref) ?? v.ref);
+      const n = t.item(v.ref);
+      if (n.kind === 'def') {
+        const told = n.op.kind === 'choose' && recorded.has(n.op.split);
+        if (told) record((n.op as Extract<Work, { kind: 'choose' }>).split);
+        n.args.forEach((arg, i) => (told && i === 0) || need(arg));
+      } else if (n.kind === 'fill') needFill(n);
+      // otherwise the entry of a loop only the second pass walks
+    };
+    const needFill = (k: Fill) => {
+      need(k.value);
+      for (const h of walked(k, true)) lateLoops.add(h);
+    };
+    split.late.forEach(needFill);
+
+    for (const u of loops) {
+      const h = u.id;
+      if (!lateLoops.has(h)) continue;
+      let values = savedAt.get(h) ?? [];
+      // Nothing saved but (at most) the entry: walk the original list again.
+      if (values.every((v) => v === h)) {
+        shapes.set(h, { kind: 'again' });
+        need(u.over);
+        continue;
+      }
+      // One split's record and some plain values: the record of each case holds those too, and is
+      // all the step saves. `{ kind: 'courier', parcel, fee }`, not `{ parcel, saved: { kind: 'courier', fee } }`.
+      const held = [...records].filter(([, id]) => values.includes(id));
+      if (real && held.length === 1 && values.length > 1) {
+        const [s, record] = held[0], k = kept.get(s) as Kept, all = casesOf(k.how);
+        for (const v of values) {
+          if (v === record) continue;
+          caseOf.set(v, { split: s, cases: all, sure: true });
+          // (the value a yes/no split tested is in its record already)
+          if (!(k.how.kind === 'yesNo' && 'ref' in k.test && k.test.ref === v)) put({ kind: 'case', split: s, cases: all }, v, true);
+        }
+        values = [record];
+      }
+      const list = real ? savedList(h, values) : `list of ${h}`;
+      shapes.set(h, { kind: 'saved', list, values });
+      for (const v of values) savedIn.set(v, h);
+      // the inner list is one more value of the outer step, or of the case the loop is in
+      if (u.in.length > d) put(ownerFor(when(h) as When, u.in)!, list);
+    }
+    return { caseSaved, repeated, shapes, savedIn, caseOf };
+  };
+  let recorded = new Set<Id>();
+  for (;;) {
+    const found = plan(recorded, false).caseSaved;
+    if ([...found.keys()].every((s) => recorded.has(s))) break;
+    recorded = new Set([...recorded, ...found.keys()]);
+  }
+  const { caseSaved, repeated, shapes, savedIn, caseOf } = plan(recorded, true);
+  for (const id of repeated) made.repeated.add(id);
+
+  //    Finish the saved records: `choose(shape, ring: { kind: 'ring', length }, dot: { kind: 'dot' })`.
+  //    Each case's record says which case it is, and holds what that case
+  //    saved. For a tagged record that is its own tag again. For yes/no it
+  //    is the value that was tested.
+  const tagKey = (k: Kept) => (k.how.kind === 'tagged' ? k.how.field : 'ref' in k.test ? name(k.test.ref) : 'is');
+  const keyIn = (s: Id, id: Id) => {
+    const tag = tagKey(kept.get(s) as Kept), own = name(id);
+    return own === tag ? `${own}_` : own;
+  };
+  for (const [s, id] of records) {
+    const k = kept.get(s) as Kept, shell = addedById.get(id) as ItemOf<'def'>;
+    for (const c of casesOf(k.how)) {
+      const values = caseSaved.get(s)?.get(c) ?? [];
+      const tag: Val = k.how.kind === 'tagged' ? { lit: c } : k.test;
+      shell.args.push({ ref: add({ kind: 'def', id: newId('op'), op: { kind: 'object', keys: [tagKey(k), ...values.map((v) => keyIn(s, v))] }, args: [tag, ...values.map((ref) => ({ ref }))], in: k.home! }).id });
+    }
   }
 
   /** The list the first pass fills for loop `h`: an existing list of exactly this, or a new one. */
@@ -230,7 +515,44 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
     lateValue.set(v.ref, built);
     return built;
   };
+  /** The second pass's version of a split's saved record, and of what says which case it is. */
+  const lateRecord = (s: Id): Val => late({ ref: records.get(s)! });
+  const lateTests = new Map<Id, Val>();
+  const lateTest = (s: Id): Val => {
+    const k = kept.get(s) as Kept;
+    if (k.how.kind === 'tagged') return lateRecord(s);
+    // yes/no: the value that was tested. If the second pass has it anyway, that one; if not, the record's copy.
+    if ('lit' in k.test || !inside(k.test)) return k.test;
+    const where = caseOf.get(k.test.ref);
+    if (savedIn.has(k.test.ref) || (where && where.split !== s)) return late(k.test);
+    if (!lateTests.has(s)) {
+      const read = add({ kind: 'def', id: newId('op'), op: { kind: 'field', name: tagKey(k) }, args: [lateRecord(s)], in: latePath(k.home!) });
+      if ('ref' in k.test) made.aliasOf.set(read.id, k.test.ref); // the same value, under the same name
+      lateTests.set(s, { ref: read.id });
+    }
+    return lateTests.get(s)!;
+  };
+  const lateAs = new Map<string, Val>();
   const build = (id: Id): Val => {
+    const where = caseOf.get(id);
+    if (where !== undefined) {
+      // saved with a case: read from the record, as that case
+      const k = kept.get(where.split) as Kept, within = latePath(k.home!);
+      if (k.how.kind === 'yesNo' && 'ref' in k.test && k.test.ref === id) return lateTest(where.split);
+      let from = lateRecord(where.split);
+      // (what every case's record holds is read from the record as it is)
+      if (!where.sure) {
+        const at = `${where.split} ${where.cases[0]}`;
+        const shown = k.how.kind === 'yesNo' ? { at: tagKey(k) } : {};
+        if (!lateAs.has(at)) lateAs.set(at, { ref: add({ kind: 'def', id: newId('op'), op: { kind: 'as', split: where.split, how: k.how, case: where.cases[0], ...shown }, args: [from], in: within }).id });
+        from = lateAs.get(at)!;
+      }
+      const read = add({ kind: 'def', id: newId('op'), op: { kind: 'field', name: keyIn(where.split, id) }, args: [from], in: within });
+      made.aliasOf.set(read.id, id);
+      const loop = within[within.length - 1];
+      made.caseReads.set(loop, [...(made.caseReads.get(loop) ?? []), { def: read.id, sure: where.sure === true }]);
+      return { ref: read.id };
+    }
     const h = savedIn.get(id);
     if (h !== undefined) {
       const shape = shapes.get(h) as Extract<Shape, { kind: 'saved' }>;
@@ -247,11 +569,19 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
       case 'loop':
         return { ref: lateLoop(n.id) };
       case 'def': {
-        const copy = add({ kind: 'def', id: newId('op'), op: n.op, args: n.args.map(late), in: latePath(n.in) });
+        // a choice of a split with a saved record tells the case from the record, which the compiler made: its tag needs no check
+        const told = n.op.kind === 'choose' && records.has(n.op.split);
+        const op: Work = told ? { ...(n.op as Extract<Work, { kind: 'choose' }>), closed: true } : n.op;
+        const copy = add({ kind: 'def', id: newId('op'), op, args: n.args.map((arg, i) => (told && i === 0 ? lateTest((n.op as Extract<Work, { kind: 'choose' }>).split) : late(arg))), in: latePath(n.in) });
         made.aliasOf.set(copy.id, n.id);
         // a field read that unpacked a saved record still does, on the list walked again
         const was = made.fieldOf.get(n.id), first = copy.args[0];
         if (was && first && 'ref' in first && first.ref === lateLoopId.get(was.loop)) field(first.ref, was.key, copy.id, was.at);
+        // nor does a read out of a case's record stop being one
+        for (const reads of [...made.caseReads.values()]) {
+          const read = reads.find((x) => x.def === n.id);
+          if (read) made.caseReads.set(copy.in[copy.in.length - 1], [...(made.caseReads.get(copy.in[copy.in.length - 1]) ?? []), { ...read, def: copy.id }]);
+        }
         return { ref: copy.id };
       }
       case 'fill': {

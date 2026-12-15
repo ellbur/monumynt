@@ -188,19 +188,233 @@ function shares(shapes) {
   assert.deepEqual(compileDetails(program).twice, []);
 });
 
-test('not handled yet: a value from inside a case that a second loop needs too is worked out again, and the compiler says so', () => {
-  const b = new Builder('again');
+test('a value from inside a case that a second loop needs too is saved with its case, in a record that says which case', () => {
+  const b = new Builder('shares');
   const shape = b.uncollect(b.input('shapes'));
   const kind = b.tagged(shape.el, 'kind', ['ring', 'dot']);
-  const m = b.call('measure', [b.field(kind.ring.value, 'points')], { name: 'm' });
-  const size = b.merge([[kind.ring.case, m], [kind.dot.case, 1]], { name: 'size' });
+  const length = b.call('measure', [b.field(kind.ring.value, 'points')], { name: 'length' });
+  const size = b.merge([[kind.ring.case, length], [kind.dot.case, 1]], { name: 'size' });
   const total = b.sum(b.collect(shape.flow, size, { name: 'sizes' }), { name: 'total' });
-  const program = b.finish({ result: b.collect(shape.flow, b.merge([[kind.ring.case, b.binary('/', m, total)], [kind.dot.case, 0]])) });
-  const inputs: Record<string, any> = { shapes: [{ kind: 'dot' }, { kind: 'ring', points: [1, 2, 3] }] };
+  const program = b.finish({ result: b.collect(shape.flow, b.merge([[kind.ring.case, b.binary('/', length, total)], [kind.dot.case, 0]], { name: 'share' })) });
+  // The second loop tells the case from the saved record, and needs no check of its tag: the first loop made it.
+  expect(
+    program,
+    `
+function shares(shapes) {
+  let total = 0;
+  const savedShapes = [];
+  for (const shape of shapes) {
+    let size;
+    let savedShape;
+    if (shape.kind === 'ring') {
+      const length = measure(shape.points);
+      size = length;
+      savedShape = { kind: 'ring', length };
+    } else if (shape.kind === 'dot') {
+      size = 1;
+      savedShape = { kind: 'dot' };
+    } else {
+      throw new Error(\`unknown kind: \${shape.kind}\`);
+    }
+    total += size;
+    savedShapes.push(savedShape);
+  }
+  const result = [];
+  for (const savedShape of savedShapes) {
+    result.push(savedShape.kind === 'ring' ? savedShape.length / total : 0);
+  }
+  return result;
+}
+`,
+    [
+      [{ shapes: [{ kind: 'dot' }, { kind: 'ring', points: [1, 2, 3] }] }, ['measure']], // once: it used to be twice
+      [{ shapes: [{ kind: 'dot' }] }, []],
+      [{ shapes: [] }, []],
+    ],
+  );
+  assert.deepEqual(compileDetails(program).twice, []);
+  assert.match(lower(program).text, /yield savedShapes: savedShape/);
+});
+
+test('the same for a yes/no split: the record holds the value that was tested', () => {
+  const b = new Builder('rushShares');
+  const order = b.uncollect(b.input('orders'));
+  const rush = b.yesNo(b.field(order.el, 'rush'));
+  const fee = b.call('fetchFee', [b.field(order.el, 'id')], { name: 'fee' });
+  const cost = b.merge([[rush.yes, b.binary('+', b.field(order.el, 'price'), fee)], [rush.no, b.field(order.el, 'price')]], { name: 'cost' });
+  const total = b.sum(b.collect(order.flow, cost, { name: 'costs' }), { name: 'total' });
+  const program = b.finish({ result: b.collect(order.flow, b.merge([[rush.yes, b.binary('/', fee, total)], [rush.no, 0]], { name: 'share' })) });
+  expect(
+    program,
+    `
+function rushShares(orders) {
+  let total = 0;
+  const savedOrders = [];
+  for (const order of orders) {
+    const rush = order.rush;
+    let cost;
+    let savedOrder;
+    if (rush) {
+      const fee = fetchFee(order.id);
+      cost = order.price + fee;
+      savedOrder = { rush, fee };
+    } else {
+      cost = order.price;
+      savedOrder = { rush };
+    }
+    total += cost;
+    savedOrders.push(savedOrder);
+  }
+  const result = [];
+  for (const savedOrder of savedOrders) {
+    result.push(savedOrder.rush ? savedOrder.fee / total : 0);
+  }
+  return result;
+}
+`,
+    [[{ orders: [{ rush: true, id: 1, price: 3 }, { rush: false, price: 4 }, { rush: true, id: 2, price: 0 }] }, ['fetchFee', 'fetchFee']]],
+  );
+  assert.deepEqual(compileDetails(program).twice, []);
+});
+
+test('a loop inside a case: the list it saves is one of the values its case saves', () => {
+  const b = new Builder('strokes');
+  const mark = b.uncollect(b.input('marks'));
+  const kind = b.tagged(mark.el, 'kind', ['path', 'dot']);
+  const segment = b.uncollect(b.field(kind.path.value, 'segments'), { within: kind.path.case, name: 'segment' });
+  const length = b.call('measure', [segment.el], { name: 'length' });
+  const pathLength = b.sum(b.collect(segment.flow, length, { name: 'lengths' }), { name: 'pathLength' });
+  const size = b.merge([[kind.path.case, pathLength], [kind.dot.case, 1]], { name: 'size' });
+  const total = b.sum(b.collect(mark.flow, size, { name: 'sizes' }), { name: 'total' });
+  const parts = b.collect(segment.flow, b.binary('/', length, total), { name: 'parts' });
+  const program = b.finish({ result: b.collect(mark.flow, b.merge([[kind.path.case, parts], [kind.dot.case, b.lit([])]], { name: 'out' })) });
+  expect(
+    program,
+    `
+function strokes(marks) {
+  let total = 0;
+  const savedMarks = [];
+  for (const mark of marks) {
+    let size;
+    let savedMark;
+    if (mark.kind === 'path') {
+      const lengths = [];
+      let pathLength = 0;
+      for (const segment of mark.segments) {
+        const length = measure(segment);
+        lengths.push(length);
+        pathLength += length;
+      }
+      size = pathLength;
+      savedMark = { kind: 'path', lengths };
+    } else if (mark.kind === 'dot') {
+      size = 1;
+      savedMark = { kind: 'dot' };
+    } else {
+      throw new Error(\`unknown kind: \${mark.kind}\`);
+    }
+    total += size;
+    savedMarks.push(savedMark);
+  }
+  const result = [];
+  for (const savedMark of savedMarks) {
+    let out;
+    if (savedMark.kind === 'path') {
+      const parts = [];
+      for (const length of savedMark.lengths) {
+        parts.push(length / total);
+      }
+      out = parts;
+    } else {
+      out = [];
+    }
+    result.push(out);
+  }
+  return result;
+}
+`,
+    [[{ marks: [{ kind: 'path', segments: [[1, 2], [3]] }, { kind: 'dot' }] }, ['measure', 'measure']]],
+  );
+  assert.deepEqual(compileDetails(program).twice, []);
+});
+
+test('a split inside a split: the inner record is one of the values the outer case saves', () => {
+  const b = new Builder('filledShares');
+  const shape = b.uncollect(b.input('shapes'));
+  const kind = b.tagged(shape.el, 'kind', ['ring', 'dot']);
+  const filled = b.yesNo(b.field(kind.ring.value, 'filled'));
+  const area = b.call('measure', [b.field(kind.ring.value, 'points')], { name: 'area' });
+  const inner = b.merge([[filled.yes, area], [filled.no, 0]], { name: 'inner' });
+  const size = b.merge([[kind.ring.case, inner], [kind.dot.case, 1]], { name: 'size' });
+  const total = b.sum(b.collect(shape.flow, size, { name: 'sizes' }), { name: 'total' });
+  const innerShare = b.merge([[filled.yes, b.binary('/', area, total)], [filled.no, 0]]);
+  const program = b.finish({ result: b.collect(shape.flow, b.merge([[kind.ring.case, innerShare], [kind.dot.case, 0]], { name: 'share' })) });
+  expect(
+    program,
+    `
+function filledShares(shapes) {
+  let total = 0;
+  const savedShapes = [];
+  for (const shape of shapes) {
+    let size;
+    let savedShape;
+    if (shape.kind === 'ring') {
+      const filled = shape.filled;
+      let inner;
+      let savedFilled;
+      if (filled) {
+        const area = measure(shape.points);
+        inner = area;
+        savedFilled = { filled, area };
+      } else {
+        inner = 0;
+        savedFilled = { filled };
+      }
+      size = inner;
+      savedShape = { kind: 'ring', savedFilled };
+    } else if (shape.kind === 'dot') {
+      size = 1;
+      savedShape = { kind: 'dot' };
+    } else {
+      throw new Error(\`unknown kind: \${shape.kind}\`);
+    }
+    total += size;
+    savedShapes.push(savedShape);
+  }
+  const result = [];
+  for (const savedShape of savedShapes) {
+    let share;
+    if (savedShape.kind === 'ring') {
+      const savedFilled = savedShape.savedFilled;
+      share = savedFilled.filled ? savedFilled.area / total : 0;
+    } else {
+      share = 0;
+    }
+    result.push(share);
+  }
+  return result;
+}
+`,
+    [[{ shapes: [{ kind: 'ring', filled: true, points: [1, 2, 3] }, { kind: 'dot' }, { kind: 'ring', filled: false }] }, ['measure']]],
+  );
+  assert.deepEqual(compileDetails(program).twice, []);
+});
+
+test('not handled yet: a value the first loop works out in one case, and the second loop needs in every case, is worked out again', () => {
+  // The first loop fetches the fee for rush orders only. The second needs every order's fee, so the saved
+  // ones would not be enough: it fetches them all itself, and the compiler says so.
+  const b = new Builder('outside');
+  const order = b.uncollect(b.input('orders'));
+  const rush = b.yesNo(b.field(order.el, 'rush'));
+  const fee = b.call('fetchFee', [b.field(order.el, 'id')], { name: 'fee' });
+  const cost = b.merge([[rush.yes, b.binary('+', b.field(order.el, 'price'), fee)], [rush.no, b.field(order.el, 'price')]], { name: 'cost' });
+  const total = b.sum(b.collect(order.flow, cost, { name: 'costs' }), { name: 'total' });
+  const program = b.finish({ result: b.collect(order.flow, b.binary('/', fee, total)) });
+  const inputs: Record<string, any> = { orders: [{ rush: true, id: 1, price: 3 }, { rush: false, id: 2, price: 4 }] };
   const ran = counted();
-  assert.deepEqual(run(program, inputs, ran.externs), [0, 0.75]);
-  assert.deepEqual(ran.calls, ['measure', 'measure']); // once would be right
-  assert.deepEqual(compileDetails(program).twice, [m.node]);
+  assert.deepEqual(run(program, inputs, ran.externs), interpret(program, inputs, counted().externs).result);
+  assert.deepEqual(ran.calls, ['fetchFee', 'fetchFee', 'fetchFee']); // two would be right
+  assert.deepEqual(compileDetails(program).twice, [fee.node]);
 });
 
 test('a split inside a case', () => {

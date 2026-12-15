@@ -22,6 +22,8 @@ export interface Example {
 export const externs: Externs = {
   /** Stands for something slow, like a lookup over the network. */
   loadRates: (region: string) => ({ eu: { standard: 0.2, reduced: 0.05 }, uk: { standard: 0.2, reduced: 0 } })[region],
+  /** Another slow lookup. */
+  courierFee: (region: string) => ({ north: 6, south: 4 })[region],
 };
 
 function fahrenheit(): Example {
@@ -659,4 +661,53 @@ function cardFees(payments) {
   };
 }
 
-export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), settled(), squareTable(), tagIndex(), menu(), teamTotals(), budgetShares(), costShares(), invoice(), gridShares(), shipping(), areas(), salesTax(), strokes(), cardFees()];
+function feeShares(): Example {
+  const b = new Builder('feeShares');
+  const parcel = b.uncollect(b.input('parcels'));
+  const kind = b.tagged(parcel.el, 'kind', ['courier', 'pickup']);
+  const fee = b.call('courierFee', [b.field(kind.courier.value, 'region')], { name: 'fee' });
+  const cost = b.merge([[kind.courier.case, fee], [kind.pickup.case, 0]], { name: 'cost' });
+  const total = b.sum(b.collect(parcel.flow, cost, { name: 'costs' }), { name: 'total' });
+  const share = b.merge([[kind.courier.case, b.binary('/', fee, total)], [kind.pickup.case, 0]], { name: 'share' });
+  return {
+    title: 'A second loop that needs what one case worked out',
+    about:
+      'Each parcel\'s share of the total delivery cost. A courier parcel costs a fee that has to be looked up; a pickup costs nothing. ' +
+      'The total needs every fee, so the shares wait for a second loop, and the second loop needs each courier parcel\'s fee again. ' +
+      'The fee only exists for courier parcels, so it cannot be saved on every step. What is saved is a record that says which case the step was in, and holds what that case worked out: `{ kind: \'courier\', fee }` or `{ kind: \'pickup\' }`. ' +
+      'The second loop splits the saved record as the first loop split the parcel, and reads the fee only in the courier case. The lookup runs once per courier parcel. ' +
+      'The first loop checks the tag (a parcel comes from outside); the second does not, because the first loop made the record.',
+    program: b.finish({ result: b.collect(parcel.flow, share) }),
+    inputs: { parcels: [{ kind: 'courier', region: 'north' }, { kind: 'pickup' }, { kind: 'courier', region: 'south' }] },
+    result: [0.6, 0, 0.4],
+    js: `
+function feeShares(parcels) {
+  let total = 0;
+  const savedParcels = [];
+  for (const parcel of parcels) {
+    let cost;
+    let savedParcel;
+    if (parcel.kind === 'courier') {
+      const fee = courierFee(parcel.region);
+      cost = fee;
+      savedParcel = { kind: 'courier', fee };
+    } else if (parcel.kind === 'pickup') {
+      cost = 0;
+      savedParcel = { kind: 'pickup' };
+    } else {
+      throw new Error(\`unknown kind: \${parcel.kind}\`);
+    }
+    total += cost;
+    savedParcels.push(savedParcel);
+  }
+  const result = [];
+  for (const savedParcel of savedParcels) {
+    result.push(savedParcel.kind === 'courier' ? savedParcel.fee / total : 0);
+  }
+  return result;
+}
+`,
+  };
+}
+
+export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), settled(), squareTable(), tagIndex(), menu(), teamTotals(), budgetShares(), costShares(), invoice(), gridShares(), shipping(), areas(), salesTax(), strokes(), cardFees(), feeShares()];

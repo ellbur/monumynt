@@ -248,7 +248,7 @@ test('the program as rewritten for its second loops means the same as the origin
   for (const example of examples) {
     const lowered = lower(example.program);
     assert.deepEqual(interpretIL(lowered.fn, example.inputs, externs), interpret(example.program, example.inputs, externs), example.program.name);
-    assert.equal(lowered.rewrites > 0, ['costShares', 'invoice', 'gridShares'].includes(example.program.name), example.program.name);
+    assert.equal(lowered.rewrites > 0, ['costShares', 'invoice', 'gridShares', 'feeShares'].includes(example.program.name), example.program.name);
   }
 });
 

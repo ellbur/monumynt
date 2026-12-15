@@ -699,3 +699,66 @@ function cardFees(payments) {
 ```
 
 Sample run: `cardFees([{ kind: 'card', amount: 100 }, { kind: 'cash', amount: 40 }])` gives `{ fees: [3, 0], nets: [97, 40] }`.
+
+## A second loop that needs what one case worked out
+
+Each parcel's share of the total delivery cost. A courier parcel costs a fee that has to be looked up; a pickup costs nothing. The total needs every fee, so the shares wait for a second loop, and the second loop needs each courier parcel's fee again. The fee only exists for courier parcels, so it cannot be saved on every step. What is saved is a record that says which case the step was in, and holds what that case worked out: `{ kind: 'courier', fee }` or `{ kind: 'pickup' }`. The second loop splits the saved record as the first loop split the parcel, and reads the fee only in the courier case. The lookup runs once per courier parcel. The first loop checks the tag (a parcel comes from outside); the second does not, because the first loop made the record.
+
+![feeShares](diagrams/feeShares.svg)
+
+```
+feeShares(parcels):
+  costs, total (sum), result <- loop parcel in parcels:
+      fee = courierFee((parcel as courier).region)
+      cost = choose(parcel, courier: fee, pickup: 0)
+      yield costs: cost
+      yield total: cost
+      share = choose(parcel, courier: fee / total, pickup: 0)
+      yield result: share
+  return result
+```
+
+With a second loop over what the first one saved:
+
+```
+feeShares(parcels):
+  total (sum), savedParcels <- loop parcel in parcels:
+      fee = courierFee((parcel as courier).region)
+      cost = choose(parcel, courier: fee, pickup: 0)
+      yield total: cost
+      savedParcel = choose(parcel, courier: { kind: 'courier', fee }, pickup: { kind: 'pickup' })
+      yield savedParcels: savedParcel
+  result <- loop savedParcel in savedParcels:
+      yield result: choose(savedParcel, courier: (savedParcel as courier).fee / total, pickup: 0)
+  return result
+```
+
+```js
+function feeShares(parcels) {
+  let total = 0;
+  const savedParcels = [];
+  for (const parcel of parcels) {
+    let cost;
+    let savedParcel;
+    if (parcel.kind === 'courier') {
+      const fee = courierFee(parcel.region);
+      cost = fee;
+      savedParcel = { kind: 'courier', fee };
+    } else if (parcel.kind === 'pickup') {
+      cost = 0;
+      savedParcel = { kind: 'pickup' };
+    } else {
+      throw new Error(`unknown kind: ${parcel.kind}`);
+    }
+    total += cost;
+    savedParcels.push(savedParcel);
+  }
+  const result = [];
+  for (const savedParcel of savedParcels) {
+    result.push(savedParcel.kind === 'courier' ? savedParcel.fee / total : 0);
+  }
+  return result;
+}
+```
+
+Sample run: `feeShares([{ kind: 'courier', region: 'north' }, { kind: 'pickup' }, { kind: 'courier', region: 'south' }])` gives `[0.6, 0, 0.4]`.

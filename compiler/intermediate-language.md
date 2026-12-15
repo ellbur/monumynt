@@ -2,7 +2,7 @@
 
 **Status: built (2026-12-15).** This page began as a proposal and is now the record of what was built and why. The compiler goes diagram → intermediate language → JavaScript, and the two halves know nothing about each other.
 
-The notation below is only for reading. Like programs, the intermediate language is plain TypeScript data (`src/il.ts`) with no text form anyone writes; `src/il-print.ts` writes it out, and every listing on this page is its output. [EXAMPLES.md](EXAMPLES.md) shows all nineteen example programs this way.
+The notation below is only for reading. Like programs, the intermediate language is plain TypeScript data (`src/il.ts`) with no text form anyone writes; `src/il-print.ts` writes it out, and every listing on this page is its output. [EXAMPLES.md](EXAMPLES.md) shows all twenty example programs this way.
 
 ## The problem, in plain terms
 
@@ -155,7 +155,24 @@ What the block form would have given for free is the guarantee that a case's val
 2. *Keeping a case's value in its case.* A value "only exists in a case" if it is an `as` or reads one, up to the `choose` that takes it as that case's value. Such a value is never worked out early, however cheap. The rule that cheap things do not wait is about work nobody can observe; reading `.centre.x` of a shape with no centre stops the program.
 3. *Expression or statement.* A `choose` is `test ? a : b`, with a case's value written inside it. When a case needs statements of its own, or the split is of a tagged record (a test per case and a last branch that throws), the split is written as an `if` statement instead, and what only one case needs goes in that case's block. All the `choose`s of one split in one block are settled by one `if`, which is only done when they are all needed together and none needs another. Where neither form can hold a costly value back (the split is inside a loop and the value outside), it waits in a `once` cell.
 
-The second loop (`store.ts`) needed one change: what a first loop works out only in some case is not "worked out anyway", so it is not saved. See open question 7.
+**The second loop and a split** (`store.ts`). Each parcel's share of the total delivery cost: a courier parcel has a fee to look up, a pickup costs nothing. The second loop needs each courier fee again, and only courier parcels have one, so the first loop cannot save the fee on every step. It saves a record per step that says which case the step was in and holds what that case worked out. That record is an ordinary `choose`, and the second loop's `choose` asks the record, not the parcel:
+
+```
+feeShares(parcels):
+  total (sum), savedParcels <- loop parcel in parcels:
+      fee = courierFee((parcel as courier).region)
+      cost = choose(parcel, courier: fee, pickup: 0)
+      yield total: cost
+      savedParcel = choose(parcel, courier: { kind: 'courier', fee }, pickup: { kind: 'pickup' })
+      yield savedParcels: savedParcel
+  result <- loop savedParcel in savedParcels:
+      yield result: choose(savedParcel, courier: (savedParcel as courier).fee / total, pickup: 0)
+  return result
+```
+
+Nothing new was needed in the language for the idea, which is the good news: a value that is there only in some case is a value inside a case of a record, and `as` and `choose` already say how to read one safely. Two small marks were added to the data, neither of them shown in the notation. A `choose` over a record the compiler made is marked `closed`: every tag in it is known, so the back end writes no check for an unknown one. And an `as` can say `at` which field the case shows: a yes/no split has no tag to copy, so its record holds the tested value under its own name (`{ rush, fee }` or `{ rush }`), and the saved order is "in the yes case" when its `rush` field is true.
+
+The record follows the shape of the program. A loop inside a case saves its list in that case's record; a split inside a case saves its record inside the outer one; values every step works out go into every case's record, so a step still saves one thing. What is still worked out twice is open question 7.
 
 ## What each side does
 
@@ -349,6 +366,8 @@ In six steps, each held steady by the tests: they check the exact JavaScript and
 
 6. **Case splits** (2026-12-15). Built in two stages: first every `choose` as an expression, with a `once` cell wherever a case needed more than that, which is always right; then the `if` statement on top. The first stage passed a sweep of 20,000 random programs with splits before the second was begun, so the second could be judged against it: same answers, same counts, fewer cells (about a third fewer programs with a cell, when every arithmetic node is made costly).
 
+7. **Records for what one case worked out** (2026-12-15). See "The second loop and a split". Only `store.ts` changed in kind; the rest of the back end learned to skip the tag check on a record it made, and to report honestly when a saved record makes a first loop do work nothing needed. A third random sweep was added for it, of programs built to have a split inside a flow that needs its own result, because the general sweep reached that shape in fewer than one program in a thousand.
+
 Two mistakes were caught by the random sweep during step 4, both in what the compiler *reports* rather than in the code it writes. A list and its running total, filled from one value, were each excusing the other ("that value is worked out anyway"). And "the same steps as that loop" was taken to be enough without checking that the other loop runs at all.
 
 Two more were caught during step 5. A first loop was saving values whose only real reader now waited in a cell, so they could be worked out for nothing, and nothing said so (a report mistake again). And a value was written outside the `if` block that held the list it read, which does not run at all. That one came from treating "when is it needed" and "where must it be written" as one question; they are now two (see "A loop that waits").
@@ -356,6 +375,10 @@ Two more were caught during step 5. A first loop was saving values whose only re
 Two more during step 6. "Only exists in a case" was at first passed on through a `choose`, so a merged value, and everything after it, was treated as still inside the case. And one `if` for two merges was written even when a loop sat between them (the second merge needed a list, and the loop that filled it needed the first merge), which put the `if` before a list it read. The rule "none needs another" now follows what statements bring with them: a list brings everything its `for` fills.
 
 Two more once the random test was made sharper. At first its records had the same fields in every case, so a read outside its case would have gone unnoticed; now each record carries a field named after its case (`piece.a.n`), and reading it in any other case stops the program. That caught: an `if` statement with loops in its branches was treated as cheap, like a `? :`, and so ran before anything needed it; an `if` statement is now as costly as what its branches hold. And a value from one case was written as a plain `const` inside a branch of a *different* split's `if`, as if any branch would do; only the branch for its own case will.
+
+Eight more during step 7, all found by the third sweep, and all but two in what the compiler reports. The two in the code: a value saved in one case's record was read in the second loop without going through its case, and so was read on steps whose record does not have it, which stops the program (every read of a case's saved value now goes through `as`; values used in several cases but not all, which had been saved in each of those records, are now left alone and reported as worked out twice). And a yes/no record's tested value was read into a name the second loop already used for its own copy of that value; the second loop now uses its own copy when it has one.
+
+The six in the reports all come from one fact: saving a case's value makes the first loop work it out, so the saving is only free if the second loop then reads it every time that case comes up. Nothing said so at first. Then "every time that case comes up" was judged too kindly, three ways: a read inside a choice that can never pick it (a choice written inside another case of its own split) counted; a read that also waits for a second, unrelated split counted; and when a second loop was itself given a second loop, the reads that moved there were forgotten, so one reader was vouching for a record another reader only partly used. A shortcut took the entry of a *saved* list for something that costs nothing, like the entry of a list the program was given, when reading it is what makes the first loop run. And one hole was older than step 7 and only came to light now: a list whose one use was to be gathered, whole, into a list nobody read counted as wanted. A list is now wanted only by something that is itself wanted.
 
 ## Smaller decisions
 
@@ -384,8 +407,11 @@ Two more once the random test was made sharper. At first its records had the sam
 5. **Which other kinds of fill?** See "What the rule does not reach yet". A general fold would cover sum, count, maximum and the rest, and is also what state from the previous step will need.
 6. **Does it leave room for what is coming?** A sketch, not a plan: an option flow is a loop that takes at most one step, so it could be the same `loop`, printed as an `if`. Two aligned flows are one loop over two lists in step. State from the previous step is a fill whose current value can be read inside the loop (a running total is the simplest one, read only at the end). Early termination is natural in a lazy language, since nothing past the stopping point is ever asked for; whether it prints as a clean `break` is the back end's problem. Each of these should be tried on paper before the language grows.
 
-7. **Saving a value that only exists in a case.** A second loop reads what the first saved, and the first can only save, on every step, what it works out on every step. A value it works out in one case only is not that. Today the second loop works such a value out again if it needs it, and the compiler reports it (`compileDetails(program).twice`): right answer, repeated work, 7 in 20,000 random programs. Doing it properly means saving something that may be absent, and reading it back only inside the same case. That looks like the option flow, which is not built yet, so it waits for that.
+7. **Saving a value that only exists in a case: what is left.** The plain shape is handled (see "The second loop and a split"). Three shapes still work a value out twice, and the compiler reports each (`compileDetails(program).twice`). The first loop has the value in one case and the second loop needs it in every case, or in more cases than the first had it in: the record could carry it for the cases that have it, and the second loop would have to work it out only for the rest. A value needed in two cases of three: a record per case would hold it twice over, or the cases need grouping. A value outside an inner loop, used only in a case inside that loop: the record that should hold it belongs to no step of the inner loop. None of these needs the option flow, as this note used to say; a record with a case in it was enough.
+   There is also a price worth a decision. A first loop that fills a saved list always runs. Before, a total that no step turned out to need (every parcel a pickup) could wait in a `once` cell and never be worked out; now the first loop works out every fee regardless. It is reported as `eager` where it can cost real work. The saved list could itself wait in a cell, at the price of the cell.
 8. **Should a merge pull the code after it into the branches?** Today `let x; if (...) { x = a; } else { x = b; }` and then the use of `x`. A person often writes the use in each branch, or returns from each. That is a different program shape (the continuation copied into every case), and it matters most for early termination, which is deliberately not started.
+9. **A choice inside a case of its own split.** Nothing stops a diagram from merging a split's cases inside one of that split's own cases, and random programs do it often. The inner choice can only ever pick one way, but it is written out in full: `y ? n : f(y ? y : total())`. Worse, the value in the arm that can never be picked may be what makes a flow "need its own result", so a second loop and a saved record are made for a value nobody can ask for (the compiler reports the wasted work as `eager`). Replacing such a choice by the one value it can have, before anything else looks at the function, would fix both. Not done; a person is unlikely to draw it.
+10. **The reports are cautious about saved records.** In the sweep built for them (20,000 programs, 16,901 with a saved record), seven programs in ten are reported as possibly doing work nothing needed, or doing some twice, and in four out of five of those the count shows no such work on the inputs tried. The report is safe, not sharp: it asks that every loop reading a record read every value in it every time its case comes up.
 
 ## Sources
 

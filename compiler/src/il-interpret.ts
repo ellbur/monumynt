@@ -94,7 +94,8 @@ export function interpretIL(
       if (op.kind === 'const') result = op.value;
       else if (op.kind === 'as') {
         result = value(args[0], frame);
-        if (caseOf(op.how, result) !== op.case) throw new Error(`${v.ref} was asked for, but the value is in the ${caseOf(op.how, result)} case`);
+        const shown = caseOf(op.how, op.at === undefined ? result : (result as Record<string, unknown>)[op.at]);
+        if (shown !== op.case) throw new Error(`${v.ref} was asked for, but the value is in the ${shown} case`);
       } else if (op.kind === 'choose') {
         // only the argument for the case that came up is ever asked for
         const name = caseOf(op.how, value(args[0], frame));

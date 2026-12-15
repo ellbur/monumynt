@@ -57,12 +57,20 @@ export type Val = { ref: Id } | { lit: Json };
  *
  * `how` says how a value shows its case. Nothing here turns that into a
  * test: the back end writes the test when it writes the JavaScript.
+ *
+ * `at` on an `as` names the field of the argument that shows the case,
+ * when the argument does not show it itself: a record saved for a yes/no
+ * split holds the value that was tested, under that name.
+ *
+ * `closed` on a `choose` says its first argument was made by the compiler
+ * (a record a first loop saved for a second), so it is certainly in one of
+ * the cases and nothing need check.
  */
 export type Work =
   | Op
   | { kind: 'const'; value: Json }
-  | { kind: 'as'; split: Id; how: SplitKind; case: string }
-  | { kind: 'choose'; split: Id; how: SplitKind };
+  | { kind: 'as'; split: Id; how: SplitKind; case: string; at?: string }
+  | { kind: 'choose'; split: Id; how: SplitKind; closed?: true };
 
 export interface Fn {
   name: string;
