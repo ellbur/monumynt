@@ -44,7 +44,7 @@
 // nothing. A JavaScript exception is not part of the language: only cost
 // decides what has to wait, so arithmetic and field reads never do.
 
-import { flatten, needs, nest, reads, sameVal, table, type Flat, type Fn, type Id, type Item, type ItemOf, type Path, type Table, type Val } from './il.js';
+import { flatten, isCostly, needs, nest, reads, sameVal, table, type Flat, type Fn, type Id, type Item, type ItemOf, type Path, type Table, type Val } from './il.js';
 import { printIL } from './il-print.js';
 import * as js from './js.js';
 import { Names } from './names.js';
@@ -57,11 +57,13 @@ type Def = ItemOf<'def'>;
 /** A definition that does some work: an op, not a constant. */
 const isOp = (n: Item): n is Def => n.kind === 'def' && n.op.kind !== 'const';
 
-/** Work that someone could tell was done: a call, other than a `Math.` one. Arithmetic, field reads and building lists or records are not. */
-const isCostly = (n: Def) => n.op.kind === 'method' || (n.op.kind === 'call' && !n.op.fn.startsWith('Math.'));
 
 /** `shape as circle`: its argument under another name. It is never a statement of its own. */
 const isAs = (n: Item): boolean => n.kind === 'def' && n.op.kind === 'as';
+/** `hold(fee)`: a value kept without being worked out. Written as the `once` cell of what it holds, not called. */
+const isHold = (n: Item): boolean => n.kind === 'def' && n.op.kind === 'hold';
+/** `ask(held)`: the value a cell holds. Written as a call of the cell at each use: `fee()`. */
+const isAsk = (n: Item): boolean => n.kind === 'def' && n.op.kind === 'ask';
 /** How many cases a `choose` picks between: 0 for anything else. */
 const choices = (n: Item) => (n.kind === 'def' && n.op.kind === 'choose' ? casesOf(n.op.how).length : 0);
 
@@ -324,7 +326,7 @@ class Compiler {
     for (const u of units.values()) {
       // what a value written out at each use reads must have a name wherever those uses are
       // (so must what a case's value stands for: `shape as circle` is written as `shape`, wherever it is used)
-      if (u.kind === 'def' && (this.inPlace(u.item.id) || isAs(u.item))) u.uses.forEach(pin);
+      if (u.kind === 'def' && (this.inPlace(u.item.id) || isAs(u.item) || isHold(u.item))) u.uses.forEach(pin);
       else if (u.kind === 'def' && this.branched(u.item.id)) {
         // an `if` tests its value once, however many values it settles
         u.uses.slice(1).forEach(count);
@@ -341,12 +343,13 @@ class Compiler {
     const inline = (u: Unit) =>
       u.kind === 'def' &&
       !this.branched(u.item.id) &&
-      (isAs(u.item) || this.folded(u.item.id) || (!u.item.name && !pinned.has(u.key) && usedHere.get(u.key) === 1 && !this.isLazy(u.item.id)));
+      (isAs(u.item) || isHold(u.item) || this.folded(u.item.id) || (!u.item.name && !pinned.has(u.key) && usedHere.get(u.key) === 1 && !this.isLazy(u.item.id)));
 
     const value = (v: Val): js.Expr => {
       if ('lit' in v) return js.lit(v.lit);
       const n = t.item(v.ref);
       if (n.kind === 'def' && n.op.kind === 'as') return value(n.args[0]); // the same value, known to be in a case
+      if (n.kind === 'def' && n.op.kind === 'hold') return this.cellOf(n.args[0], value); // the cell itself, not what it works out
       if (this.made.fieldOf.has(n.id) && this.unpacked.has(this.made.fieldOf.get(n.id)!.loop)) return js.id(this.nameOf(n)); // unpacked in the loop header
       if (n.kind === 'def' && this.inPlace(n.id)) return this.expression(n, value); // only reads what is remembered already: no cell of its own
       if (this.isLazy(n.id)) return { t: 'call', callee: js.id(this.nameOf(n)), args: [] }; // a `once` cell: ask it
@@ -600,11 +603,15 @@ class Compiler {
           return was.kind === 'loop' && !this.made.reads.has(was.id);
         };
         const always = (def: Id) => free(def) || this.needOf(def, true) === 'always';
-        const fields = (this.made.fields.get(r.id) ?? []).filter((f) => this.live.has(f.def));
+        // (nor was anything worked out to save a value that is only held: its reads are all `ask`s)
+        const heldOnly = (def: Id) => (this.users.get(def) ?? []).length > 0 && this.users.get(def)!.every(isAsk);
+        const all = (this.made.fields.get(r.id) ?? []).filter((f) => this.live.has(f.def));
+        const fields = all.filter((f) => !heldOnly(f.def));
         // what a case saved must be read whenever that case comes up: saving it made the first loop work it out then
-        const reads = this.made.caseReads.get(r.id) ?? [];
+        const reads = (this.made.caseReads.get(r.id) ?? []).filter((x) => !heldOnly(x.def));
         if (!reads.every((x) => (x.sure ? !this.live.has(x.def) || always(x.def) : this.live.has(x.def) && this.wheneverItsCase(x.def)))) return false;
-        return fields.length ? fields.every((f) => always(f.def)) : this.needOf(r.id, true) === 'always';
+        if (heldOnly(r.id)) return true;
+        return all.length ? fields.every((f) => always(f.def)) : this.needOf(r.id, true) === 'always';
       };
       const saved = t.item(list);
       const first = saved.kind === 'fill' ? saved.site[saved.outside] : undefined;
@@ -681,6 +688,7 @@ class Compiler {
       this.costly(n.value, ctx, found, seen);
       for (const h of n.site.slice(n.outside)) this.costly(this.t.loop(h).over, ctx, found, seen);
     } else if (n.kind === 'def') {
+      if (isHold(n)) return found; // held: nothing is worked out for it
       if (isCostly(n)) note();
       const op = n.op;
       n.args.forEach((arg, i) => {
@@ -788,7 +796,8 @@ class Compiler {
           const g = this.groupOf.get(m.id)!;
           found.add(this.stmts.has(g) ? `arm:${g}:${i - 1}` : `pick:${m.id}:${i - 1}`);
         });
-      } else if (m.kind === 'def') from(m.in, () => this.reasons(m.id, strictly), () => this.needOf(m.id, strictly));
+      } else if (isHold(m)) found.add('lazy'); // held: needed whenever someone asks what was held, wherever that is
+      else if (m.kind === 'def') from(m.in, () => this.reasons(m.id, strictly), () => this.needOf(m.id, strictly));
       else if (m.kind === 'fill') {
         if (strictly && this.loose(m.site[m.outside]).includes(m)) continue;
         from(m.site, () => ['always'], () => 'always');
@@ -980,8 +989,9 @@ class Compiler {
     if (had !== undefined) return had;
     const n = this.t.item(id);
     let waits = false;
-    if (isOp(n) && this.need(id) !== 'always') {
-      const costly = isCostly(n);
+    // (holding a value works nothing out; asking for it may)
+    if (isOp(n) && !isHold(n) && this.need(id) !== 'always') {
+      const costly = isCostly(n) || isAsk(n);
       const waiting = (v: Val) => {
         if (!('ref' in v)) return false;
         const m = this.t.item(v.ref);
@@ -1018,6 +1028,7 @@ class Compiler {
     const found = new Set<string>();
     this.bounds.set(id, found);
     const n = this.t.item(id);
+    if (isHold(n)) return found; // held, it is not read: it can be carried anywhere
     const from = (dep: Id, closes?: string) => {
       for (const one of this.cases(dep)) if (one !== closes) found.add(one);
     };
@@ -1048,7 +1059,7 @@ class Compiler {
       const users = this.users.get(id) ?? [];
       const user = users[0];
       is =
-        isOp(n) && !isAs(n) && !n.name && this.need(id).startsWith('pick:') && this.hides(id) &&
+        isOp(n) && !isAs(n) && !isHold(n) && !isAsk(n) && !this.held(id) && !n.name && this.need(id).startsWith('pick:') && this.hides(id) &&
         users.length === 1 && user.kind === 'def' && user.in.length === n.in.length &&
         user.args.filter((v) => sameVal(v, { ref: id })).length === 1 &&
         !this.fn.results.some((r) => sameVal(r.value, { ref: id })) &&
@@ -1078,15 +1089,23 @@ class Compiler {
         if (op.kind === 'choose') branches.add(`${op.split}:${casesOf(op.how)[Number(one.slice(cut + 1))]}`);
       }
       const bound = this.cases(id);
-      is = !this.mustWait(id) && bound.size > 0 && [...bound].every((one) => branches.has(one));
+      is = !this.mustWait(id) && !this.held(id) && bound.size > 0 && [...bound].every((one) => branches.has(one));
       this.shelters.set(id, is);
     }
     return is;
   }
 
+  /** Whether a value is held for later (`hold`): then it is a `once` cell whatever else needs it, because the cell is what is kept. */
+  private held(id: Id): boolean {
+    return (this.users.get(id) ?? []).some(isHold);
+  }
+
   /** Whether a definition is written as a `once` cell. */
   private isLazy(id: Id): boolean {
-    if (!this.planned || !isOp(this.t.item(id)) || isAs(this.t.item(id))) return false;
+    const n = this.t.item(id);
+    if (!this.planned || !isOp(n) || isAs(n) || isHold(n)) return false;
+    if (isAsk(n)) return this.mustWait(id);
+    if (this.held(id)) return true;
     const need = this.need(id);
     if (!this.hides(id) || !this.untestable(need)) return false;
     return !(need.startsWith('pick:') && this.folded(id)) && !this.sheltered(id);
@@ -1182,7 +1201,7 @@ class Compiler {
     return this.fn.items.some((n) => {
       if (!this.live.has(n.id)) return false;
       if (n.kind === 'loop') return picks(this.loopNeed(n.id));
-      return isOp(n) && !isAs(n) && picks(this.need(n.id)) && this.hides(n.id) && !this.folded(n.id);
+      return isOp(n) && !isAs(n) && !isHold(n) && !isAsk(n) && picks(this.need(n.id)) && this.hides(n.id) && !this.folded(n.id);
     });
   }
 
@@ -1196,7 +1215,8 @@ class Compiler {
    */
   private inPlace(id: Id): boolean {
     const n = this.t.item(id);
-    return this.isLazy(id) && isOp(n) && !n.name && !isCostly(n);
+    if (isAsk(n)) return true; // `fee()` at each use: the cell that is asked remembers
+    return this.isLazy(id) && isOp(n) && !n.name && !isCostly(n) && !this.held(id);
   }
 
   /**
@@ -1291,11 +1311,18 @@ class Compiler {
     return byUnit;
   }
 
+  /** A value as something to ask later: the name of its `once` cell. (`() => value` for what has no cell: a constant, a name.) */
+  private cellOf(v: Val, value: (v: Val) => js.Expr): js.Expr {
+    return 'ref' in v && this.isLazy(v.ref) && !this.inPlace(v.ref) ? js.id(this.nameOf(this.t.item(v.ref))) : { t: 'arrow', body: value(v) };
+  }
+
   /** The JavaScript a definition stands for. */
   private expression(n: Def, value: (v: Val) => js.Expr): js.Expr {
     const op = n.op;
     if (op.kind === 'const') return js.lit(op.value);
     if (op.kind === 'as') return value(n.args[0]);
+    if (op.kind === 'hold') return this.cellOf(n.args[0], value);
+    if (op.kind === 'ask') return { t: 'call', callee: value(n.args[0]), args: [] };
     if (op.kind === 'choose') {
       // Yes/no: `test ? a : b`. A tagged record: `test1 ? a : test2 ? b : unknownCase(...)`, every case
       // tested, and a call that stops the program for a tag that is none of them.

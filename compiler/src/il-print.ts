@@ -50,7 +50,7 @@ export function printIL(fn: Fn, options: PrintOptions = {}): string {
   for (const r of flat.results) fn.results.length > 1 && 'ref' in r.value ? elsewhere.add(r.value.ref) : use(r.value, []);
   const shownAtUse = (id: Id) => {
     const n = t.item(id);
-    if (n.kind === 'def' && n.op.kind === 'as') return true; // not a value of its own: always written where it is read
+    if (n.kind === 'def' && (n.op.kind === 'as' || n.op.kind === 'hold' || n.op.kind === 'ask')) return true; // not a value of its own: always written where it is read
     return n.kind === 'def' && !n.name && uses.get(id) === 1 && !elsewhere.has(id) && !inHeader.has(id);
   };
 
@@ -58,6 +58,7 @@ export function printIL(fn: Fn, options: PrintOptions = {}): string {
   const work = (op: Work, args: Val[]): js.Expr => {
     if (op.kind === 'const') return js.lit(op.value);
     if (op.kind === 'as') return js.id(`(${show(args[0])} as ${op.case})`);
+    if (op.kind === 'hold' || op.kind === 'ask') return js.id(`${op.kind}(${show(args[0])})`);
     if (op.kind === 'choose') return js.id(`choose(${show(args[0])}, ${casesOf(op.how).map((name, i) => `${name}: ${show(args[i + 1])}`).join(', ')})`);
     return js.op(op, args.map(expr));
   };

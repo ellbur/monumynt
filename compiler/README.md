@@ -371,7 +371,31 @@ Each fee is looked up once. The second loop asks the saved record which case it 
 - **One record per step.** Values every step works out go in the same record, in every case, so the first loop still pushes one thing.
 - **The price.** A first loop that fills a saved list has to run, so a total that could otherwise wait in a `once` cell until a step asks for it is now worked out even when no step turns out to need it (every parcel a pickup, say). Where that can cost real work, the compiler says so in `compileDetails(program).eager`.
 
-**What is not handled yet.** A value is still worked out a second time in three shapes: the first loop works it out in one case and the second loop needs it in every case (or in more cases than the first had it in); it is needed in two cases of three; or it sits outside an inner loop and is used only in a case inside that loop. The answer is right; the work is done twice. The compiler knows and says so: `compileDetails(program).twice` lists the nodes. It was 3 in 20,000 random programs with splits, and one in ten of 20,000 programs built to have a split inside a flow that needs its own result.
+**Where no record can carry it: the value is held, not worked out.** Say the first loop needs an order's fee only for rush orders, and the second loop needs every order's fee. No case's record can carry that: the fee is wanted in cases where the first loop never worked it out. So the step saves the fee *without working it out*, as a `once` cell, and both loops ask the same cell:
+
+```js
+function outside(orders) {
+  let total = 0;
+  const fees = [];
+  for (const order of orders) {
+    const fee = once(() => fetchFee(order.id));
+    const cost = order.rush ? order.price + fee() : order.price;
+    total += cost;
+    fees.push(fee);
+  }
+  const result = [];
+  for (const fee of fees) {
+    result.push(fee() / total);
+  }
+  return result;
+}
+```
+
+Whichever loop asks first works the fee out, the other gets the same value, and a fee nobody asks for is never fetched. This is what a lazy language such as Haskell does with every value; here it is the fallback, used only where the tidier forms cannot be exact. The same is done for a value needed in two cases of three, and for a value that sits outside an inner loop and is needed only in a case inside it (the cell is saved with the outer step).
+
+In the intermediate language this is two small pieces: `hold(fee)` is the fee, not worked out yet, and `ask(held)` is its value, worked out the first time anyone asks. One rule goes with it: when a held value is asked for, everything it reads is worked out too, in the first loop's step. So if the second loop needs one of those for itself, that one is held as well.
+
+**What is not handled yet.** A *list* is still worked out a second time in one shape: an inner loop whose list both loops need, where no step of the first loop is sure to make it. Lists are not held yet. The answer is right; the work is done twice. The compiler knows and says so: `compileDetails(program).twice` lists the nodes. It was none in 20,000 random programs with splits, and 34 in 20,000 programs built to have a split inside a flow that needs its own result.
 
 Not built: early loop termination (a case wire stopping a flow), filtering, and a "may be missing" kind of split. Those wait for a look at how cases and the option flow meet.
 

@@ -40,6 +40,12 @@
 //     has no tag, so its record holds the tested value: { rush, fee } or
 //     { rush }. Loops and splits inside a case save their list or record
 //     inside that case's record.
+//   - A costly value both passes may need, that no step and no case of the
+//     first pass is sure to work out, is saved held: `hold(fee)`, the value
+//     not worked out yet. The second pass reads `ask(held)`. Whichever pass
+//     asks first works it out, in the first pass's step, and the other gets
+//     the same value. What a held value reads is held too, if the second
+//     pass needs it for itself.
 //
 // The result means the same, and in it no loop needs its own result, so
 // when compile.ts writes the code every loop is one `for`. (compile.ts finds
@@ -48,7 +54,7 @@
 // way take the same steps in the same order. Here that is true by
 // construction and nothing checks it.
 
-import { needs, sameVal, type Flat, type Id, type Item, type ItemOf, type Path, type Table, type Val, type Work } from './il.js';
+import { isCostly, needs, sameVal, type Flat, type Id, type Item, type ItemOf, type Path, type Table, type Val, type Work } from './il.js';
 import { casesOf, type SplitKind } from './ops.js';
 
 type Fill = ItemOf<'fill'>;
@@ -360,7 +366,31 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
     }
     return id;
   };
-  const plan = (recorded: Set<Id>, real: boolean) => {
+  /**
+   * A costly value both passes may need, that no step and no case of the
+   * first pass is sure to work out: it is held, not worked out, and the
+   * held value saved with its step. Whichever pass asks first works it out,
+   * and the other gets the same value.
+   *
+   * `under`: everything a held value reads. Asking for what was held works
+   * those out too, in the first pass's step, whenever the asking happens.
+   * So if the second pass needs one of them for itself, that one has to be
+   * held as well, or it would be worked out once there and once here.
+   */
+  const holder = (id: Id, under: Set<Id>): Owner | undefined => {
+    const n = t.item(id);
+    if (n.kind !== 'def' || !isCostly(n) || n.in.length <= d || !(mayRepeat(id) || under.has(id))) return undefined;
+    const h = n.in[n.in.length - 1], runs = when(h);
+    return runs === undefined || runs === 'mixed' || !loopKeeps(h) ? undefined : { kind: 'loop', h };
+  };
+  const holds = new Map<Id, Id>();
+  const holdOf = (id: Id, real: boolean): Id => {
+    if (!real) return `hold of ${id}`;
+    if (!holds.has(id)) holds.set(id, add({ kind: 'def', id: newId('hold'), op: { kind: 'hold' }, args: [{ ref: id }], in: (t.item(id) as ItemOf<'def'>).in }).id);
+    return holds.get(id)!;
+  };
+  const plan = (recorded: Set<Id>, under: Set<Id>, real: boolean) => {
+    const held = new Set<Id>();
     const savedAt = new Map<Id, Id[]>();
     const caseSaved = new Map<Id, Map<string, Id[]>>();
     const lateLoops = new Set<Id>([split.loop]);
@@ -397,9 +427,15 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
       seen.add(v.ref);
       const o = owner(v.ref);
       if (o) return put(o, v.ref);
+      const kept = holder(v.ref, under);
+      if (kept) {
+        held.add(v.ref);
+        return put(kept, holdOf(v.ref, real));
+      }
       // worked out by the first pass, but not so that it can be kept: the second pass works it out for itself
-      if (mayRepeat(v.ref)) repeated.add(made.aliasOf.get(v.ref) ?? v.ref);
       const n = t.item(v.ref);
+      // (reported under the name of what it stands for; reading a saved value again is not work done twice)
+      if ((mayRepeat(v.ref) || under.has(v.ref)) && (n.kind === 'fill' || (n.kind === 'def' && isCostly(n)))) repeated.add(made.aliasOf.get(v.ref) ?? v.ref);
       if (n.kind === 'def') {
         const told = n.op.kind === 'choose' && recorded.has(n.op.split);
         if (told) record((n.op as Extract<Work, { kind: 'choose' }>).split);
@@ -442,15 +478,28 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
       // the inner list is one more value of the outer step, or of the case the loop is in
       if (u.in.length > d) put(ownerFor(when(h) as When, u.in)!, list);
     }
-    return { caseSaved, repeated, shapes, savedIn, caseOf };
+    return { caseSaved, repeated, shapes, savedIn, caseOf, held };
   };
-  let recorded = new Set<Id>();
+  let recorded = new Set<Id>(), under = new Set<Id>();
   for (;;) {
-    const found = plan(recorded, false).caseSaved;
-    if ([...found.keys()].every((s) => recorded.has(s))) break;
-    recorded = new Set([...recorded, ...found.keys()]);
+    const found = plan(recorded, under, false);
+    const below = new Set<Id>();
+    const reach = (v: Val) => {
+      if ('lit' in v || !inside(v) || below.has(v.ref)) return;
+      below.add(v.ref);
+      const n = t.item(v.ref);
+      if (n.kind === 'def') n.args.forEach(reach);
+      else if (n.kind === 'fill') {
+        reach(n.value);
+        for (const h of walked(n, false)) reach(t.loop(h).over);
+      }
+    };
+    for (const id of found.held) (t.item(id) as ItemOf<'def'>).args.forEach(reach);
+    if ([...found.caseSaved.keys()].every((s) => recorded.has(s)) && [...below].every((id) => under.has(id))) break;
+    recorded = new Set([...recorded, ...found.caseSaved.keys()]);
+    under = new Set([...under, ...below]);
   }
-  const { caseSaved, repeated, shapes, savedIn, caseOf } = plan(recorded, true);
+  const { caseSaved, repeated, shapes, savedIn, caseOf } = plan(recorded, under, true);
   for (const id of repeated) made.repeated.add(id);
 
   //    Finish the saved records: `choose(shape, ring: { kind: 'ring', length }, dot: { kind: 'dot' })`.
@@ -517,7 +566,7 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
   };
   /** The second pass's version of a split's saved record, and of what says which case it is. */
   const lateRecord = (s: Id): Val => late({ ref: records.get(s)! });
-  const lateTests = new Map<Id, Val>();
+  const lateTests = new Map<string, Val>();
   const lateTest = (s: Id): Val => {
     const k = kept.get(s) as Kept;
     if (k.how.kind === 'tagged') return lateRecord(s);
@@ -525,15 +574,20 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
     if ('lit' in k.test || !inside(k.test)) return k.test;
     const where = caseOf.get(k.test.ref);
     if (savedIn.has(k.test.ref) || (where && where.split !== s)) return late(k.test);
-    if (!lateTests.has(s)) {
+    // (two splits of one value each have a record with a copy of it: one read serves both)
+    const of = `${k.test.ref} ${k.home!.join(' ')}`;
+    if (!lateTests.has(of)) {
       const read = add({ kind: 'def', id: newId('op'), op: { kind: 'field', name: tagKey(k) }, args: [lateRecord(s)], in: latePath(k.home!) });
-      if ('ref' in k.test) made.aliasOf.set(read.id, k.test.ref); // the same value, under the same name
-      lateTests.set(s, { ref: read.id });
+      made.aliasOf.set(read.id, k.test.ref); // the same value, under the same name
+      lateTests.set(of, { ref: read.id });
     }
-    return lateTests.get(s)!;
+    return lateTests.get(of)!;
   };
   const lateAs = new Map<string, Val>();
   const build = (id: Id): Val => {
+    // held by the first pass: ask what it held
+    const held = holds.get(id);
+    if (held !== undefined) return { ref: add({ kind: 'def', id: newId('ask'), op: { kind: 'ask' }, args: [late({ ref: held })], in: latePath((t.item(id) as ItemOf<'def'>).in) }).id };
     const where = caseOf.get(id);
     if (where !== undefined) {
       // saved with a case: read from the record, as that case

@@ -400,9 +400,9 @@ function filledShares(shapes) {
   assert.deepEqual(compileDetails(program).twice, []);
 });
 
-test('not handled yet: a value the first loop works out in one case, and the second loop needs in every case, is worked out again', () => {
-  // The first loop fetches the fee for rush orders only. The second needs every order's fee, so the saved
-  // ones would not be enough: it fetches them all itself, and the compiler says so.
+test('a value the first loop needs in one case and the second in every case is held, and worked out once by whichever asks first', () => {
+  // The first loop needs the fee for rush orders only; the second needs every order's. No case's record can carry
+  // it, so the step saves the fee without working it out: a cell. Both loops ask the same cell.
   const b = new Builder('outside');
   const order = b.uncollect(b.input('orders'));
   const rush = b.yesNo(b.field(order.el, 'rush'));
@@ -410,11 +410,132 @@ test('not handled yet: a value the first loop works out in one case, and the sec
   const cost = b.merge([[rush.yes, b.binary('+', b.field(order.el, 'price'), fee)], [rush.no, b.field(order.el, 'price')]], { name: 'cost' });
   const total = b.sum(b.collect(order.flow, cost, { name: 'costs' }), { name: 'total' });
   const program = b.finish({ result: b.collect(order.flow, b.binary('/', fee, total)) });
-  const inputs: Record<string, any> = { orders: [{ rush: true, id: 1, price: 3 }, { rush: false, id: 2, price: 4 }] };
-  const ran = counted();
-  assert.deepEqual(run(program, inputs, ran.externs), interpret(program, inputs, counted().externs).result);
-  assert.deepEqual(ran.calls, ['fetchFee', 'fetchFee', 'fetchFee']); // two would be right
-  assert.deepEqual(compileDetails(program).twice, [fee.node]);
+  expect(
+    program,
+    `
+function outside(orders) {
+  let total = 0;
+  const fees = [];
+  for (const order of orders) {
+    const fee = once(() => fetchFee(order.id));
+    const cost = order.rush ? order.price + fee() : order.price;
+    total += cost;
+    fees.push(fee);
+  }
+  const result = [];
+  for (const fee of fees) {
+    result.push(fee() / total);
+  }
+  return result;
+}
+`,
+    [
+      [{ orders: [{ rush: true, id: 1, price: 3 }, { rush: false, id: 2, price: 4 }] }, ['fetchFee', 'fetchFee']],
+      [{ orders: [] }, []],
+    ],
+  );
+  assert.deepEqual(compileDetails(program).twice, []);
+  assert.match(lower(program).text, /yield fees: hold\(fee\)\n {2}result <- loop fee in fees:\n {6}yield result: ask\(fee\) \/ total/);
+});
+
+test('a value needed in two cases of three is held too', () => {
+  const b = new Builder('twoOfThree');
+  const parcel = b.uncollect(b.input('parcels'));
+  const kind = b.tagged(parcel.el, 'kind', ['courier', 'post', 'pickup']);
+  const fee = b.call('fetchFee', [b.field(parcel.el, 'id')], { name: 'fee' });
+  const cost = b.merge([[kind.courier.case, fee], [kind.post.case, b.binary('+', fee, 1)], [kind.pickup.case, 0]], { name: 'cost' });
+  const total = b.sum(b.collect(parcel.flow, cost, { name: 'costs' }), { name: 'total' });
+  const share = b.merge([[kind.courier.case, b.binary('/', fee, total)], [kind.post.case, b.binary('/', b.binary('+', fee, 1), total)], [kind.pickup.case, 0]]);
+  const program = b.finish({ result: b.collect(parcel.flow, share) });
+  expect(
+    program,
+    `
+function twoOfThree(parcels) {
+  let total = 0;
+  const savedParcels = [];
+  for (const parcel of parcels) {
+    const fee = once(() => fetchFee(parcel.id));
+    let cost;
+    if (parcel.kind === 'courier') {
+      cost = fee();
+    } else if (parcel.kind === 'post') {
+      cost = fee() + 1;
+    } else if (parcel.kind === 'pickup') {
+      cost = 0;
+    } else {
+      throw new Error(\`unknown kind: \${parcel.kind}\`);
+    }
+    total += cost;
+    savedParcels.push({ parcel, fee });
+  }
+  const result = [];
+  for (const { parcel, fee } of savedParcels) {
+    let t1;
+    if (parcel.kind === 'courier') {
+      t1 = fee() / total;
+    } else if (parcel.kind === 'post') {
+      t1 = (fee() + 1) / total;
+    } else if (parcel.kind === 'pickup') {
+      t1 = 0;
+    } else {
+      throw new Error(\`unknown kind: \${parcel.kind}\`);
+    }
+    result.push(t1);
+  }
+  return result;
+}
+`,
+    [
+      [{ parcels: [{ kind: 'courier', id: 1 }, { kind: 'pickup' }, { kind: 'post', id: 2 }] }, ['fetchFee', 'fetchFee']],
+      [{ parcels: [{ kind: 'pickup' }] }, []],
+    ],
+  );
+  assert.deepEqual(compileDetails(program).twice, []);
+});
+
+test('a value outside an inner loop, needed only in a case inside it, is held with the outer step', () => {
+  const b = new Builder('taxShares');
+  const order = b.uncollect(b.input('orders'));
+  const item = b.uncollect(b.field(order.el, 'items'), { name: 'item' });
+  const rate = b.call('loadRate', [b.field(order.el, 'region')], { name: 'rate' });
+  const taxed = b.yesNo(b.field(item.el, 'taxed'));
+  const cost = b.merge([[taxed.yes, b.binary('*', b.field(item.el, 'price'), rate)], [taxed.no, b.field(item.el, 'price')]], { name: 'cost' });
+  const total = b.sum(b.collect(b.join(order.flow, item.flow), cost, { name: 'all' }), { name: 'total' });
+  const share = b.merge([[taxed.yes, b.binary('/', rate, total)], [taxed.no, 0]]);
+  const program = b.finish({ result: b.collect(order.flow, b.collect(item.flow, share, { name: 'shares' })) });
+  expect(
+    program,
+    `
+function taxShares(orders) {
+  let total = 0;
+  const savedOrders = [];
+  for (const order of orders) {
+    const rate = once(() => loadRate(order.region));
+    const taxeds = [];
+    for (const item of order.items) {
+      const taxed = item.taxed;
+      const cost = taxed ? item.price * rate() : item.price;
+      total += cost;
+      taxeds.push(taxed);
+    }
+    savedOrders.push({ rate, taxeds });
+  }
+  const result = [];
+  for (const { rate, taxeds } of savedOrders) {
+    const shares = [];
+    for (const taxed of taxeds) {
+      shares.push(taxed ? rate() / total : 0);
+    }
+    result.push(shares);
+  }
+  return result;
+}
+`,
+    [
+      [{ orders: [{ region: 'n', items: [{ taxed: true, price: 2 }, { taxed: true, price: 1 }] }, { region: 's', items: [{ taxed: false, price: 3 }] }, { region: 'e', items: [] }] }, ['loadRate']],
+    ],
+  );
+  assert.deepEqual(compileDetails(program).twice, []);
 });
 
 test('a split inside a case', () => {

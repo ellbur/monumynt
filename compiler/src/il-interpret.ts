@@ -100,6 +100,11 @@ export function interpretIL(
         // only the argument for the case that came up is ever asked for
         const name = caseOf(op.how, value(args[0], frame));
         result = value(args[1 + casesOf(op.how).indexOf(name)], frame);
+      } else if (op.kind === 'hold') {
+        // not worked out: something that will work it out, in this step, when asked
+        result = () => value(args[0], frame);
+      } else if (op.kind === 'ask') {
+        result = (value(args[0], frame) as () => unknown)();
       } else {
         watch?.(v.ref, stepOf(frame));
         result = apply(op, args.map((a) => value(a, frame)), externs);

@@ -174,6 +174,26 @@ Nothing new was needed in the language for the idea, which is the good news: a v
 
 The record follows the shape of the program. A loop inside a case saves its list in that case's record; a split inside a case saves its record inside the outer one; values every step works out go into every case's record, so a step still saves one thing. What is still worked out twice is open question 7.
 
+**Held values** (2026-12-15: "for cases that can't completely be handled otherwise, do it the Haskell way and make everything lazy"). The first loop needs an order's fee only for rush orders; the second needs every order's. No record of a case can carry the fee, and saving it as it is would work it out on every step, wanted or not. So the step saves the fee without working it out:
+
+```
+outside(orders):
+  total (sum), fees <- loop order in orders:
+      fee = fetchFee(order.id)
+      cost = choose(order.rush, yes: order.price + fee, no: order.price)
+      yield total: cost
+      yield fees: hold(fee)
+  result <- loop fee in fees:
+      yield result: ask(fee) / total
+  return result
+```
+
+`hold(fee)` is the fee, not worked out yet. Holding needs nothing. `ask(held)` is its value: worked out the first time anything asks, in the step it was held in, and the same value for everyone after. The language needed this because its lists and records are not lazy: rule 3 says a list needs every value yielded to it. In Haskell every field of every record is a `hold` and every read an `ask`, and nothing is written; here it is written, and only where it is wanted.
+
+In JavaScript a held value is a `once` cell (`const fee = once(() => fetchFee(order.id))`), `hold(fee)` is the cell itself (`fees.push(fee)`), and `ask` is a call (`fee()`).
+
+One rule goes with it. Asking for a held value works out everything it reads, in the first loop's step, whenever the asking happens. If the second loop also needs one of those things for itself, and worked it out on its own, that would be the same value worked out twice. So what a held value reads is held too, if the second loop needs it. The random sweep found this within two thousand programs.
+
 ## What each side does
 
 ### The front end (knows about flows)
@@ -356,7 +376,7 @@ I have read the abstracts and summaries of these papers for this page, not the p
 
 ## How it was built
 
-In six steps, each held steady by the tests: they check the exact JavaScript and the exact number of times each node runs, so a step either leaves the output unchanged or is caught.
+In eight steps, each held steady by the tests: they check the exact JavaScript and the exact number of times each node runs, so a step either leaves the output unchanged or is caught.
 
 1. **The intermediate language, its front end, and its interpreter.** Checked against the interpreter that reads the diagram directly: same results, and the same steps asked of the same nodes, on every example and on thousands of random programs.
 2. **Step 1 of the back end** (the second loop) moved onto it.
@@ -367,6 +387,8 @@ In six steps, each held steady by the tests: they check the exact JavaScript and
 6. **Case splits** (2026-12-15). Built in two stages: first every `choose` as an expression, with a `once` cell wherever a case needed more than that, which is always right; then the `if` statement on top. The first stage passed a sweep of 20,000 random programs with splits before the second was begun, so the second could be judged against it: same answers, same counts, fewer cells (about a third fewer programs with a cell, when every arithmetic node is made costly).
 
 7. **Records for what one case worked out** (2026-12-15). See "The second loop and a split". Only `store.ts` changed in kind; the rest of the back end learned to skip the tag check on a record it made, and to report honestly when a saved record makes a first loop do work nothing needed. A third random sweep was added for it, of programs built to have a split inside a flow that needs its own result, because the general sweep reached that shape in fewer than one program in a thousand.
+
+8. **Held values** (2026-12-15). `hold` and `ask`, and the first use of them: a value both loops need that no record can carry. See "Held values". Of 20,000 programs built to have a split inside a flow that needs its own result, those with something worked out twice went from about one in ten to 34. (Part of the earlier figure was a false alarm, found on the way: reading a saved field again had been reported under the name of the costly value the field came from.)
 
 Two mistakes were caught by the random sweep during step 4, both in what the compiler *reports* rather than in the code it writes. A list and its running total, filled from one value, were each excusing the other ("that value is worked out anyway"). And "the same steps as that loop" was taken to be enough without checking that the other loop runs at all.
 
@@ -407,7 +429,7 @@ The six in the reports all come from one fact: saving a case's value makes the f
 5. **Which other kinds of fill?** See "What the rule does not reach yet". A general fold would cover sum, count, maximum and the rest, and is also what state from the previous step will need.
 6. **Does it leave room for what is coming?** A sketch, not a plan: an option flow is a loop that takes at most one step, so it could be the same `loop`, printed as an `if`. Two aligned flows are one loop over two lists in step. State from the previous step is a fill whose current value can be read inside the loop (a running total is the simplest one, read only at the end). Early termination is natural in a lazy language, since nothing past the stopping point is ever asked for; whether it prints as a clean `break` is the back end's problem. Each of these should be tried on paper before the language grows.
 
-7. **Saving a value that only exists in a case: what is left.** The plain shape is handled (see "The second loop and a split"). Three shapes still work a value out twice, and the compiler reports each (`compileDetails(program).twice`). The first loop has the value in one case and the second loop needs it in every case, or in more cases than the first had it in: the record could carry it for the cases that have it, and the second loop would have to work it out only for the rest. A value needed in two cases of three: a record per case would hold it twice over, or the cases need grouping. A value outside an inner loop, used only in a case inside that loop: the record that should hold it belongs to no step of the inner loop. None of these needs the option flow, as this note used to say; a record with a case in it was enough.
+7. **Saving a value that only exists in a case: what is left.** The plain shape is handled by a record per case (see "The second loop and a split"). Where no record can carry a value (the second loop needs it in more cases than the first had it in; it is needed in two cases of three; it sits outside an inner loop and is needed only in a case inside it), the value is held: see "Held values" below. What is left is the same for a whole *list*: an inner loop whose list both loops need, where no step of the first is sure to make it. A list cannot be held yet, so it is made twice, and reported (`compileDetails(program).twice`).
    There is also a price worth a decision. A first loop that fills a saved list always runs. Before, a total that no step turned out to need (every parcel a pickup) could wait in a `once` cell and never be worked out; now the first loop works out every fee regardless. It is reported as `eager` where it can cost real work. The saved list could itself wait in a cell, at the price of the cell.
 8. **Should a merge pull the code after it into the branches?** Today `let x; if (...) { x = a; } else { x = b; }` and then the use of `x`. A person often writes the use in each branch, or returns from each. That is a different program shape (the continuation copied into every case), and it matters most for early termination, which is deliberately not started.
 9. **A choice inside a case of its own split.** Nothing stops a diagram from merging a split's cases inside one of that split's own cases, and random programs do it often. The inner choice can only ever pick one way, but it is written out in full: `y ? n : f(y ? y : total())`. Worse, the value in the arm that can never be picked may be what makes a flow "need its own result", so a second loop and a saved record are made for a value nobody can ask for (the compiler reports the wasted work as `eager`). Replacing such a choice by the one value it can have, before anything else looks at the function, would fix both. Not done; a person is unlikely to draw it.

@@ -65,12 +65,32 @@ export type Val = { ref: Id } | { lit: Json };
  * `closed` on a `choose` says its first argument was made by the compiler
  * (a record a first loop saved for a second), so it is certainly in one of
  * the cases and nothing need check.
+ *
+ * Two more, for a value that is kept without being worked out. A list
+ * needs every value yielded to it, and a record every value in it (rule
+ * 3), so a value put in one as it is gets worked out there and then. Held,
+ * it does not:
+ *
+ *   hold     `hold(fee)`: the one argument, not worked out yet. Holding it
+ *            needs nothing. What is held can be put in a record or a list
+ *            and carried anywhere.
+ *   ask      `ask(held)`: the value that was held. It is worked out the
+ *            first time anything asks, in the step it was held in, and
+ *            that same value is what every later asking gets.
+ *
+ * Only the back end writes these: a first loop holds a value for a second
+ * loop when it cannot tell whether either of them will need it.
  */
 export type Work =
   | Op
   | { kind: 'const'; value: Json }
   | { kind: 'as'; split: Id; how: SplitKind; case: string; at?: string }
-  | { kind: 'choose'; split: Id; how: SplitKind; closed?: true };
+  | { kind: 'choose'; split: Id; how: SplitKind; closed?: true }
+  | { kind: 'hold' }
+  | { kind: 'ask' };
+
+/** Work that someone could tell was done: a call, other than a `Math.` one. Arithmetic, field reads and building lists or records are not. */
+export const isCostly = (n: { op: Work }) => n.op.kind === 'method' || (n.op.kind === 'call' && !n.op.fn.startsWith('Math.'));
 
 export interface Fn {
   name: string;
