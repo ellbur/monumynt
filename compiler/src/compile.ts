@@ -10,6 +10,10 @@
 //                  (or, for a sum, a `let` and a `+=`)
 //   a definition   is an expression: written where it is used if it is used
 //                  once, otherwise a `const`
+//   a choice       between the cases of a split is `test ? a : b`, or an
+//                  `if` statement with a block per case when a case needs
+//                  statements of its own (see "A split as an `if` statement").
+//                  The test is written here and nowhere earlier
 //
 // A definition goes in the block it is written in and nowhere deeper:
 // something worked out from the parameters alone stays outside every loop.
@@ -101,9 +105,10 @@ interface Unit {
  *   in:<loop>  exactly when that loop, in the same block, takes at least one step
  *   cell:<loop>  exactly when that loop, which waits in a `once` cell in the same block, runs
  *   pick:<choose>:<n>  exactly when that `choose`, in the same block, is needed and picks its n-th case
+ *   arm:<split>:<n>    exactly when that split, written as an `if` statement in the same block, takes its n-th branch
  *   lazy       under some other condition, known only where the value is used
  */
-type Need = 'always' | 'lazy' | `in:${string}` | `cell:${string}` | `pick:${string}`;
+type Need = 'always' | 'lazy' | `in:${string}` | `cell:${string}` | `pick:${string}` | `arm:${string}`;
 
 /** The helper a `once` cell uses. Emitted before the function when the function has such a cell. */
 const onceHelper = (name: string) => `function ${name}(compute) {
@@ -156,6 +161,13 @@ class Compiler {
   private waits = new Map<Id, boolean>();
   private bounds = new Map<Id, Set<string>>();
   private folds = new Map<Id, boolean>();
+  private shelters = new Map<Id, boolean>();
+  private allPlaces = new Map<Id, Set<Need>>();
+  /** The `choose`s of one split in one block, by the first of them: the split as it stands in that block. */
+  private groups = new Map<Id, Def[]>();
+  private groupOf = new Map<Id, Id>();
+  /** The splits written as an `if` statement: see `branches`. */
+  private stmts = new Set<Id>();
   /** Loops whose `for` sits in an `if (list.length > 0)` block. */
   private guarded = new Set<Id>();
   /** The `once` cell a loop waits in, for a loop with more than one list to hand back: the cell's name. */
@@ -300,7 +312,11 @@ class Compiler {
       // what a value written out at each use reads must have a name wherever those uses are
       // (so must what a case's value stands for: `shape as circle` is written as `shape`, wherever it is used)
       if (u.kind === 'def' && (this.inPlace(u.item.id) || isAs(u.item))) u.uses.forEach(pin);
-      else if (u.kind !== 'target') u.uses.forEach(count);
+      else if (u.kind === 'def' && this.branched(u.item.id)) {
+        // an `if` tests its value once, however many values it settles
+        u.uses.slice(1).forEach(count);
+        if (this.groupOf.get(u.item.id) === u.item.id) count(u.uses[0]);
+      } else if (u.kind !== 'target') u.uses.forEach(count);
       // a choice between more than two cases tests its value more than once
       if (choices(u.item) > 2) pin(u.uses[0]);
       u.usesInside.forEach(pin);
@@ -310,7 +326,9 @@ class Compiler {
     // A loop in an `if` block needs its list by name, for the test.
     for (const l of new Set(loops.values())) if (this.guarded.has(l.loop)) pin(l.source);
     const inline = (u: Unit) =>
-      u.kind === 'def' && (isAs(u.item) || this.folded(u.item.id) || (!u.item.name && !pinned.has(u.key) && usedHere.get(u.key) === 1 && !this.isLazy(u.item.id)));
+      u.kind === 'def' &&
+      !this.branched(u.item.id) &&
+      (isAs(u.item) || this.folded(u.item.id) || (!u.item.name && !pinned.has(u.key) && usedHere.get(u.key) === 1 && !this.isLazy(u.item.id)));
 
     const value = (v: Val): js.Expr => {
       if ('lit' in v) return js.lit(v.lit);
@@ -333,10 +351,12 @@ class Compiler {
     const forOver = new Map<Id, For>([...loops.values()].map((l) => [l.loop, l]));
     /** The block a unit belongs in, if not simply this body. */
     const home = (u: Unit) => (u.kind === 'def' ? this.homeOf(u.item.id) : u.kind === 'target' ? this.loopBlock(u.loop!) : undefined);
-    /** A block is written as a whole, with the loop it belongs to. */
-    const whole = (block: string): void => emitFor(forOver.get(block.slice(block.indexOf(':') + 1))!);
+    /** A block is written as a whole, with the loop or the split it belongs to. */
+    const whole = (block: string): void =>
+      block.startsWith('arm:') ? emitSplit(block.slice(4, block.lastIndexOf(':'))) : emitFor(forOver.get(block.slice(block.indexOf(':') + 1))!);
     const emit = (u: Unit) => {
       if (u.kind === 'target') return emitFor(forOf(u));
+      if (u.kind === 'def' && this.branched(u.item.id)) return emitSplit(this.groupOf.get(u.item.id)!);
       if (done.has(u.key)) return;
       const h = home(u);
       if (h !== undefined && !open.has(h)) {
@@ -356,6 +376,55 @@ class Compiler {
         // a `once` cell: the value is worked out the first time something asks for it
         into.push({ t: 'const', name: this.nameOf(u.item), init: this.isLazy(u.item.id) ? { t: 'call', callee: js.id(this.once()), args: [{ t: 'arrow', body: init }] } : init });
       }
+    };
+    /**
+     * A split written as a statement: one `if` with a branch per case, which
+     * settles every value merged from it.
+     *
+     *   let cost;
+     *   if (order.express) {
+     *     const rate = fetchRate(order.region);
+     *     cost = order.weight * rate + rate;
+     *   } else {
+     *     cost = 5;
+     *   }
+     */
+    const emitSplit = (g: Id): void => {
+      if (done.has(`split:${g}`)) return;
+      const h = this.homeOf(g);
+      if (h !== undefined && !open.has(h)) {
+        whole(h); // this is part of that block
+        if (!done.has(`split:${g}`)) throw new Error(`compile: ${g} was left out of its block`);
+        return;
+      }
+      done.add(`split:${g}`);
+      const members = this.groups.get(g)!.flatMap((m) => units.get(`def:${m.id}`) ?? []);
+      for (const m of members) done.add(m.key);
+      const into = h === undefined ? out : open.get(h)!;
+      const lead = t.item(g) as Def;
+      if (lead.op.kind !== 'choose') throw new Error(`compile: ${g} is not a choice`);
+      const how = lead.op.how, names = casesOf(how);
+      const tested = producer(lead.args[0]);
+      if (tested) emit(tested);
+      const arms = names.map((_, n) => {
+        const body: js.Stmt[] = [];
+        open.set(`arm:${g}:${n}`, body);
+        return body;
+      });
+      names.forEach((_, n) => {
+        for (const m of members) {
+          const arg = (m.item as Def).args[n + 1];
+          const made = producer(arg);
+          if (made) emit(made);
+          arms[n].push({ t: 'assign', name: this.nameOf(m.item), value: value(arg) });
+        }
+      });
+      names.forEach((_, n) => open.delete(`arm:${g}:${n}`));
+      for (const m of members) into.push({ t: 'let', name: this.nameOf(m.item) });
+      // the last case needs no test: `if (a) { } else if (b) { } else { }`
+      let rest = arms[names.length - 1];
+      for (let n = names.length - 2; n >= 0; n--) rest = [{ t: 'if', test: caseTest(how, value(lead.args[0]), names[n]), body: arms[n], otherwise: rest }];
+      into.push(...rest);
     };
     const emitFor = (l: For): void => {
       if (done.has(l.key)) return;
@@ -482,6 +551,7 @@ class Compiler {
       if (n.kind === 'fill') for (const h of n.site.slice(n.outside)) this.filling.set(h, [...(this.filling.get(h) ?? []), n]);
     }
     this.planned = true;
+    this.branches();
     /** Loops that walk what a first loop saved, by what they walk. */
     const walked = new Map<Id, ItemOf<'loop'>[]>();
     for (const n of this.fn.items) {
@@ -602,8 +672,6 @@ class Compiler {
       else found.add(path.length === depth + 1 && need() === 'always' ? `in:${path[depth]}` : 'lazy');
     };
     if (this.fn.results.some((r) => 'ref' in r.value && r.value.ref === id)) found.add('always');
-    /** The cases of each `choose` in this block that the value is the argument for. */
-    const picked = new Map<Id, Set<number>>();
     for (const m of this.users.get(id) ?? []) {
       if (m.kind === 'def' && m.op.kind === 'choose') {
         // The value that says which case: needed whenever the choice is. A case's own value: only when that case comes up.
@@ -611,7 +679,9 @@ class Compiler {
         m.args.forEach((arg, i) => {
           if (i === 0 || !sameVal(arg, { ref: id })) return;
           if (m.in.length !== depth) return void found.add('lazy');
-          picked.set(m.id, (picked.get(m.id) ?? new Set()).add(i - 1));
+          // counted per `if` statement where the split is written as one, else per choice
+          const g = this.groupOf.get(m.id)!;
+          found.add(this.stmts.has(g) ? `arm:${g}:${i - 1}` : `pick:${m.id}:${i - 1}`);
         });
       } else if (m.kind === 'def') from(m.in, () => this.reasons(m.id, strictly), () => this.needOf(m.id, strictly));
       else if (m.kind === 'fill') {
@@ -619,10 +689,51 @@ class Compiler {
         from(m.site, () => ['always'], () => 'always');
       } else if (m.kind === 'loop') from(m.in, () => [this.runs(m.id)], () => this.runs(m.id));
     }
-    for (const [choose, cases] of picked) {
-      // needed in every case: needed whenever the choice is
-      if (cases.size === choices(this.t.item(choose))) for (const one of this.reasons(choose, strictly)) found.add(one);
-      else for (const n of cases) found.add(`pick:${choose}:${n}`);
+    // Needed in every case of a choice, one way or another: needed whenever the choice is.
+    for (;;) {
+      const cases = new Map<string, Need[]>();
+      for (const one of found) if (one.startsWith('pick:') || one.startsWith('arm:')) cases.set(one.slice(0, one.lastIndexOf(':')), [...(cases.get(one.slice(0, one.lastIndexOf(':'))) ?? []), one]);
+      const whole = [...cases].find(([choice, seen]) => seen.length === choices(this.t.item(choice.slice(choice.indexOf(':') + 1))));
+      if (!whole) break;
+      for (const one of whole[1]) found.delete(one);
+      for (const one of this.splitReasons(whole[0].slice(whole[0].indexOf(':') + 1), strictly)) found.add(one);
+    }
+    return found;
+  }
+
+  /** The reasons a choice is needed: for a split written as an `if`, the reasons any of its values is. */
+  private splitReasons(choose: Id, strictly = false): Set<Need> {
+    if (!this.stmts.has(choose)) return this.reasons(choose, strictly);
+    return new Set(this.groups.get(choose)!.flatMap((m) => [...this.reasons(m.id, strictly)]));
+  }
+
+  /**
+   * Where a value is used, for deciding where it may be written: like
+   * `reasons`, except that a use somewhere inside a loop names that loop
+   * (`in:<loop>`) even when the loop may not reach it on every step.
+   */
+  private places(id: Id): Set<Need> {
+    const had = this.allPlaces.get(id);
+    if (had) return had;
+    const found = new Set<Need>();
+    this.allPlaces.set(id, found);
+    const depth = this.t.depth({ ref: id });
+    if (this.fn.results.some((r) => 'ref' in r.value && r.value.ref === id)) found.add('always');
+    for (const m of this.users.get(id) ?? []) {
+      const path = m.kind === 'fill' ? m.site : m.kind === 'param' ? [] : m.in;
+      if (path.length > depth) found.add(`in:${path[depth]}`);
+      else if (m.kind === 'fill') found.add('always');
+      else if (m.kind === 'loop') found.add(this.runs(m.id));
+      else if (m.kind === 'def') {
+        const g = this.groupOf.get(m.id);
+        if (g !== undefined && this.stmts.has(g)) {
+          m.args.forEach((arg, i) => {
+            if (!sameVal(arg, { ref: id })) return;
+            if (i === 0) for (const one of this.splitReasons(g)) found.add(one);
+            else found.add(`arm:${g}:${i - 1}`);
+          });
+        } else for (const one of this.places(m.id)) found.add(one);
+      }
     }
     return found;
   }
@@ -678,7 +789,9 @@ class Compiler {
         ? this.where(one.slice(5))
         : one.startsWith('pick:')
           ? this.around(this.reasons(one.slice(5, one.lastIndexOf(':')))) // a case is only picked where its choice is made
-          : undefined;
+          : one.startsWith('arm:')
+            ? this.around(this.splitReasons(one.slice(4, one.lastIndexOf(':'))))
+            : undefined;
     return next === 'always' || next === 'lazy' ? undefined : next;
   }
 
@@ -770,7 +883,9 @@ class Compiler {
         if (m.kind === 'fill') return this.celled(m.site[m.outside]); // reading it runs the loop
         return m.kind === 'def' && (this.t.depth(v) === n.in.length ? this.mustWait(v.ref) : this.isLazy(v.ref));
       };
-      waits = costly || n.args.some(waiting);
+      // An `if` statement is as costly as what its blocks hold.
+      const g = this.branched(id) ? this.groupOf.get(id)! : undefined;
+      waits = costly || n.args.some(waiting) || (g !== undefined && this.heavy(g));
     }
     this.waits.set(id, waits);
     return waits;
@@ -839,11 +954,130 @@ class Compiler {
     return is;
   }
 
+  /**
+   * Whether a value that only exists in one case is safe as a plain `const`
+   * after all: every use of it is inside the branch for its case of an `if`
+   * statement, so it can be written in that branch. (It is cheap: it was
+   * only kept from running early because of its case.) A branch of some
+   * other split's `if` is no shelter: `piece.r.n` under `if (piece.kind ===
+   * 'c')` still runs when the side is not `r`.
+   */
+  private sheltered(id: Id): boolean {
+    let is = this.shelters.get(id);
+    if (is === undefined) {
+      const branches = new Set<string>();
+      for (const one of this.chain(this.around(this.places(id)))) {
+        if (!one.startsWith('arm:')) continue;
+        const cut = one.lastIndexOf(':');
+        const op = this.groups.get(one.slice(4, cut))![0].op;
+        if (op.kind === 'choose') branches.add(`${op.split}:${casesOf(op.how)[Number(one.slice(cut + 1))]}`);
+      }
+      const bound = this.cases(id);
+      is = !this.mustWait(id) && bound.size > 0 && [...bound].every((one) => branches.has(one));
+      this.shelters.set(id, is);
+    }
+    return is;
+  }
+
   /** Whether a definition is written as a `once` cell. */
   private isLazy(id: Id): boolean {
     if (!this.planned || !isOp(this.t.item(id)) || isAs(this.t.item(id))) return false;
     const need = this.need(id);
-    return this.hides(id) && (need === 'lazy' || (need.startsWith('pick:') && !this.folded(id)));
+    if (!this.hides(id) || !this.untestable(need)) return false;
+    return !(need.startsWith('pick:') && this.folded(id)) && !this.sheltered(id);
+  }
+
+  // -- A split as an `if` statement ---------------------------------------------
+  //
+  // A `choose` on its own is an expression: `test ? a : b`. That is the
+  // whole story when each case's value is an expression too. It stops being
+  // enough when a case needs statements of its own: a costly value used
+  // twice in the case, or a loop. As expressions those would each have to
+  // wait in a `once` cell. Written as a statement, the case is a block and
+  // they are ordinary statements in it:
+  //
+  //   let cost;
+  //   if (order.express) {
+  //     const rate = fetchRate(order.region);
+  //     cost = order.weight * rate + rate;
+  //   } else {
+  //     cost = 5;
+  //   }
+  //
+  // One `if` serves every value merged from the same split, as one `for`
+  // serves every list of a loop. So it is only used when all those values
+  // are needed together (otherwise one of them would be worked out for
+  // nothing), and when none of them needs another.
+
+  /** Whether the blocks of a split's `if` statement hold costly work: a loop, or a definition that has to wait. */
+  private heavy(g: Id): boolean {
+    const inside = (need: Need) => need.startsWith(`arm:${g}:`);
+    return this.fn.items.some((x) => {
+      if (!this.live.has(x.id) || this.groupOf.get(x.id) === g) return false;
+      return x.kind === 'loop' ? inside(this.loopNeed(x.id)) : isOp(x) && inside(this.need(x.id)) && this.mustWait(x.id);
+    });
+  }
+
+  /** Whether a definition is a `choose` settled by an `if` statement. */
+  private branched(id: Id): boolean {
+    const g = this.groupOf.get(id);
+    return this.planned && g !== undefined && this.stmts.has(g);
+  }
+
+  /** Decides which splits are written as `if` statements. Each one decided changes when other things are needed, so they are taken one at a time. */
+  private branches() {
+    for (const n of this.fn.items) {
+      if (!this.live.has(n.id) || n.kind !== 'def' || n.op.kind !== 'choose') continue;
+      const key = `${n.op.split} ${n.in.join(' ')}`;
+      const lead = [...this.groups.keys()].find((g) => this.groupKey(g) === key) ?? n.id;
+      this.groups.set(lead, [...(this.groups.get(lead) ?? []), n]);
+      this.groupOf.set(n.id, lead);
+    }
+    for (;;) {
+      const next = [...this.groups.keys()].find((g) => !this.stmts.has(g) && this.wantsStatement(g));
+      if (next === undefined) break;
+      this.stmts.add(next);
+      for (const cache of [this.needs, this.strictNeeds, this.allReasons, this.strictReasons, this.looseFills, this.loopNeeds, this.waits, this.folds, this.shelters, this.allPlaces]) cache.clear();
+    }
+  }
+
+  private groupKey(g: Id): string {
+    const n = this.t.item(g) as Def;
+    return n.op.kind === 'choose' ? `${n.op.split} ${n.in.join(' ')}` : '';
+  }
+
+  private wantsStatement(g: Id): boolean {
+    const members = this.groups.get(g)!;
+    // Possible: its values are all needed together, at a time an `if` here can be reached...
+    const need = this.need(members[0].id);
+    if (this.untestable(need) || members.some((m) => this.need(m.id) !== need)) return false;
+    // ...and none needs another, which one statement could not give it. "Needs" as statements do:
+    // a list brings with it everything else its `for` fills, and a value settled by another `if`
+    // everything that `if` settles.
+    const ids = new Set(members.map((m) => m.id));
+    const seen = new Set<Id>();
+    const reaches = (id: Id): boolean => {
+      if (ids.has(id)) return true;
+      if (seen.has(id)) return false;
+      seen.add(id);
+      const n = this.t.item(id);
+      const together =
+        n.kind === 'fill'
+          ? n.site.slice(n.outside).flatMap((h) => this.filling.get(h) ?? [])
+          : this.branched(id)
+            ? this.groups.get(this.groupOf.get(id)!)!
+            : [];
+      return [...needs(n), ...together.map((x) => x.id)].some(reaches);
+    };
+    if (members.length > 1 && members.some((m) => needs(m).some(reaches))) return false;
+    // Worth it: several values to settle, more than two cases, or a case that needs statements of its own.
+    if (members.length > 1 || choices(members[0]) > 2) return true;
+    const picks = (need: Need) => need.startsWith('pick:') && ids.has(need.slice(5, need.lastIndexOf(':')));
+    return this.fn.items.some((n) => {
+      if (!this.live.has(n.id)) return false;
+      if (n.kind === 'loop') return picks(this.loopNeed(n.id));
+      return isOp(n) && !isAs(n) && picks(this.need(n.id)) && this.hides(n.id) && !this.folded(n.id);
+    });
   }
 
   /**
@@ -866,7 +1100,7 @@ class Compiler {
    * its own goes where that loop goes.
    */
   private blockFor(need: Need | undefined): string | undefined {
-    if (!need || need.startsWith('cell:')) return need;
+    if (!need || need.startsWith('cell:') || need.startsWith('arm:')) return need;
     if (need.startsWith('pick:')) return this.blockFor(this.above(need)); // no block of its own: where its choice is
     if (!need.startsWith('in:')) return undefined;
     return this.guarded.has(need.slice(3)) ? `if:${need.slice(3)}` : this.blockFor(this.above(need));
@@ -874,7 +1108,9 @@ class Compiler {
 
   /** The block a definition is written in. */
   private homeOf(id: Id): string | undefined {
-    return this.planned ? this.blockFor(this.around(this.reasons(id))) : undefined;
+    if (!this.planned) return undefined;
+    if (this.branched(id)) return this.blockFor(this.around(this.splitReasons(this.groupOf.get(id)!)));
+    return this.blockFor(this.around(isOp(this.t.item(id)) && this.bound(id) && this.sheltered(id) ? this.places(id) : this.reasons(id)));
   }
 
   /** The block a whole loop is written in, when its lists are only needed by another loop. */

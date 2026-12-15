@@ -1,14 +1,14 @@
 # compiler/ — programs, their diagrams, and their JavaScript
 
-A program in the core language is a diagram: nodes joined by value wires and flow wires. This folder holds:
+A program in the core language is a diagram: nodes joined by value wires, flow wires and case wires. This folder holds:
 
 - an **encoding** of such a program as plain TypeScript data,
 - a transform from a program to a **diagram** (drawn by [`render/`](../render/README.md)),
 - a transform from a program to **JavaScript**, in two halves with a small **intermediate language** between them.
 
-So far it covers the **list flow** only: uncollect, collect and join over lists, and pure operations on values. No cases, no option flow, no commute, no early stop, no threads.
+So far it covers the **list flow** (uncollect, collect and join over lists), **case splits** (a value split into cases and merged again), and pure operations on values. No option flow, no commute, no early stop, no threads.
 
-[`EXAMPLES.md`](EXAMPLES.md) shows fourteen programs, each as its diagram, in the intermediate language, and as its compiled code. It is the quickest way to see what this does.
+[`EXAMPLES.md`](EXAMPLES.md) shows nineteen programs, each as its diagram, in the intermediate language, and as its compiled code. It is the quickest way to see what this does.
 
 ```
 npm install          # here, and once in ../render (the diagrams are drawn there)
@@ -64,8 +64,12 @@ A program is a list of nodes and a list of named outputs (`src/program.ts`). It 
 | `uncollect` | a value to open; optionally a flow to open it `within` | `flow`, `el` |
 | `collect` | a flow and a value | `out` |
 | `join` | an outer flow and an inner flow | `out` (a flow) |
+| `split` | a value to split; optionally a flow or case to split it `within` | per case: a case wire, and for a tagged split the value in that case |
+| `merge` | per case of one split: its case wire and a value | `out` |
 
 An `op` is a pure operation, described by the JavaScript it stands for: `a + b`, `fn(a, b)`, `a.name(b)`, `a.name`, `a[b]`, `[a, b]`, `{ key: a }`. One op is built in, because the compiler has to know what it does: `sum`, the total of a list of numbers (see "A sum is a running total").
+
+A `split` takes one value and nothing else: the value itself says which case it is in. There are two kinds so far. A **yes/no** split has the cases `yes` and `no` (is the value true, as JavaScript's `if` takes it). A **tagged** split is for a record that names its case in a field, like `{ kind: 'circle', radius: 2 }`. See "A case split".
 
 The builder (`src/build.ts`) is the comfortable way to write a program. It hands back typed handles, so TypeScript stops you wiring a flow where a value belongs, and a plain number or string given as an argument becomes a `const` node. Use a handle twice to share a wire.
 
@@ -75,17 +79,24 @@ Before either transform, `analyze` works out the **flow stack** of every value w
 
 The stack is the same thing in both pictures. In the diagram it is the flow wires to the left of a value. In the code it is the loops a statement sits inside.
 
+A case split adds to the stack as well. The value on a case's wire is inside that case, and so is whatever is worked out from it, until a merge closes the split. So a stack is really "everything this value is inside": flows and cases, outermost first. In the diagram a case is the case wire to the right of a value. In the code it is the branch of an `if` (or of `? :`) that the statement belongs to.
+
 Programs that do not make sense are reported here, in plain words, as data (`check`) or as one thrown `ProgramError` (`analyze`, `compile`):
 
 - **Two unrelated flows combined.** Adding an element of `xs` to an element of `ys`, when neither list was opened inside the other, is a *time-travel program*: it needs a nesting that nobody stated. The fix is to open one uncollect `within` the other's flow. (The design has the editor work this out; here it must be said.)
 - **Closing the outer flow first.** Collecting the flow of rows while the value is still inside the flow of cells.
 - **An output still inside a flow.** It has to be collected.
 - **A join of flows that are not directly nested.**
+- **A value in two cases at once.** Adding a circle's radius to a square's side: no shape is both.
+- **A value still inside a case** where it has to be out of it: an output, or a value collected by a flow from outside the case. It has to be merged first.
+- **A merge that does not close one split exactly**: a case left out, a case twice, or arms from two different splits.
 - Wiring mistakes: a missing node, a flow where a value belongs, a loop of wires.
 
 ## The diagram
 
 `toDiagram` writes the program in `render/`'s diagram syntax, one drawn node per program node and one wire per output port. The text can be pasted into a design doc as a ```` ```diagram ```` block; `scripts/examples.ts` shows how to turn it straight into SVG. Inputs and outputs are labels on wire ends. A plain constant that feeds a single op is written into that op's label (`× 9`) instead of being drawn as a box. The transform also asks the layout to keep each flow wire to the left of the boxes inside it.
+
+A split is a box that names its cases, left to right. Under it each case has its case wire, with the case's value (if it has one) just left of it. A merge is drawn as the cases' values running into one, with each case wire ending beside its value. How these *should* look is not settled; this is a first drawing that keeps the rule that a case wire sits right of its values.
 
 ## Two halves, and a language between them
 
@@ -273,6 +284,50 @@ Two questions are kept apart to make this work. *When* a value is needed decides
 
 **An `if` instead of a cell, more often? No.** A cell is always right but wordy; an `if` is plain but only right when the code can tell in advance, cheaply, whether anything will ask. More such cases could be found (for the budgets: `if (months.some((month) => month.length > 0))`), and it was decided not to chase them: a total like this usually feeds a result that waits in a cell itself, so the `if` would rarely make the code plainer. The reasoning is the first entry under open questions in [intermediate-language.md](intermediate-language.md).
 
+## A case split
+
+Take a list of shapes, each a square or a rectangle, and their areas. A shape says which it is in its `kind`. In the diagram the shape goes into a split, and two pairs of wires come out: the shape known to be a square, with the square case's wire beside it, and the same for a rectangle. The side is read from the square's wire and the width and height from the rectangle's. A merge takes one value per case and hands on whichever belongs to the case that came up.
+
+**The diagram has no test in it.** The split says how a value shows its case (`how` in the data): a tagged record names it in a field. Nothing is wired in to decide. The test, `shape.kind === 'square'`, is written only when the JavaScript is written, by the back end. The last case needs none.
+
+```js
+for (const shape of shapes) {
+  result.push(shape.kind === 'square' ? shape.side ** 2 : shape.width * shape.height);
+}
+```
+
+**A case's value is the same value.** The shape on the square's wire is the same record, so in JavaScript it is the same variable. What the wire adds is knowledge, and the compiler uses it for one thing: whatever is read from that wire is never worked out outside its case. `shape.side` is cheap, and cheap things normally do not wait, but this one must: reading `shape.centre.x` of something with no centre does not give a wrong number, it stops the program. This holds however far inside loops the read is used.
+
+**Only the case that came up is needed.** This is the same rule as everywhere else (a node runs only if its value is needed), and a merge needs one case's value. So a slow lookup wired only into the yes case's value does not run for a no.
+
+There are two ways to write a split, and the compiler picks per split.
+
+**As an expression, `test ? a : b`,** when each case's value can be written in place. A costly call used once in one case goes right inside: `order.rush ? fetchFee(order.id) : 0`.
+
+**As an `if` statement,** when a case needs statements of its own: a value used twice there (so it needs a name), or a loop. Also when the split has more than two cases, or more than one merge.
+
+```js
+let tax;
+if (order.taxed) {
+  const rates = loadRates(order.region);
+  tax = order.price * rates.standard + order.shipping * rates.reduced;
+} else {
+  tax = 0;
+}
+```
+
+The rules that keep this right and tidy:
+
+- **One split, one `if`.** Every merge of the same split is settled by the same statement, as every collect of a flow shares one `for`.
+- **Only when the merges are needed together.** One `if` settles all of them or none. If one merge is needed every time and another only now and then, an `if` would work the second out for nothing, so they stay expressions. The same if one merge needs another's result, which one statement could not give it.
+- **Needed in every case means needed whenever the choice is.** A value used by all the cases is worked out before the `if`, once, like anything else.
+- **What only one case needs is written in that case's block**: calls, loops, the cheap steps between them. A loop in a case is an ordinary `for` in that block.
+- **Where no block can say it, a `once` cell.** A costly value that one case needs, where the split is inside a loop and the value is outside it, waits in a cell and is read inside the choice: `member ? price * rate() : price`. The same fallback as for loops.
+
+**What is not handled yet.** One case. A flow that needs its own result gets a second loop that reads what the first loop saved. A value the first loop works out *only in one case* cannot simply be saved on every step, so if the second loop needs that same value too, it works it out again. The answer is right; the work is done twice. The compiler knows and says so: `compileDetails(program).twice` lists the nodes. It was 7 in 20,000 random programs.
+
+Not built: early loop termination (a case wire stopping a flow), filtering, and a "may be missing" kind of split. Those wait for a look at how cases and the option flow meet.
+
 ## Choices worth a second look
 
 These are decisions the code had to make that the design docs do not settle.
@@ -285,6 +340,11 @@ These are decisions the code had to make that the design docs do not settle.
 - **Which ops are costly is a fixed guess.** Calls and method calls are, except `Math.` functions; nothing else is. A program cannot yet say "this call is cheap" or "this field read is slow".
 - **`sum` is the one op the compiler understands.** It is marked in the program as a built-in op rather than a call, which is a stopgap: the diagram does not yet have a way to draw "keep a running total", so a box is used. Other things that walk a list (a maximum, a count, a `join`) are still opaque calls, and still wait in an `if` they may not need.
 - **"The same steps" is only seen in the simple case.** Two loops over one list, or a loop over a list that another loop filled one entry per step. A pair of nested loops that takes the same steps as another pair is not recognised.
+- **Values are splittable as they are.** The old compiler wired an explicit test into every split. Here the value itself carries its case, as in ML or Haskell, and the test appears only in the JavaScript. JavaScript has no values like that built in, so `how` has to say how the case shows: by being true or not, or by a tag field. A third kind, "may be missing", is the obvious next one and was left until it is clear how it relates to the option flow.
+- **A case's value is the whole record,** not a payload taken out of it. `{ kind: 'circle', radius: 2 }` on the circle wire is still that record, read with `.radius`. That is how tagged records are used in JavaScript, and it means entering a case costs nothing.
+- **A value with a tag no case names goes down the last branch** in the compiled code (the last case has no test), where the interpreter stops with an error. Types would rule this out; there are none yet.
+- **A merge settles a variable; it does not move the rest of the code into the branches.** `let cost; if (...) { cost = a; } else { cost = b; }` and then the use of `cost`, not the use repeated in each branch, and not a `return` in each branch. Closest to the diagram, where the merge is one node with one wire out.
+- **`within` on a split, as on an uncollect.** Splitting a value from outside a loop, per step of the loop, has to be stated: the split is opened `within` the loop's flow. Likewise a list opened inside a case.
 - **Names.** A node's `name` becomes its variable. An unnamed output takes the output's name, an element is the singular of its list (`temp` for `temps`) or `item`, a value gathered into a list takes the singular too (`cost` for `costs`, unless a loop over that list already has it), a field read takes the field's name, a list is `list`, a running total is `total`, anything else is `t1`, `t2`, ...
 
 ## How it is checked
@@ -293,6 +353,8 @@ These are decisions the code had to make that the design docs do not settle.
 - `src/interpret.ts` is a second, deliberately naive implementation: it reads each output by walking back along the wires and runs a collect's loops afresh every time it is asked. It shares nothing and places nothing.
 - `src/il-interpret.ts` is the meaning of the intermediate language, also written the obvious way. It checks each half on its own: the front end is right if the two interpreters agree (same results, and the same steps asked of the same nodes), and the back end's rewrite is right if the function means the same before and after.
 - `test/random.test.ts` builds 1000 seeded random programs and requires four things of each. The intermediate language means what the diagram means. Compiled code and interpreter agree. The function as rewritten for its second loops still means the same (`lower`, run through the intermediate language's interpreter). And each node runs exactly when it is needed: every arithmetic node is turned into a counting call, the interpreter (which only works a value out when asked) reports the steps in which each one is needed, and the compiled code must run each exactly that many times. That one count catches a value worked out twice, and a value worked out when nothing needed it. Where the compiler reports `eager` nodes the exact count is not required, only "never more than once per step". The inputs include an empty list. The sample is checked to contain nested loops, second loops, saved lists, `if` blocks and `once` cells, and to be mostly exact. (`COUNT=20000 npm test` runs more, with larger programs.)
+- A second set of 1000 random programs has case splits in it: yes/no splits of numbers, tagged splits of records, field reads, merges, and lists opened inside cases. The same four things are required. The records are made so that reading a case's value outside its case would stop the program, not just waste work. Where the compiler reports `twice` nodes, "never more than once per step" is not required of that program.
+- `test/cases.test.ts` fixes the JavaScript for the shapes of case split the examples do not show, and counts the costly calls each one makes.
 
 ## Layout of the code
 
@@ -300,13 +362,13 @@ These are decisions the code had to make that the design docs do not settle.
 The diagram side:
 src/program.ts     the encoding: node and wire types
 src/build.ts       typed handles for writing programs
-src/analyze.ts     flow stacks; the well-formedness checks
+src/analyze.ts     which flows and cases each wire is inside; the well-formedness checks
 src/diagram.ts     program -> diagram text
 src/interpret.ts   the reference meaning of a program
 src/front.ts       program -> intermediate language (the front end)
 
 The middle:
-src/ops.ts         the ops on plain values, shared by both sides
+src/ops.ts         the ops on plain values, and how a value shows its case; shared by both sides
 src/il.ts          the intermediate language as data
 src/il-interpret.ts  its meaning
 src/il-print.ts    writes it out to read
@@ -321,5 +383,5 @@ src/pipeline.ts    the two halves joined: compile(program)
 src/run.ts         load and run compiled code
 src/examples.ts    the example programs
 scripts/examples.ts  writes EXAMPLES.md
-test/              examples, the intermediate language, placement cases, checker messages, random programs
+test/              examples, the intermediate language, placement cases, case splits, checker messages, random programs
 ```

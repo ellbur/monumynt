@@ -1,0 +1,335 @@
+// Case splits: what the examples do not cover. Each test fixes the
+// JavaScript exactly, checks it against the interpreter, and where it
+// matters counts how often a costly call ran.
+
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { Builder, compile, compileDetails, interpret, interpretIL, lower, toIL, type Program } from '../src/index.js';
+import { run } from '../src/run.js';
+
+/** Costly functions that note each call. */
+function counted() {
+  const calls: string[] = [];
+  const note = <T>(name: string, result: (x: any) => T) => (x: any) => (calls.push(name), result(x));
+  return { calls, externs: { fetchFee: note('fetchFee', () => 7), loadRate: note('loadRate', () => 2), measure: note('measure', (x) => x.length) } };
+}
+
+/** Compiled code must be exactly `js`, and on each sample must give what the interpreter gives, making exactly the calls in `calls`. */
+function expect(program: Program, js: string, samples: Array<[inputs: Record<string, any>, calls: string[]]>) {
+  assert.equal(compile(program).replace(/^function once[\s\S]*?\n}\n\n/, '').trim(), js.trim());
+  for (const [inputs, calls] of samples) {
+    const meaning = interpret(program, inputs, counted().externs);
+    const ran = counted();
+    assert.deepEqual(run(program, inputs, ran.externs), program.outputs.length === 1 ? meaning[program.outputs[0].name] : meaning);
+    assert.deepEqual(ran.calls, calls);
+    // the intermediate language, before and after any second loop, means the same
+    assert.deepEqual(interpretIL(toIL(program), inputs, counted().externs), meaning);
+    assert.deepEqual(interpretIL(lower(program).fn, inputs, counted().externs), meaning);
+  }
+}
+
+test('a costly value for one case, used once, is written inside the choice', () => {
+  const b = new Builder('rush');
+  const order = b.input('order');
+  const rush = b.yesNo(b.field(order, 'rush'));
+  expect(
+    b.finish({ fee: b.merge([[rush.yes, b.call('fetchFee', [b.field(order, 'id')])], [rush.no, 0]]) }),
+    `
+function rush(order) {
+  return order.rush ? fetchFee(order.id) : 0;
+}
+`,
+    [
+      [{ order: { rush: true, id: 1 } }, ['fetchFee']],
+      [{ order: { rush: false } }, []],
+    ],
+  );
+});
+
+test('a costly value every case needs is needed whenever the choice is: worked out first, once', () => {
+  const b = new Builder('both');
+  const order = b.input('order');
+  const rush = b.yesNo(b.field(order, 'rush'));
+  const rate = b.call('loadRate', [b.field(order, 'region')], { name: 'rate' });
+  expect(
+    b.finish({ cost: b.merge([[rush.yes, b.binary('*', rate, 2)], [rush.no, b.binary('+', rate, 1)]]) }),
+    `
+function both(order) {
+  const rate = loadRate(order.region);
+  return order.rush ? rate * 2 : rate + 1;
+}
+`,
+    [
+      [{ order: { rush: true } }, ['loadRate']],
+      [{ order: { rush: false } }, ['loadRate']],
+    ],
+  );
+});
+
+test('what is read from a case\'s value stays in that case, however deep it is used', () => {
+  // `shape.centre.x` is read outside the inner loop, but must not be read for a dot: a dot has no centre.
+  const b = new Builder('reach');
+  const shape = b.uncollect(b.input('shapes'));
+  const kind = b.tagged(shape.el, 'kind', ['ring', 'dot']);
+  const x = b.field(b.field(kind.ring.value, 'centre'), 'x');
+  const point = b.uncollect(b.field(kind.ring.value, 'points'), { name: 'point' });
+  const offsets = b.collect(point.flow, b.binary('-', point.el, x), { name: 'offsets' });
+  expect(
+    b.finish({ result: b.collect(shape.flow, b.merge([[kind.ring.case, offsets], [kind.dot.case, b.lit([])]])) }),
+    `
+function reach(shapes) {
+  const result = [];
+  for (const shape of shapes) {
+    let t1;
+    if (shape.kind === 'ring') {
+      const x = shape.centre.x;
+      const offsets = [];
+      for (const point of shape.points) {
+        offsets.push(point - x);
+      }
+      t1 = offsets;
+    } else {
+      t1 = [];
+    }
+    result.push(t1);
+  }
+  return result;
+}
+`,
+    [[{ shapes: [{ kind: 'dot' }, { kind: 'ring', centre: { x: 10 }, points: [11, 13] }] }, []]],
+  );
+});
+
+test('two merges where one needs the other cannot share an `if`: each is an expression', () => {
+  const b = new Builder('chained');
+  const order = b.input('order');
+  const rush = b.yesNo(b.field(order, 'rush'));
+  const fee = b.merge([[rush.yes, b.call('fetchFee', [b.field(order, 'id')])], [rush.no, 0]], { name: 'fee' });
+  const total = b.merge([[rush.yes, b.binary('+', fee, 10)], [rush.no, b.field(order, 'price')]], { name: 'total' });
+  expect(
+    b.finish({ fee, total }),
+    `
+function chained(order) {
+  const rush = order.rush;
+  const fee = rush ? fetchFee(order.id) : 0;
+  const total = rush ? fee + 10 : order.price;
+  return { fee, total };
+}
+`,
+    [
+      [{ order: { rush: true, id: 1, price: 3 } }, ['fetchFee']],
+      [{ order: { rush: false, price: 3 } }, []],
+    ],
+  );
+});
+
+test('a split inside a loop, on a value from outside it: a costly value one case needs waits in a cell', () => {
+  // no `if` before the loop can say "some price will be a member's": the loop may be empty, and the member flag may be off
+  const b = new Builder('members');
+  const price = b.uncollect(b.input('prices'));
+  const rate = b.call('loadRate', [b.input('region')], { name: 'rate' });
+  const member = b.yesNo(b.input('member'), { within: price.flow });
+  expect(
+    b.finish({ result: b.collect(price.flow, b.merge([[member.yes, b.binary('*', price.el, rate)], [member.no, price.el]])) }),
+    `
+function members(prices, region, member) {
+  const rate = once(() => loadRate(region));
+  const result = [];
+  for (const price of prices) {
+    result.push(member ? price * rate() : price);
+  }
+  return result;
+}
+`,
+    [
+      [{ prices: [1, 2], member: true, region: 'x' }, ['loadRate']],
+      [{ prices: [1, 2], member: false, region: 'x' }, []],
+      [{ prices: [], member: true, region: 'x' }, []],
+    ],
+  );
+});
+
+test('a merged value a second loop needs is saved like any other', () => {
+  const b = new Builder('shares');
+  const shape = b.uncollect(b.input('shapes'));
+  const kind = b.tagged(shape.el, 'kind', ['ring', 'dot']);
+  const size = b.merge([[kind.ring.case, b.call('measure', [b.field(kind.ring.value, 'points')])], [kind.dot.case, 1]], { name: 'size' });
+  const total = b.sum(b.collect(shape.flow, size, { name: 'sizes' }), { name: 'total' });
+  const program = b.finish({ result: b.collect(shape.flow, b.binary('/', size, total)) });
+  expect(
+    program,
+    `
+function shares(shapes) {
+  const sizes = [];
+  let total = 0;
+  for (const shape of shapes) {
+    const size = shape.kind === 'ring' ? measure(shape.points) : 1;
+    sizes.push(size);
+    total += size;
+  }
+  const result = [];
+  for (const size of sizes) {
+    result.push(size / total);
+  }
+  return result;
+}
+`,
+    [[{ shapes: [{ kind: 'dot' }, { kind: 'ring', points: [1, 2, 3] }] }, ['measure']]],
+  );
+  assert.deepEqual(compileDetails(program).twice, []);
+});
+
+test('not handled yet: a value from inside a case that a second loop needs too is worked out again, and the compiler says so', () => {
+  const b = new Builder('again');
+  const shape = b.uncollect(b.input('shapes'));
+  const kind = b.tagged(shape.el, 'kind', ['ring', 'dot']);
+  const m = b.call('measure', [b.field(kind.ring.value, 'points')], { name: 'm' });
+  const size = b.merge([[kind.ring.case, m], [kind.dot.case, 1]], { name: 'size' });
+  const total = b.sum(b.collect(shape.flow, size, { name: 'sizes' }), { name: 'total' });
+  const program = b.finish({ result: b.collect(shape.flow, b.merge([[kind.ring.case, b.binary('/', m, total)], [kind.dot.case, 0]])) });
+  const inputs: Record<string, any> = { shapes: [{ kind: 'dot' }, { kind: 'ring', points: [1, 2, 3] }] };
+  const ran = counted();
+  assert.deepEqual(run(program, inputs, ran.externs), [0, 0.75]);
+  assert.deepEqual(ran.calls, ['measure', 'measure']); // once would be right
+  assert.deepEqual(compileDetails(program).twice, [m.node]);
+});
+
+test('a split inside a case', () => {
+  const b = new Builder('nested');
+  const shape = b.input('shape');
+  const kind = b.tagged(shape, 'kind', ['ring', 'dot']);
+  const filled = b.yesNo(b.field(kind.ring.value, 'filled'));
+  const inner = b.merge([[filled.yes, b.call('measure', [b.field(kind.ring.value, 'points')])], [filled.no, 0]]);
+  expect(
+    b.finish({ out: b.merge([[kind.ring.case, inner], [kind.dot.case, 1]]) }),
+    `
+function nested(shape) {
+  return shape.kind === 'ring' ? (shape.filled ? measure(shape.points) : 0) : 1;
+}
+`,
+    [
+      [{ shape: { kind: 'dot' } }, []],
+      [{ shape: { kind: 'ring', filled: true, points: [1, 2] } }, ['measure']],
+      [{ shape: { kind: 'ring', filled: false } }, []],
+    ],
+  );
+});
+
+test('a list opened within a case: its loop is in that case\'s block', () => {
+  const b = new Builder('scaled');
+  const shape = b.input('shape');
+  const kind = b.tagged(shape, 'kind', ['ring', 'dot']);
+  const scale = b.uncollect(b.input('scales'), { within: kind.ring.case });
+  const radii = b.collect(scale.flow, b.binary('*', scale.el, b.field(b.field(kind.ring.value, 'size'), 'radius')), { name: 'radii' });
+  expect(
+    b.finish({ out: b.merge([[kind.ring.case, radii], [kind.dot.case, b.lit([])]]) }),
+    `
+function scaled(shape, scales) {
+  let out;
+  if (shape.kind === 'ring') {
+    const radius = shape.size.radius;
+    const radii = [];
+    for (const scale of scales) {
+      radii.push(scale * radius);
+    }
+    out = radii;
+  } else {
+    out = [];
+  }
+  return out;
+}
+`,
+    [
+      [{ shape: { kind: 'dot' }, scales: [1, 2] }, []],
+      [{ shape: { kind: 'ring', size: { radius: 3 } }, scales: [1, 2] }, []],
+    ],
+  );
+});
+
+test('an `if` statement with costly work in a branch waits with the loop that needs it', () => {
+  const b = new Builder('priced');
+  const order = b.input('order');
+  const rush = b.yesNo(b.field(order, 'rush'));
+  const rate = b.call('loadRate', [b.field(order, 'region')], { name: 'rate' });
+  const dear = b.binary('+', b.binary('*', rate, b.field(order, 'weight')), b.binary('*', rate, b.field(order, 'size')));
+  const fee = b.merge([[rush.yes, dear], [rush.no, 0]], { name: 'fee' });
+  const row = b.uncollect(b.input('rows'));
+  expect(
+    b.finish({ out: b.collect(row.flow, b.binary('+', row.el, fee)) }),
+    `
+function priced(order, rows) {
+  const out = [];
+  if (rows.length > 0) {
+    let fee;
+    if (order.rush) {
+      const rate = loadRate(order.region);
+      fee = rate * order.weight + rate * order.size;
+    } else {
+      fee = 0;
+    }
+    for (const row of rows) {
+      out.push(row + fee);
+    }
+  }
+  return out;
+}
+`,
+    [
+      [{ order: { rush: true, region: 'eu', weight: 2, size: 3 }, rows: [] }, []],
+      [{ order: { rush: true, region: 'eu', weight: 2, size: 3 }, rows: [1, 2] }, ['loadRate']],
+      [{ order: { rush: false }, rows: [1, 2] }, []],
+    ],
+  );
+});
+
+test('a branch of another split\'s `if` is no shelter: a value from one case still waits for its own case', () => {
+  const b = new Builder('marks');
+  const mark = b.input('mark');
+  const kind = b.tagged(mark, 'kind', ['dot', 'dash', 'curve']);
+  const side = b.tagged(kind.curve.value, 'side', ['left', 'right']);
+  const bend = b.binary('+', b.field(b.field(side.right.value, 'right'), 'bend'), 1, { name: 'bend' });
+  const first = b.merge([[side.left.case, 1], [side.right.case, bend]]);
+  const inner = b.merge([[side.left.case, b.binary('+', first, 1)], [side.right.case, b.binary('*', bend, bend)]]);
+  expect(
+    b.finish({ out: b.merge([[kind.dot.case, 0], [kind.dash.case, b.field(kind.dash.value, 'length')], [kind.curve.case, inner]]) }),
+    `
+function marks(mark) {
+  let out;
+  if (mark.kind === 'dot') {
+    out = 0;
+  } else if (mark.kind === 'dash') {
+    out = mark.length;
+  } else {
+    const bend = once(() => mark.right.bend + 1);
+    out = mark.side === 'left' ? (mark.side === 'left' ? 1 : bend()) + 1 : bend() * bend();
+  }
+  return out;
+}
+`,
+    [
+      [{ mark: { kind: 'dot' } }, []],
+      [{ mark: { kind: 'dash', length: 4 } }, []],
+      // a left curve has no `right` field: reading it early would stop the program
+      [{ mark: { kind: 'curve', side: 'left' } }, []],
+      [{ mark: { kind: 'curve', side: 'right', right: { bend: 2 } } }, []],
+    ],
+  );
+});
+
+test('the intermediate language: a split is two kinds of definition, not a block', () => {
+  const b = new Builder('areas');
+  const shape = b.uncollect(b.input('shapes'));
+  const kind = b.tagged(shape.el, 'kind', ['square', 'rect']);
+  const area = b.merge([
+    [kind.square.case, b.binary('**', b.field(kind.square.value, 'side'), 2)],
+    [kind.rect.case, b.binary('*', b.field(kind.rect.value, 'width'), b.field(kind.rect.value, 'height'))],
+  ]);
+  assert.equal(
+    lower(b.finish({ result: b.collect(shape.flow, area) })).text,
+    `areas(shapes):
+  result <- loop shape in shapes:
+      yield result: choose(shape, square: (shape as square).side ** 2, rect: (shape as rect).width * (shape as rect).height)
+  return result
+`,
+  );
+});

@@ -35,10 +35,17 @@ interface Typed {
   ref: Ref;
   depth: number;
   record?: boolean;
+  /** For a record on a case's wire: the case it is known to be in. */
+  tag?: string;
 }
 
-/** A tagged record: `kind` and `side` each name a case, and each case has the same fields to read. */
-const piece = (kind: string, side: string, n: number, items: number[]) => ({ kind, side, n, items });
+/**
+ * A tagged record: `kind` and `side` each name a case. Besides the fields
+ * every piece has, it has one named after each of its cases (`piece.a` for
+ * kind a), and only that one. So reading `piece.a.n` of a piece that is not
+ * of kind a does not give a wrong number: it stops the program.
+ */
+const piece = (kind: string, side: string, n: number, items: number[]) => ({ kind, side, n, items, [kind]: { n: n + 1, items: [...items, n] }, [side]: { n: n + 2, items } });
 const inputs = {
   xs: [1, 2, 3], ys: [4, 5], grid: [[1, 2], [3], [], [4, 5, 6]], k: 10, none: [], zero: 0,
   pieces: [piece('a', 'l', 2, [1, 2]), piece('b', 'r', 0, []), piece('c', 'l', 5, [3]), piece('a', 'r', 7, [4, 5, 6])],
@@ -80,7 +87,7 @@ function randomProgram(seed: number, size: number, cases = false): Program {
     const id = `n${nodes.length}`;
     const a = analyze({ name: 'p', nodes, outputs: [] });
     let node!: Node, made: Typed | undefined, flow: Ref | undefined;
-    const before: Array<{ node: Node; made: Typed }> = [];
+    const before: Array<{ node: Node; made?: Typed }> = [];
     const also: Typed[] = [];
     const numbers = of((d) => d === 0).filter((v) => !v.record), lists = of((d) => d >= 1), records = of((d) => d === 0).filter((v) => v.record);
     /** Flow wires and case wires a new uncollect or split could be opened within, given where its source is. */
@@ -162,14 +169,20 @@ function randomProgram(seed: number, size: number, cases = false): Program {
         const field = pick(['kind', 'side'] as const);
         node = { id, kind: 'split', how: { kind: 'tagged', field, cases: TAGS[field] }, source: source.ref, ...(within.length && rand() < 0.3 ? { within: recent(within) } : {}) };
         splits.push({ id, cases: TAGS[field].map((name) => out(id, `${name}.case`)) });
-        for (const name of TAGS[field]) also.push({ ref: out(id, name), depth: 0, record: true });
+        for (const name of TAGS[field]) also.push({ ref: out(id, name), depth: 0, record: true, tag: name });
         break;
       }
       case 'field': {
         // a number or a list read out of a record: most useful on a record that is in a case
         const source = recent(records);
         const name = pick(['n', 'n', 'items']);
-        node = { id, kind: 'op', op: { kind: 'field', name }, args: [source.ref] };
+        let from = source.ref;
+        if (source.tag && rand() < 0.7) {
+          // through the field only this case has
+          before.push({ node: { id: `${id}a`, kind: 'op', op: { kind: 'field', name: source.tag }, args: [source.ref] } });
+          from = out(`${id}a`);
+        }
+        node = { id, kind: 'op', op: { kind: 'field', name }, args: [from] };
         made = { ref: out(id), depth: name === 'n' ? 0 : 1 };
         break;
       }
@@ -194,7 +207,7 @@ function randomProgram(seed: number, size: number, cases = false): Program {
     }
     assert.deepEqual(check({ name: 'p', nodes: [...nodes, ...before.map((x) => x.node), node], outputs: [] }), [], `seed ${seed}: the generator made an ill-formed program`);
     nodes.push(...before.map((x) => x.node), node);
-    values.push(...before.map((x) => x.made));
+    values.push(...before.flatMap((x) => x.made ?? []));
     if (made) values.push(made);
     values.push(...also);
     if (flow) flows.push(flow);

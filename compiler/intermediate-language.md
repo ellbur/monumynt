@@ -2,7 +2,7 @@
 
 **Status: built (2026-12-15).** This page began as a proposal and is now the record of what was built and why. The compiler goes diagram → intermediate language → JavaScript, and the two halves know nothing about each other.
 
-The notation below is only for reading. Like programs, the intermediate language is plain TypeScript data (`src/il.ts`) with no text form anyone writes; `src/il-print.ts` writes it out, and every listing on this page is its output. [EXAMPLES.md](EXAMPLES.md) shows all fourteen example programs this way.
+The notation below is only for reading. Like programs, the intermediate language is plain TypeScript data (`src/il.ts`) with no text form anyone writes; `src/il-print.ts` writes it out, and every listing on this page is its output. [EXAMPLES.md](EXAMPLES.md) shows all nineteen example programs this way.
 
 ## The problem, in plain terms
 
@@ -66,6 +66,7 @@ There are few of them.
 - **A loop** `loop x in list:` has a block as its body, which is run once per entry of the list.
 - **A fill** is something a loop builds up. `names <-` in front of a loop declares its fills, and puts them in the block where the loop is written. There are two kinds: a **list** keeps every value yielded to it, in order; a **sum** keeps a running total, starting from 0.
 - **A yield** `yield name: value` adds the value to a fill, once per step. A yield can add to a fill that belongs further out than its own loop. That is how a join shows up: the inner loop yields straight to the outer loop's list.
+- **A case split** is two special kinds of definition (see "Case splits" below). `shape as circle` is the shape, known to be a circle; it may only be asked for when it is one. `choose(shape, circle: a, square: b)` is `a` or `b`, whichever the shape's case calls for.
 
 And three rules of meaning.
 
@@ -120,13 +121,49 @@ gridShares(rows):
 
 In every example the front end has made no decision about how many `for` loops there will be, what is saved, or what waits. This one does not even say that a second pair of loops exists.
 
+## Case splits
+
+**The problem, in plain terms.** A shape is a circle or a square, and its area is worked out differently for each. In the diagram the shape goes into a split, each case has its own wires, and a merge brings one value back out. The middle language has to say that, without yet saying `if`.
+
+**How it is written.** Not as a block per case. A split is two kinds of definition:
+
+```
+areas(shapes):
+  result <- loop shape in shapes:
+      yield result: choose(shape, square: (shape as square).side ** 2, rect: (shape as rect).width * (shape as rect).height)
+  return result
+```
+
+- `shape as square` is the shape itself, known to be a square. It has a value only when the shape is one, so it may only be asked for then.
+- `choose(shape, square: a, rect: b)` looks at which case the shape is in and gives the value for that case. It does not need the others, so by rule 2 they are not worked out.
+
+Each carries `how` the value shows its case (yes/no, or a tag field). **No test is written here.** The intermediate language says "which case", and the back end turns that into `shape.kind === 'square'` when it writes the JavaScript. That is the one place the explicit test exists.
+
+**Why not a block per case?** That was the first sketch: a split with a body per case, each yielding to the merge, the way a loop's body yields to a list. It reads well, and it was dropped for three reasons.
+
+- *Laziness already says it.* "Only the case that came up runs" is rule 2 applied to `choose`: an argument nobody asks for is not worked out. A block per case would say the same thing a second time, in a second way.
+- *Cases are values, not scopes.* A value in the yes case of a yes/no split is not derived from anything in that case; it is just a value the merge takes when the answer is yes. As a block, something would have to decide which statements to move inside it. As a `choose`, nothing moves: the value is wherever its own inputs put it, and whether to write it inside a branch is the back end's question, the same one it already answers for loops.
+- *The back end's paths stay loops.* Everything there is organised by "which loops is this inside". Blocks for cases would have made every one of those a mixed list.
+
+What the block form would have given for free is the guarantee that a case's value is never read outside its case. Here the back end has to see to that itself (below).
+
+**What the front end does.** Each tagged split writes one `as` per case; each merge writes one `choose`. Something inside a case is written in the block of the *flows* around it, and nothing else marks it: it is in a case exactly because it reads an `as`, or because only one argument of a `choose` needs it. The checks that make this safe are in the front end, in terms of wires: a value in a case can only leave through a merge of that split.
+
+**What the back end does.** Three things, all in `compile.ts`.
+
+1. *When is a case's value needed?* A new kind of reason beside "when that loop takes a step": "when that choice is needed and picks this case". A value needed in every case of a choice is needed whenever the choice is, so it is not held back.
+2. *Keeping a case's value in its case.* A value "only exists in a case" if it is an `as` or reads one, up to the `choose` that takes it as that case's value. Such a value is never worked out early, however cheap. The rule that cheap things do not wait is about work nobody can observe; reading `.centre.x` of a shape with no centre stops the program.
+3. *Expression or statement.* A `choose` is `test ? a : b`, with a case's value written inside it. When a case needs statements of its own, the split is written as an `if` statement instead, and what only one case needs goes in that case's block. All the `choose`s of one split in one block are settled by one `if`, which is only done when they are all needed together and none needs another. Where neither form can hold a costly value back (the split is inside a loop and the value outside), it waits in a `once` cell.
+
+The second loop (`store.ts`) needed one change: what a first loop works out only in some case is not "worked out anyway", so it is not saved. See open question 7.
+
 ## What each side does
 
 ### The front end (knows about flows)
 
 - Works out which flows each wire is inside (`analyze.ts`). That decides which block each definition is written in and which loop is inside which.
-- Refuses programs that do not make sense: two unrelated flows combined, a flow closed in the wrong order, an output still inside a flow.
-- Writes each node as one piece: an op as a definition, an uncollect as a loop, a collect as a fill and a yield, a sum as a fill that keeps a total. A join writes nothing of its own; it only decided where a yield goes.
+- Refuses programs that do not make sense: two unrelated flows combined, a flow closed in the wrong order, an output still inside a flow or a case, a value in two cases at once.
+- Writes each node as one piece: an op as a definition, an uncollect as a loop, a collect as a fill and a yield, a sum as a fill that keeps a total, a split as an `as` per case, a merge as a `choose`. A join writes nothing of its own; it only decided where a yield goes.
 
 That is all. Later work on the visual language lands here too, and stays out of the back end: accepting time-travel programs (choosing the nesting), and new kinds of flow, each of which needs only a way to be written in the middle language.
 
@@ -302,7 +339,7 @@ I have read the abstracts and summaries of these papers for this page, not the p
 
 ## How it was built
 
-In five steps, each held steady by the tests: they check the exact JavaScript and the exact number of times each node runs, so a step either leaves the output unchanged or is caught.
+In six steps, each held steady by the tests: they check the exact JavaScript and the exact number of times each node runs, so a step either leaves the output unchanged or is caught.
 
 1. **The intermediate language, its front end, and its interpreter.** Checked against the interpreter that reads the diagram directly: same results, and the same steps asked of the same nodes, on every example and on thousands of random programs.
 2. **Step 1 of the back end** (the second loop) moved onto it.
@@ -310,9 +347,15 @@ In five steps, each held steady by the tests: they check the exact JavaScript an
 4. **The rule changed**: sum as a running total, and loops with the same steps. This is the only step that changed the output. It removed the `if` blocks around totals, the `once` cell from the grid example, and the list of costs from the invoice example. It also had a cost: a total that might never be read ran up front. Step 5 paid it back.
 5. **A whole loop can wait in a `once` cell** (decided 2026-12-15: "loops need to be able to go in a once cell when necessary"). See "A loop that waits" above. In a sweep of 20,000 random programs the share the compiler can vouch for as exact went from 86% to 97%.
 
+6. **Case splits** (2026-12-15). Built in two stages: first every `choose` as an expression, with a `once` cell wherever a case needed more than that, which is always right; then the `if` statement on top. The first stage passed a sweep of 20,000 random programs with splits before the second was begun, so the second could be judged against it: same answers, same counts, fewer cells (about a third fewer programs with a cell, when every arithmetic node is made costly).
+
 Two mistakes were caught by the random sweep during step 4, both in what the compiler *reports* rather than in the code it writes. A list and its running total, filled from one value, were each excusing the other ("that value is worked out anyway"). And "the same steps as that loop" was taken to be enough without checking that the other loop runs at all.
 
 Two more were caught during step 5. A first loop was saving values whose only real reader now waited in a cell, so they could be worked out for nothing, and nothing said so (a report mistake again). And a value was written outside the `if` block that held the list it read, which does not run at all. That one came from treating "when is it needed" and "where must it be written" as one question; they are now two (see "A loop that waits").
+
+Two more during step 6. "Only exists in a case" was at first passed on through a `choose`, so a merged value, and everything after it, was treated as still inside the case. And one `if` for two merges was written even when a loop sat between them (the second merge needed a list, and the loop that filled it needed the first merge), which put the `if` before a list it read. The rule "none needs another" now follows what statements bring with them: a list brings everything its `for` fills.
+
+Two more once the random test was made sharper. At first its records had the same fields in every case, so a read outside its case would have gone unnoticed; now each record carries a field named after its case (`piece.a.n`), and reading it in any other case stops the program. That caught: an `if` statement with loops in its branches was treated as cheap, like a `? :`, and so ran before anything needed it; an `if` statement is now as costly as what its branches hold. And a value from one case was written as a plain `const` inside a branch of a *different* split's `if`, as if any branch would do; only the branch for its own case will.
 
 ## Smaller decisions
 
@@ -340,6 +383,9 @@ Two more were caught during step 5. A first loop was saving values whose only re
 4. **Is a yield to an outer list the right way to write a join?** It is direct, and it means a join costs nothing: no flattening step to undo. The alternative, inner lists flattened afterwards, would reintroduce the bottleneck the visual language exists to avoid.
 5. **Which other kinds of fill?** See "What the rule does not reach yet". A general fold would cover sum, count, maximum and the rest, and is also what state from the previous step will need.
 6. **Does it leave room for what is coming?** A sketch, not a plan: an option flow is a loop that takes at most one step, so it could be the same `loop`, printed as an `if`. Two aligned flows are one loop over two lists in step. State from the previous step is a fill whose current value can be read inside the loop (a running total is the simplest one, read only at the end). Early termination is natural in a lazy language, since nothing past the stopping point is ever asked for; whether it prints as a clean `break` is the back end's problem. Each of these should be tried on paper before the language grows.
+
+7. **Saving a value that only exists in a case.** A second loop reads what the first saved, and the first can only save, on every step, what it works out on every step. A value it works out in one case only is not that. Today the second loop works such a value out again if it needs it, and the compiler reports it (`compileDetails(program).twice`): right answer, repeated work, 7 in 20,000 random programs. Doing it properly means saving something that may be absent, and reading it back only inside the same case. That looks like the option flow, which is not built yet, so it waits for that.
+8. **Should a merge pull the code after it into the branches?** Today `let x; if (...) { x = a; } else { x = b; }` and then the use of `x`. A person often writes the use in each branch, or returns from each. That is a different program shape (the continuation copied into every case), and it matters most for early termination, which is deliberately not started.
 
 ## Sources
 

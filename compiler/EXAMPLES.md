@@ -528,3 +528,161 @@ function gridShares(rows) {
 ```
 
 Sample run: `gridShares([[1, -3], [4], []])` gives `[[0.125, 0.375], [0.5], []]`.
+
+## A yes/no split
+
+Each order ships express or not. The split takes the value itself and gives two case wires, yes and no. Nothing else is wired in to decide. The merge closes the split: one value comes out, whichever case it was. Each case's value is a plain expression here, so the code is `test ? a : b`. The test is the value itself, the way JavaScript's own `if` would take it.
+
+![shipping](diagrams/shipping.svg)
+
+```
+shipping(orders):
+  result <- loop order in orders:
+      yield result: choose(order.express, yes: order.weight * 3, no: 5)
+  return result
+```
+
+```js
+function shipping(orders) {
+  const result = [];
+  for (const order of orders) {
+    result.push(order.express ? order.weight * 3 : 5);
+  }
+  return result;
+}
+```
+
+Sample run: `shipping([{ express: true, weight: 4 }, { express: false, weight: 9 }])` gives `[12, 5]`.
+
+## A split by what kind of thing a value is
+
+A shape is a square or a rectangle, and says which in its `kind`. The split gives each case a case wire and a value wire: the same shape, now known to be a square (or a rectangle). A square's side is read from the square's wire, so that read is inside the square case and can never run for a rectangle. The diagram has no test in it. The test `shape.kind === 'square'` appears only when the JavaScript is written. The last case needs none.
+
+![areas](diagrams/areas.svg)
+
+```
+areas(shapes):
+  result <- loop shape in shapes:
+      yield result: choose(shape, square: (shape as square).side ** 2, rect: (shape as rect).width * (shape as rect).height)
+  return result
+```
+
+```js
+function areas(shapes) {
+  const result = [];
+  for (const shape of shapes) {
+    result.push(shape.kind === 'square' ? shape.side ** 2 : shape.width * shape.height);
+  }
+  return result;
+}
+```
+
+Sample run: `areas([{ kind: 'square', side: 3 }, { kind: 'rect', width: 2, height: 5 }])` gives `[9, 10]`.
+
+## A case with work of its own
+
+Only a taxed order needs the rates, and looking them up is slow. The lookup is wired only into the yes case's value, so it must not run for an order that is not taxed. It is used twice there, so it needs a name, and a name needs a statement. The split is then written as an `if` statement with a block per case, and the lookup is an ordinary `const` in the one block that needs it.
+
+![salesTax](diagrams/salesTax.svg)
+
+```
+salesTax(order):
+  rates = loadRates(order.region)
+  return choose(order.taxed, yes: order.price * rates.standard + order.shipping * rates.reduced, no: 0)
+```
+
+```js
+function salesTax(order) {
+  let tax;
+  if (order.taxed) {
+    const rates = loadRates(order.region);
+    tax = order.price * rates.standard + order.shipping * rates.reduced;
+  } else {
+    tax = 0;
+  }
+  return tax;
+}
+```
+
+Sample run: `salesTax({ taxed: true, region: 'eu', price: 50, shipping: 20 })` gives `11`.
+
+## Three cases, one with a loop inside
+
+A mark on a page is a dot, a line, or a path of several segments. Its length is nothing, its own length, or the total of its segments. With more than two cases the split is written as `if`, `else if`, `else`. The loop that adds up the segments is inside the path case, so it sits in that block and runs for paths only.
+
+![strokes](diagrams/strokes.svg)
+
+```
+strokes(marks):
+  result <- loop mark in marks:
+      total (sum) <- loop segment in (mark as path).segments:
+          yield total: segment
+      length = choose(mark, dot: 0, line: (mark as line).length, path: total)
+      yield result: length
+  return result
+```
+
+```js
+function strokes(marks) {
+  const result = [];
+  for (const mark of marks) {
+    let length;
+    if (mark.kind === 'dot') {
+      length = 0;
+    } else if (mark.kind === 'line') {
+      length = mark.length;
+    } else {
+      let total = 0;
+      for (const segment of mark.segments) {
+        total += segment;
+      }
+      length = total;
+    }
+    result.push(length);
+  }
+  return result;
+}
+```
+
+Sample run: `strokes([{ kind: 'dot' }, { kind: 'path', segments: [3, 4, 5] }, { kind: 'line', length: 7 }])` gives `[0, 12, 7]`.
+
+## One split, two merges
+
+A card payment costs a fee and a cash payment does not. Two values come out of the one split: the fee, and what is left. The diagram has one split, so the code has one `if`, and each block settles both values. The card fee is worked out once, in the card block, and used for both.
+
+![cardFees](diagrams/cardFees.svg)
+
+```
+cardFees(payments):
+  fees, nets <- loop payment in payments:
+      cardFee = (payment as card).amount * 0.03
+      fee = choose(payment, card: cardFee, cash: 0)
+      net = choose(payment, card: (payment as card).amount - cardFee, cash: (payment as cash).amount)
+      yield fees: fee
+      yield nets: net
+  return { fees, nets }
+```
+
+```js
+function cardFees(payments) {
+  const fees = [];
+  const nets = [];
+  for (const payment of payments) {
+    let fee;
+    let net;
+    if (payment.kind === 'card') {
+      const cardFee = payment.amount * 0.03;
+      fee = cardFee;
+      net = payment.amount - cardFee;
+    } else {
+      fee = 0;
+      net = payment.amount;
+    }
+    fees.push(fee);
+    nets.push(net);
+  }
+  return { fees, nets };
+}
+```
+
+Sample run: `cardFees([{ kind: 'card', amount: 100 }, { kind: 'cash', amount: 40 }])` gives `{ fees: [3, 0], nets: [97, 40] }`.

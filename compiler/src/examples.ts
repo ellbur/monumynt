@@ -479,4 +479,172 @@ function gridShares(rows) {
   };
 }
 
-export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), settled(), squareTable(), tagIndex(), menu(), teamTotals(), budgetShares(), costShares(), invoice(), gridShares()];
+function shipping(): Example {
+  const b = new Builder('shipping');
+  const order = b.uncollect(b.input('orders'));
+  const express = b.yesNo(b.field(order.el, 'express'));
+  const cost = b.merge([
+    [express.yes, b.binary('*', b.field(order.el, 'weight'), 3)],
+    [express.no, 5],
+  ]);
+  return {
+    title: 'A yes/no split',
+    about:
+      'Each order ships express or not. The split takes the value itself and gives two case wires, yes and no. Nothing else is wired in to decide. ' +
+      'The merge closes the split: one value comes out, whichever case it was. Each case\'s value is a plain expression here, so the code is `test ? a : b`. ' +
+      'The test is the value itself, the way JavaScript\'s own `if` would take it.',
+    program: b.finish({ result: b.collect(order.flow, cost) }),
+    inputs: { orders: [{ express: true, weight: 4 }, { express: false, weight: 9 }] },
+    result: [12, 5],
+    js: `
+function shipping(orders) {
+  const result = [];
+  for (const order of orders) {
+    result.push(order.express ? order.weight * 3 : 5);
+  }
+  return result;
+}
+`,
+  };
+}
+
+function areas(): Example {
+  const b = new Builder('areas');
+  const shape = b.uncollect(b.input('shapes'));
+  const kind = b.tagged(shape.el, 'kind', ['square', 'rect']);
+  const area = b.merge([
+    [kind.square.case, b.binary('**', b.field(kind.square.value, 'side'), 2)],
+    [kind.rect.case, b.binary('*', b.field(kind.rect.value, 'width'), b.field(kind.rect.value, 'height'))],
+  ]);
+  return {
+    title: 'A split by what kind of thing a value is',
+    about:
+      'A shape is a square or a rectangle, and says which in its `kind`. The split gives each case a case wire and a value wire: the same shape, now known to be a square (or a rectangle). ' +
+      'A square\'s side is read from the square\'s wire, so that read is inside the square case and can never run for a rectangle. ' +
+      'The diagram has no test in it. The test `shape.kind === \'square\'` appears only when the JavaScript is written. The last case needs none.',
+    program: b.finish({ result: b.collect(shape.flow, area) }),
+    inputs: { shapes: [{ kind: 'square', side: 3 }, { kind: 'rect', width: 2, height: 5 }] },
+    result: [9, 10],
+    js: `
+function areas(shapes) {
+  const result = [];
+  for (const shape of shapes) {
+    result.push(shape.kind === 'square' ? shape.side ** 2 : shape.width * shape.height);
+  }
+  return result;
+}
+`,
+  };
+}
+
+function salesTax(): Example {
+  const b = new Builder('salesTax');
+  const order = b.input('order');
+  const taxed = b.yesNo(b.field(order, 'taxed'));
+  const rates = b.call('loadRates', [b.field(order, 'region')], { name: 'rates' });
+  const tax = b.binary(
+    '+',
+    b.binary('*', b.field(order, 'price'), b.field(rates, 'standard')),
+    b.binary('*', b.field(order, 'shipping'), b.field(rates, 'reduced')),
+  );
+  return {
+    title: 'A case with work of its own',
+    about:
+      'Only a taxed order needs the rates, and looking them up is slow. The lookup is wired only into the yes case\'s value, so it must not run for an order that is not taxed. ' +
+      'It is used twice there, so it needs a name, and a name needs a statement. The split is then written as an `if` statement with a block per case, and the lookup is an ordinary `const` in the one block that needs it.',
+    program: b.finish({ tax: b.merge([[taxed.yes, tax], [taxed.no, 0]]) }),
+    inputs: { order: { taxed: true, region: 'eu', price: 50, shipping: 20 } },
+    result: 11,
+    js: `
+function salesTax(order) {
+  let tax;
+  if (order.taxed) {
+    const rates = loadRates(order.region);
+    tax = order.price * rates.standard + order.shipping * rates.reduced;
+  } else {
+    tax = 0;
+  }
+  return tax;
+}
+`,
+  };
+}
+
+function strokes(): Example {
+  const b = new Builder('strokes');
+  const mark = b.uncollect(b.input('marks'));
+  const kind = b.tagged(mark.el, 'kind', ['dot', 'line', 'path']);
+  const total = b.sum(b.field(kind.path.value, 'segments'));
+  const length = b.merge([[kind.dot.case, 0], [kind.line.case, b.field(kind.line.value, 'length')], [kind.path.case, total]], { name: 'length' });
+  return {
+    title: 'Three cases, one with a loop inside',
+    about:
+      'A mark on a page is a dot, a line, or a path of several segments. Its length is nothing, its own length, or the total of its segments. ' +
+      'With more than two cases the split is written as `if`, `else if`, `else`. The loop that adds up the segments is inside the path case, so it sits in that block and runs for paths only.',
+    program: b.finish({ result: b.collect(mark.flow, length) }),
+    inputs: { marks: [{ kind: 'dot' }, { kind: 'path', segments: [3, 4, 5] }, { kind: 'line', length: 7 }] },
+    result: [0, 12, 7],
+    js: `
+function strokes(marks) {
+  const result = [];
+  for (const mark of marks) {
+    let length;
+    if (mark.kind === 'dot') {
+      length = 0;
+    } else if (mark.kind === 'line') {
+      length = mark.length;
+    } else {
+      let total = 0;
+      for (const segment of mark.segments) {
+        total += segment;
+      }
+      length = total;
+    }
+    result.push(length);
+  }
+  return result;
+}
+`,
+  };
+}
+
+function cardFees(): Example {
+  const b = new Builder('cardFees');
+  const payment = b.uncollect(b.input('payments'));
+  const kind = b.tagged(payment.el, 'kind', ['card', 'cash']);
+  const cardFee = b.binary('*', b.field(kind.card.value, 'amount'), 0.03, { name: 'cardFee' });
+  const fee = b.merge([[kind.card.case, cardFee], [kind.cash.case, 0]], { name: 'fee' });
+  const net = b.merge([[kind.card.case, b.binary('-', b.field(kind.card.value, 'amount'), cardFee)], [kind.cash.case, b.field(kind.cash.value, 'amount')]], { name: 'net' });
+  return {
+    title: 'One split, two merges',
+    about:
+      'A card payment costs a fee and a cash payment does not. Two values come out of the one split: the fee, and what is left. ' +
+      'The diagram has one split, so the code has one `if`, and each block settles both values. The card fee is worked out once, in the card block, and used for both.',
+    program: b.finish({ fees: b.collect(payment.flow, fee), nets: b.collect(payment.flow, net) }),
+    inputs: { payments: [{ kind: 'card', amount: 100 }, { kind: 'cash', amount: 40 }] },
+    result: { fees: [3, 0], nets: [97, 40] },
+    js: `
+function cardFees(payments) {
+  const fees = [];
+  const nets = [];
+  for (const payment of payments) {
+    let fee;
+    let net;
+    if (payment.kind === 'card') {
+      const cardFee = payment.amount * 0.03;
+      fee = cardFee;
+      net = payment.amount - cardFee;
+    } else {
+      fee = 0;
+      net = payment.amount;
+    }
+    fees.push(fee);
+    nets.push(net);
+  }
+  return { fees, nets };
+}
+`,
+  };
+}
+
+export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), settled(), squareTable(), tagIndex(), menu(), teamTotals(), budgetShares(), costShares(), invoice(), gridShares(), shipping(), areas(), salesTax(), strokes(), cardFees()];

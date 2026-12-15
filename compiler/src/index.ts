@@ -7,7 +7,7 @@
 //   interpret           the reference meaning, to test the compiler against (interpret.ts)
 
 export * from './program.js';
-export { Builder, type Arg, type Flow, type Value } from './build.js';
+export { Builder, type Arg, type Case, type Flow, type Value } from './build.js';
 export { analyze, check, ProgramError, type Analysis, type FlowId, type FlowWire, type Problem } from './analyze.js';
 export { toDiagram, type DiagramOptions } from './diagram.js';
 export { compile, compileDetails, compileToAst, lower } from './pipeline.js';
