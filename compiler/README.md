@@ -8,13 +8,24 @@ A program in the core language is a diagram: nodes joined by value wires, flow w
 
 So far it covers the **list flow** (uncollect, collect and join over lists), **case splits** (a value split into cases and merged again), and pure operations on values. No option flow, no commute, no early stop, no threads.
 
-[`EXAMPLES.md`](EXAMPLES.md) shows twenty programs, each as its diagram, in the intermediate language, and as its compiled code. It is the quickest way to see what this does.
+[`EXAMPLES.md`](EXAMPLES.md) shows twenty-two programs, each as its diagram, in the intermediate language, and as its compiled code. It is the quickest way to see what this does.
 
 ```
 npm install          # here, and once in ../render (the diagrams are drawn there)
 npm test             # typecheck, then every test
 npm run examples     # rewrite EXAMPLES.md and its pictures
+npm run compiled     # rewrite the compiled code shown in the design docs (../plans)
 ```
+
+**Compiled code in the design docs.** The docs under `plans/` show, under a figure, the JavaScript the diagram compiles to. That code is never typed in: `npm run compiled` writes it. A doc asks for it with a comment line and an empty `js` block:
+
+````
+<!-- compiled: fahrenheit -->
+```js
+```
+````
+
+The name is a program in [`src/figures.ts`](src/figures.ts) or an example in `src/examples.ts`. If the same doc has a ```` ```diagram fahrenheit ```` block, its text is written from the same program, so the picture and the code cannot drift apart; run `npm run diagrams` in `../render` afterwards to draw it. A test fails when a doc is out of date, and another runs every figure's program against the interpreter.
 
 ## One program, four ways
 
@@ -558,6 +569,8 @@ src/js.ts          a small JavaScript syntax tree and printer
 src/pipeline.ts    the two halves joined: compile(program)
 src/run.ts         load and run compiled code
 src/examples.ts    the example programs
+src/figures.ts     the programs shown in the design docs, beyond the examples
 scripts/examples.ts  writes EXAMPLES.md
+scripts/compiled.ts  writes the compiled code (and matching diagrams) into plans/*.md
 test/              examples, the intermediate language, placement cases, case splits, checker messages, random programs
 ```

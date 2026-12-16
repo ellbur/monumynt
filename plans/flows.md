@@ -34,6 +34,45 @@ Join works in two ways:
 - **Same flow kind:** flattening a nested list (`flatMap`), or sequencing two I/O flows into one.
 - **Different flow kinds (filtering):** joining a list flow with a nested option flow keeps only the elements where the option was defined. Filtering is not a separate construct — it is just a cross-kind join.
 
+Here is the same-kind join in a small program: every tag of every post, in one list. Each post's tags are opened as an inner list flow, the join makes one flow of the two, and a single collect closes it:
+
+```diagram allTags
+uncollect1 uncollect
+op1 ".tags" (a) -> (out)
+uncollect2 uncollect
+join1 join
+collect1 collect
+"posts" -> uncollect1.in
+uncollect1.flow -> join1.outer
+uncollect1.el -> op1.a
+op1.out -> uncollect2.in
+uncollect2.flow -> join1.inner
+uncollect2.el -> collect1.el
+join1.out -> collect1.flow
+collect1.out -> "result"
+order wire uncollect1.flow < op1
+order wire uncollect1.flow < wire uncollect2.flow
+```
+
+![diagram allTags](diagrams/allTags.svg)
+
+Compiled to JavaScript, the join is not a step that runs. It only says which list the collect fills: one list, declared outside both loops. Nothing is flattened afterwards, because no list of lists was ever built:
+
+<!-- compiled: allTags -->
+```js
+function allTags(posts) {
+  const result = [];
+  for (const post of posts) {
+    for (const tag of post.tags) {
+      result.push(tag);
+    }
+  }
+  return result;
+}
+```
+
+(The compiler does not have the option flow yet, so there is no compiled filter to show.)
+
 ### Sequencing commute (pure flow operation)
 
 **Sequencing commute** is monadic `sequence`. Like join, it operates purely on flow wires with no value wires participating, reordering two nested flows:
@@ -95,7 +134,7 @@ Suppose you have two independent lists, `xs` and `ys`. You uncollect `xs` to get
 
 At the point where you uncollected `xs` and `ys`, neither knew anything about the other. Yet to compute `x + y`, one loop has to be nested inside the other — you just haven't said which one yet. Even if you later collect one flow and then collect the other, that information only arrives *after* the addition.
 
-We call a program like this a **time-travel program**. Imagine compiling the diagram top-to-bottom into JavaScript or C: you have to write the outer and inner loops *before* you write `x + y`. Writing `x + y` over two previously independent flows feels like reaching back in time to say, *"earlier, when I opened those two lists, I actually needed one of them nested inside the other."*
+We call a program like this a **time-travel program**. Imagine compiling the diagram top-to-bottom into JavaScript or C: you have to write the outer and inner loops *before* you write `x + y`. Writing `x + y` over two previously independent flows feels like reaching back in time to say, *"earlier, when I opened those two lists, I actually needed one of them nested inside the other."* (The two loops, as compiled, are shown under [Hierarchy](#1-hierarchy-descent) below.)
 
 ### The ground-truth rule
 
@@ -129,6 +168,49 @@ To turn our `xs` + `ys` example into a no-time-travel program, one of the uncoll
 
 Once `f2` descends from `f1`, their values can be combined, they can be collected in order, or they can be passed to `join` or `commute`.
 
+Here is the `xs` + `ys` example as a no-time-travel program. The dotted line says that the uncollect of `ys` descends from the flow of `xs`: the list `ys` is opened again for every `x`. The inner flow is collected first, into a row of sums, and the outer flow collects the rows:
+
+```diagram sumTable
+uncollect1 uncollect
+uncollect2 uncollect
+op1 "+" (a b) -> (out)
+collect1 collect
+collect2 collect
+"xs" -> uncollect1.in
+uncollect1.flow -> collect2.flow
+uncollect1.el -> op1.a
+"ys" -> uncollect2.in
+uncollect2.flow -> collect1.flow
+uncollect2.el -> op1.b
+op1.out -> collect1.el
+collect1.out -> collect2.el
+collect2.out -> "result"
+wire uncollect1.flow ~~ uncollect2.flow :flow
+uncollect2 below uncollect1
+order wire uncollect1.flow < wire uncollect2.flow
+order wire uncollect1.flow < op1
+order wire uncollect2.flow < op1
+```
+
+![diagram sumTable](diagrams/sumTable.svg)
+
+The compiled code has exactly the nesting the diagram states, which is why the nesting has to be known before `x + y` can be written:
+
+<!-- compiled: sumTable -->
+```js
+function sumTable(xs, ys) {
+  const result = [];
+  for (const x of xs) {
+    const row = [];
+    for (const y of ys) {
+      row.push(x + y);
+    }
+    result.push(row);
+  }
+  return result;
+}
+```
+
 This hierarchy is a **partial order**, not a total order. If two uncollected lists never interact, they stay completely independent with no hierarchy between them.
 
 ### 2. Cross (rectangular) vs. ragged nesting
@@ -151,6 +233,42 @@ Beyond these relationships, some flow kinds carry extra structure beyond the bas
 ## Multi-collect, lazy streams, and garbage collection
 
 Because Monumynt is referentially transparent, collecting a flow does not consume it. Wherever it makes sense, you can collect the same flow more than once independently. (For flows like I/O, collecting does not exist; for lists or streams, collecting twice simply produces two outputs derived from one uncollect.)
+
+For example, one list of words collected twice, once as the words in capitals and once as their lengths:
+
+```diagram shout
+uncollect1 uncollect
+op1 ".toUpperCase()" (a) -> (out)
+collect1 collect
+op2 ".length" (a) -> (out)
+collect2 collect
+"words" -> uncollect1.in
+uncollect1.flow -> collect1.flow, collect2.flow
+uncollect1.el -> op1.a, op2.a
+op1.out -> collect1.el
+collect1.out -> "loud"
+op2.out -> collect2.el
+collect2.out -> "lengths"
+order wire uncollect1.flow < op1
+order wire uncollect1.flow < op2
+```
+
+![diagram shout](diagrams/shout.svg)
+
+One uncollect is one loop, however many collects close it. The compiled code walks the words once and fills both lists as it goes:
+
+<!-- compiled: shout -->
+```js
+function shout(words) {
+  const loud = [];
+  const lengths = [];
+  for (const word of words) {
+    loud.push(word.toUpperCase());
+    lengths.push(word.length);
+  }
+  return { loud, lengths };
+}
+```
 
 Lazy, pull-based streams are a particularly natural fit here — among other conveniences, cancellation comes for free when nothing demands a stream anymore. *(Push-based flows may still be supported later once worked out cleanly.)*
 

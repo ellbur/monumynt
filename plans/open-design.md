@@ -15,6 +15,19 @@ Threads are meant to handle two jobs that functional languages normally solve wi
 - **Loop-carried state.** In a list iteration computing a running sum, a thread connects the wire holding the current running sum back to the wire representing the running sum from the *previous* iteration. That lets you start with a plain list iteration and *add* state to it — without rewriting into a `fold` or packing multiple accumulators into a tuple.
 - **Recursion.** In a recursive algorithm (like mergesort), a thread expresses referring to the same piece of a diagram in another context where an input has changed (for example, feeding a smaller half-list back into the same diagram and receiving its sorted result).
 
+Whatever a thread ends up looking like, a running sum has to mean the loop a person would write: one variable, updated on every step, with no tuple and no `fold`. The compiler already writes that loop for the one case it has a stand-in for (a `sum` box on a collected list, used until threads can draw it). The total of the orders' prices:
+
+<!-- compiled: orderTotal -->
+```js
+function orderTotal(orders) {
+  let total = 0;
+  for (const order of orders) {
+    total += order.price;
+  }
+  return total;
+}
+```
+
 ### Connection to flow structure
 
 Referring to a "previous" or "next" iteration only makes sense on flows that actually carry a sequence order (such as lists or streams), not on unordered collections or concurrent jobs. This is a special case of a broader theme from [flows.md](flows.md): some flows have extra structure beyond the basic natural operations.

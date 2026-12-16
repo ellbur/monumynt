@@ -5,7 +5,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "tsc --noEmit && tsx --test test/*.test.ts",
-    "examples": "tsx scripts/examples.ts"
+    "examples": "tsx scripts/examples.ts",
+    "compiled": "tsx scripts/compiled.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

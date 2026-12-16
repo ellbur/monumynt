@@ -65,6 +65,55 @@ Other control contexts — such as async computations, lazy streams, or I/O — 
 
 When you branch on a sum type (a case split), each branch produces a value wire and a **case wire**. Case wires are complementary to flow wires, and they sit on the **right** of their value wire instead of the left.
 
+For example, a shape is either a square or a rectangle, and we want its area. The split gives each kind its own value wire, with its case wire on the right. Each area is worked out on its own wire, and a **merge** takes one value per case and hands on the one for the case that came up:
+
+```diagram shapeArea
+split1 "kind: square | rect" (in) -> (v0 c0:case v1 c1:case)
+op1 ".side" (a) -> (out)
+op2 "** 2" (a) -> (out)
+op3 ".width" (a) -> (out)
+op4 ".height" (a) -> (out)
+op5 "×" (a b) -> (out)
+merge1 "merge" (v0 c0:case v1 c1:case) -> (out) { v0 -> out, v1 -> out }
+"shape" -> split1.in
+split1.v0 -> op1.a
+split1.c0 -> merge1.c0
+split1.v1 -> op3.a, op4.a
+split1.c1 -> merge1.c1
+op1.out -> op2.a
+op2.out -> merge1.v0
+op3.out -> op5.a
+op4.out -> op5.b
+op5.out -> merge1.v1
+merge1.out -> "area"
+order op1 < wire split1.c0
+order op2 < wire split1.c0
+order op3 < wire split1.c1
+order op4 < wire split1.c1
+order op5 < wire split1.c1
+```
+
+![diagram shapeArea](diagrams/shapeArea.svg)
+
+In the compiled code the case wires are the branches of an `if`. A value on a case's wire is only ever worked out inside that case's branch:
+
+<!-- compiled: shapeArea -->
+```js
+function shapeArea(shape) {
+  let area;
+  if (shape.kind === 'square') {
+    area = shape.side ** 2;
+  } else if (shape.kind === 'rect') {
+    area = shape.width * shape.height;
+  } else {
+    throw new Error(`unknown kind: ${shape.kind}`);
+  }
+  return area;
+}
+```
+
+(The last branch is a safety net: a shape that is neither kind stops the program.)
+
 Why put cases on the right instead of treating them as another flow wire on the left? Two reasons:
 
 1. **Polarity.** With an error flow on the left (`error flow | value`), the flow wire represents the *absence* of the value (error happened, so the value is undefined). With a case branch `A`, the case represents when `A`'s value *is* defined. If you forced case `A` to behave like a left-side flow wire, that wire would actually have to mean "not `A`" (i.e., "`B` or `C`") — the complement of `A`.
@@ -192,20 +241,42 @@ Three ideas take over the jobs that first-class functions normally do:
 
 ### 1. Uncollect and collect for iteration
 
-Instead of passing a callback to `map`, you **uncollect** a list into a list flow wire and an element value wire, wire ordinary operations directly onto the element, and **collect** the result back up:
+Instead of passing a callback to `map`, you **uncollect** a list into a list flow wire and an element value wire, wire ordinary operations directly onto the element, and **collect** the result back up. Here a list of temperatures in Celsius becomes the same list in Fahrenheit:
 
-```diagram uncollect-collect
-u uncollect
-k collect
-"list" -> u
-u.el -> double "× 2" -> k.el
-u.flow -> k.flow
-k -> "doubled list"
+```diagram fahrenheit
+uncollect1 uncollect
+op1 "× 9" (a) -> (out)
+op2 "÷ 5" (a) -> (out)
+op3 "+ 32" (a) -> (out)
+collect1 collect
+"temps" -> uncollect1.in
+uncollect1.flow -> collect1.flow
+uncollect1.el -> op1.a
+op1.out -> op2.a
+op2.out -> op3.a
+op3.out -> collect1.el
+collect1.out -> "result"
+order wire uncollect1.flow < op1
+order wire uncollect1.flow < op2
+order wire uncollect1.flow < op3
 ```
 
-![diagram uncollect-collect](diagrams/uncollect-collect.svg)
+![diagram fahrenheit](diagrams/fahrenheit.svg)
 
 There is no loop body block and no lambda parameter. Between `uncollect` and `collect`, the value wire simply stands for "each element of this list flow."
+
+Compiled to JavaScript, the uncollect is the `for` and the collect is the list being filled. Nothing in the diagram became a function:
+
+<!-- compiled: fahrenheit -->
+```js
+function fahrenheit(temps) {
+  const result = [];
+  for (const temp of temps) {
+    result.push(temp * 9 / 5 + 32);
+  }
+  return result;
+}
+```
 
 `uncollect` and `collect` are families of operations, not just two single nodes: different kinds of `uncollect` create different kinds of flows (lists, streams, options, etc.), and different kinds of `collect` finish a flow in different ways (collecting a list flow back into a list vs. collecting just the final value reached, as in a sum).
 
@@ -231,7 +302,7 @@ A few overarching principles tie the model together:
 
 - **Avoid the functional bottleneck.** Whenever multiple wires pass through a combining construct, they should keep their separate identities — never packed into an intermediate tuple or tagged union just to cross a structural boundary.
 - **Building blocks must build.** Growing a simple program into a more complex one should mean *adding* structure to the existing diagram, not throwing it away and rewriting in a different construct. Starting with a plain list iteration and later adding a second output, a filter, or a thread to the previous element should all build directly on the original drawing.
-- **Referential transparency and multi-collect.** Diagrams are pure dataflow. Collecting a flow does not consume it, so you can collect the same flow more than once independently where that makes sense (for example, computing both a doubled list and a tripled list from one list uncollect).
+- **Referential transparency and multi-collect.** Diagrams are pure dataflow. Collecting a flow does not consume it, so you can collect the same flow more than once independently where that makes sense (for example, one list of words collected twice: once as the words in capitals, once as their lengths; [flows.md](flows.md#multi-collect-lazy-streams-and-garbage-collection) shows it with its compiled code).
 - **Visual correctness over a formal type system.** Monumynt is not aiming for a heavy formal type system. The editor will still need enough inference to make wiring smooth (such as knowing that a list takes a list uncollect), while important structural properties — like verifying that all I/O operations happen in a single sequence — should be directly visible in the wiring itself.
 
 ---
