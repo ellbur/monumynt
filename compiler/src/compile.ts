@@ -26,7 +26,9 @@
 //    may not be wanted when the loop runs: it gets a loop of its own, which
 //    can wait (see "A list that may not be wanted gets a loop of its own").
 //    Sharing the `for` is the clever form and is kept only where it is sure
-//    to waste nothing; where that is not sure, the fill is split off.
+//    to waste nothing; where that is not sure, the fill is split off. At
+//    the end, loops that the splitting left apart for no reason are put
+//    back into one `for` (see "Loops that were one loop go back into one").
 //
 // 2. A loop that needs its own result. If a list filled by a loop is used
 //    inside that same loop (say, to divide each entry by the total), no
@@ -53,7 +55,7 @@ import { printIL } from './il-print.js';
 import * as js from './js.js';
 import { Names } from './names.js';
 import { casesOf, type SplitKind } from './ops.js';
-import { copyMade, nothingMade, replay, type Split } from './store.js';
+import { copyMade, nothingMade, replay, type Made, type Split } from './store.js';
 
 type Fill = ItemOf<'fill'>;
 type Def = ItemOf<'def'>;
@@ -223,6 +225,8 @@ class Compiler {
   }
   /** How many times a loop was given a second pass of its own. */
   rewrites = 0;
+  /** How many times two loops that had been one were put back into one `for`. */
+  rejoined = 0;
   /** How many lists were introduced to carry values to a second pass. */
   get savedLists(): number {
     return this.made.saved.size;
@@ -1934,6 +1938,178 @@ class Compiler {
     }
   }
 
+  // -- Loops that were one loop go back into one `for` ----------------------------
+  //
+  // Giving a list a loop of its own can leave more loops than are needed.
+  // One loop filled the names, a total and the shares. The shares read the
+  // total, so they went to a second loop; the total may not be wanted, so
+  // it went to a third. That leaves the names and the shares in a loop
+  // each, over the same orders, both always wanted, neither reading the
+  // other. A person would write one `for` for the two, and so does this:
+  //
+  //   for (const order of orders) {
+  //     names.push(order.name);
+  //     shares.push(order.gift ? order.price / total() : 0);
+  //   }
+  //
+  // Two loops are put back together only when all of this holds:
+  //
+  //   - they came from one loop of the function as it was given (two loops
+  //     the program wrote stay two loops, as in the diagram);
+  //   - they are in one block and walk the same list;
+  //   - neither reads, however indirectly, a list the other fills (one
+  //     `for` cannot read its own finished list);
+  //   - nothing would then be worked out that is not sure to be wanted:
+  //     the report of such things (`eager`) is no longer for the function
+  //     with the two loops as one.
+  //
+  // Like sharing a `for` in the first place, this is the clever form, and
+  // it is only taken when it is sure to cost nothing.
+
+  /**
+   * Whether something inside loop `b` needs, however indirectly, a list
+   * that loop `a` helps to fill. A list is taken to need everything its
+   * `for` does: whatever the other lists of that loop need as well.
+   */
+  private feeds(a: Id, b: Id, live: Set<Id>): boolean {
+    const seen = new Set<Id>();
+    const fills = this.fn.items.filter((n): n is Fill => n.kind === 'fill' && live.has(n.id));
+    const reach = (id: Id): boolean => {
+      if (seen.has(id)) return false;
+      seen.add(id);
+      const n = this.t.item(id);
+      if (n.kind !== 'fill') return needs(n).some(reach);
+      if (n.site.includes(a)) return true;
+      const loop = n.site[n.outside];
+      return needs(n).some(reach) || fills.some((k) => k.site.includes(loop) && reach(k.id));
+    };
+    const inside = (n: Item) => (n.kind === 'def' || n.kind === 'loop' ? n.in.includes(b) : n.kind === 'fill' && n.site.includes(b));
+    return this.fn.items.some((n) => live.has(n.id) && inside(n) && reach(n.id));
+  }
+
+  /**
+   * The function with loop `b` folded into loop `a`, which is in the same
+   * block and walks the same list: everything in `b` is now in `a`, and the
+   * entry of `b` is the entry of `a`. Two reads of one field of a saved
+   * record become one read, and so do two copies the rewrites made of one
+   * definition. `made` and `said` (sets of ids) are changed to match.
+   * Returns the function, and what took the place of what.
+   */
+  private fold(fn: Flat, a: Id, b: Id, made: Made, said: Array<Set<Id>>): { fn: Flat; sub: Map<Id, Id> } {
+    const sub = new Map<Id, Id>([[b, a]]);
+    const mine = made.fields.get(a) ?? [];
+    for (const f of made.fields.get(b) ?? []) {
+      const has = mine.find((x) => x.key === f.key);
+      if (has) sub.set(f.def, has.def);
+      else mine.push(f);
+    }
+    if (mine.length) made.fields.set(a, mine);
+    const fix = (v: Val): Val => {
+      while ('ref' in v && sub.has(v.ref)) v = { ref: sub.get(v.ref)! };
+      return v;
+    };
+    const path = (p: Path): Path => p.map((h) => (h === b ? a : h));
+    const moved = (n: Item): Item =>
+      n.kind === 'def' ? { ...n, args: n.args.map(fix), in: path(n.in) } : n.kind === 'loop' ? { ...n, over: fix(n.over), in: path(n.in) } : n.kind === 'fill' ? { ...n, value: fix(n.value), site: path(n.site) } : n;
+    let items = fn.items.filter((n) => !sub.has(n.id)).map(moved);
+    // Two copies of one definition, now side by side and reading the same things, are one definition.
+    // (Only copies the rewrites made: two nodes the program wrote alike stay two.)
+    const origin = (id: Id): Id => {
+      for (let up = made.aliasOf.get(id); up !== undefined && up !== id; up = made.aliasOf.get(id)) id = up;
+      return id;
+    };
+    for (let again = true; again; ) {
+      again = false;
+      const first = new Map<string, Def>();
+      for (const n of items) {
+        if (n.kind !== 'def' || !n.in.includes(a)) continue;
+        const key = JSON.stringify([n.in, n.op, n.args]);
+        const one = first.get(key);
+        if (!one) first.set(key, n);
+        else if (n.op.kind === 'as' || n.op.kind === 'ask' || n.op.kind === 'hold' || origin(one.id) === origin(n.id)) {
+          sub.set(n.id, one.id);
+          again = true;
+        }
+      }
+      if (again) items = items.filter((n) => !sub.has(n.id)).map(moved);
+    }
+    // what is remembered about the things that went, now said of what took their place
+    const to = (id: Id) => (fix({ ref: id }) as { ref: Id }).ref;
+    for (const names of [made.aliasOf, made.elementIs]) {
+      for (const [id, up] of [...names]) {
+        if (sub.has(id) || to(up) === id) names.delete(id);
+        else names.set(id, to(up));
+      }
+    }
+    for (const set of [made.reads, made.repeated, made.cells, ...said]) for (const id of [...set]) if (sub.has(id)) (set.delete(id), set.add(to(id)));
+    for (const [loop, fields] of [...made.fields]) {
+      made.fields.delete(loop);
+      for (const f of fields) {
+        const at = made.fields.get(to(loop)) ?? [];
+        if (!at.some((x) => x.def === to(f.def))) at.push({ ...f, def: to(f.def) });
+        made.fields.set(to(loop), at);
+      }
+    }
+    for (const id of [...made.fieldOf.keys()]) if (sub.has(id)) made.fieldOf.delete(id);
+    for (const [loop, fields] of made.fields) for (const f of fields) made.fieldOf.set(f.def, { loop, key: f.key, at: f.at });
+    for (const [loop, reads] of [...made.caseReads]) {
+      made.caseReads.delete(loop);
+      for (const r of reads) {
+        const at = made.caseReads.get(to(loop)) ?? [];
+        if (!at.some((x) => x.def === to(r.def))) at.push({ ...r, def: to(r.def) });
+        made.caseReads.set(to(loop), at);
+      }
+    }
+    return { fn: { ...fn, items, results: fn.results.map((r) => ({ ...r, value: fix(r.value) })) }, sub };
+  }
+
+  /** The function as given, planned: for asking what it would work out without being sure. */
+  private planOf(fn: Flat, made: Made, sure: Set<Id>, forced: Set<Id>): Compiler {
+    const c = new Compiler(nest(fn));
+    c.made = made;
+    c.sure = sure;
+    c.forced = forced;
+    c.plan();
+    return c;
+  }
+
+  /** Puts loops that came from one loop back into one `for`, wherever that is sure to cost nothing. */
+  private together() {
+    for (let round = 0; ; round++) {
+      if (round > 500) throw new Error('compile: putting loops back together did not finish');
+      const made = this.made, live = this.reachable();
+      const origin = (id: Id): Id => {
+        for (let up = made.aliasOf.get(id); up !== undefined; up = made.aliasOf.get(id)) id = up;
+        return id;
+      };
+      const loops = this.fn.items.filter((n): n is ItemOf<'loop'> => n.kind === 'loop' && live.has(n.id));
+      const pairs = loops.flatMap((a, i) =>
+        loops
+          .slice(i + 1)
+          .filter((b) => a.in.join(' ') === b.in.join(' ') && sameVal(a.over, b.over) && (origin(a.id) === origin(b.id) || (made.reads.has(a.id) && made.reads.has(b.id))))
+          .map((b) => [a, b] as const),
+      );
+      let before: Set<Id> | undefined;
+      let done = false;
+      for (const [a, b] of pairs) {
+        if (this.feeds(a.id, b.id, live) || this.feeds(b.id, a.id, live)) continue;
+        before ??= new Set(this.planOf(this.fn, copyMade(made), new Set(this.sure), new Set(this.forced)).eager);
+        const trialMade = copyMade(made), sure = new Set(this.sure), forced = new Set(this.forced);
+        const trial = this.fold(this.fn, a.id, b.id, trialMade, [sure, forced]);
+        if (!this.planOf(trial.fn, trialMade, sure, forced).eager.every((id) => before!.has(id))) continue;
+        const { fn, sub } = this.fold(this.fn, a.id, b.id, made, [this.sure, this.forced]);
+        for (const [from, to] of sub) this.names.pass(from, to);
+        this.fn = fn;
+        this.t = table(fn);
+        this.sourcesOf.clear();
+        this.rejoined++;
+        done = true;
+        break;
+      }
+      if (!done) return;
+    }
+  }
+
   /** The top of the walk: the function body, asked for the results. */
   private top(finish?: (value: (v: Val) => js.Expr) => js.Stmt[]): js.Stmt[] {
     return this.body([], { values: this.fn.results.map((r) => r.value), pushes: [], through: [] }, finish);
@@ -1964,6 +2140,7 @@ class Compiler {
     }
     this.settle(true);
     this.shareLists();
+    this.together();
     this.apartNames();
     // A loop over saved records unpacks them in its header, as long as the record is not also used whole.
     const live = this.reachable();
@@ -2000,11 +2177,12 @@ class Compiler {
  * The function as it is after step 1: the same meaning, with every second
  * pass over a loop turned into a loop of its own that walks what the first
  * pass saved (store.ts). `rewrites` counts how many times that was done,
- * and `saved` the lists introduced to do it. For tests and for looking at.
+ * `saved` the lists introduced to do it, and `rejoined` how many times two
+ * of the loops were put back into one. For tests and for looking at.
  */
-export function lowerIL(fn: Fn): { fn: Fn; rewrites: number; saved: number; text: string } {
+export function lowerIL(fn: Fn): { fn: Fn; rewrites: number; saved: number; rejoined: number; text: string } {
   const c = new Compiler(fn);
-  return { ...c.lowered(), rewrites: c.rewrites, saved: c.savedLists };
+  return { ...c.lowered(), rewrites: c.rewrites, saved: c.savedLists, rejoined: c.rejoined };
 }
 
 /** The compiled function as a syntax tree: one function declaration. Any helper it calls is not included. */

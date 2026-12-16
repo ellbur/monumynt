@@ -347,7 +347,7 @@ function steps(program: Program): Map<string, number> {
 
 /** Compiles and checks `count` random programs, with or without case splits, and counts what they exercised. */
 function sweep(count: number, cases: boolean | 'feedback') {
-  let loops = 0, passes = 0, nested = 0, saved = 0, guards = 0, cells = 0, exact = 0, eager = 0, cautious = 0, twice = 0, choices = 0, branches = 0, merged = 0, records = 0, recordsExact = 0;
+  let loops = 0, passes = 0, nested = 0, saved = 0, guards = 0, cells = 0, exact = 0, eager = 0, cautious = 0, twice = 0, choices = 0, branches = 0, merged = 0, records = 0, recordsExact = 0, rejoined = 0;
   for (let seed = 1; seed <= count; seed++) {
     const program = randomProgram(seed, 6 + (seed % 20) + (seed > 1000 ? seed % 37 : 0), cases);
     const asked = new Set<string>(), askedIL = new Set<string>();
@@ -365,6 +365,8 @@ function sweep(count: number, cases: boolean | 'feedback') {
       assert.deepEqual(interpretIL(lowered.fn, inputs, externs), meaning, 'the rewritten program means something else');
       if (lowered.rewrites) passes++;
       if (lowered.saved) saved++;
+      if (lowered.rejoined) rejoined++;
+      if (process.env.LIST === 'rejoined' && lowered.rejoined) console.log('LIST', seed, lowered.rejoined);
 
       // Now with every arithmetic node a call that counts. The interpreter works a node out only
       // when something asks for its value, so the steps it visits are the steps the node is needed in.
@@ -404,13 +406,13 @@ function sweep(count: number, cases: boolean | 'feedback') {
       throw new Error(`seed ${seed}: ${(e as Error).message}\n${source}\n${JSON.stringify(program)}`);
     }
     if (process.env.SHOW === String(seed)) console.log(source);
-    if (process.env.DUMP === String(seed)) console.log(`DUMP ${JSON.stringify(counting(program))}`);
+    if (process.env.DUMP === String(seed)) console.log(`DUMP ${JSON.stringify(process.env.PLAIN ? program : counting(program))}`);
     loops += source.split('for (').length - 1;
     const headers = source.split('\n').filter((l) => l.trim().startsWith('for ('));
     if (headers.some((l) => l.startsWith('    '))) nested++;
   }
-  if (process.env.STATS) console.log({ cases, loops, passes, nested, saved, guards, cells, exact, eager, cautious, twice, choices, branches, merged, records, recordsExact });
-  return { loops, passes, nested, saved, guards, cells, exact, eager, cautious, twice, choices, branches, merged, records, recordsExact };
+  if (process.env.STATS) console.log({ cases, loops, passes, nested, saved, guards, cells, exact, eager, cautious, twice, choices, branches, merged, records, recordsExact, rejoined });
+  return { loops, passes, nested, saved, guards, cells, exact, eager, cautious, twice, choices, branches, merged, records, recordsExact, rejoined };
 }
 
 /** Whether a value depends on a node of some kind. */

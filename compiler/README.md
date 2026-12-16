@@ -285,10 +285,6 @@ Two questions are kept apart to make this work. *When* a value is needed decides
 
 ```js
 function giftPostage(orders) {
-  const names = [];
-  for (const order of orders) {
-    names.push(order.name);
-  }
   const total = once(() => {
     let total = 0;
     for (const order of orders) {
@@ -296,8 +292,10 @@ function giftPostage(orders) {
     }
     return total;
   });
+  const names = [];
   const shares = [];
   for (const order of orders) {
+    names.push(order.name);
     shares.push(order.gift ? order.price / total() : 0);
   }
   return { names, shares };
@@ -317,7 +315,18 @@ Anything else is split off. The loop of its own is made the same way a second lo
 
 What is left to report: `compileDetails(program).eager` lists the nodes the compiler still works out without being sure they are wanted. It is empty for every example here, and for about 996 in 1,000 random programs. The report is cautious: across 40,000 random programs, with and without splits, it named something in 96, and the count of what actually ran found work done for nothing in one.
 
-The cost is in how the code reads, and it is real. Above, the names and the shares could share one `for` and do not: three loops where a person would write two. And a split-off loop that shares a value with the loop it left reads it from a saved list, where a person might just walk the orders again.
+**Loops that were one loop go back into one `for`.** Splitting can leave more loops than are needed. In the example the shares read the total, so they were given a second loop; then the total, which may not be wanted, was given a third. That left the names and the shares in a loop each, over the same orders. Both are always wanted and neither reads the other, so they are put back together, which is the code above: one `for` for the two, and the total alone in its cell.
+
+Two loops are put back together only when all of this holds:
+
+- they came from one loop of the program (two loops the program drew over one list stay two loops, as in the diagram);
+- they are in one block and walk the same list;
+- neither reads, however indirectly, a list the other fills;
+- nothing would then be worked out that is not sure to be wanted. The check is the same report as before: `eager` must not grow.
+
+This is the same rule again, lazy unless sure. In the random programs nearly every pair that could be put together is turned down, and for a good reason: one reads the other's list (that is why it was split), or one of them is the total that was split off on purpose.
+
+What it does not do: a loop over a list the compiler saved is not folded back into the loop that fills that list. Usually it cannot be (a total in between reads the saved list, as in `giftShares` below), but where it could, the two stay apart.
 
 **An `if` instead of a cell, more often? No.** A cell is always right but wordy; an `if` is plain but only right when the code can tell in advance, cheaply, whether anything will ask. More such cases could be found (for the budgets: `if (months.some((month) => month.length > 0))`), and it was decided not to chase them: a total like this usually feeds a result that waits in a cell itself, so the `if` would rarely make the code plainer. The reasoning is the first entry under open questions in [intermediate-language.md](intermediate-language.md).
 

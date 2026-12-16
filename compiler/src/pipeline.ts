@@ -41,9 +41,10 @@ export function compileToAst(program: Program): js.Stmt {
 /**
  * The program in the intermediate language, after the back end has given
  * every loop that needs one a second loop over what the first saved.
- * `rewrites` counts how many times that was done, and `saved` the lists
- * introduced to do it. For tests and for looking at.
+ * `rewrites` counts how many times that was done, `saved` the lists
+ * introduced to do it, and `rejoined` how many times two of those loops
+ * were put back into one. For tests and for looking at.
  */
-export function lower(program: Program): { fn: Fn; rewrites: number; saved: number; text: string } {
+export function lower(program: Program): { fn: Fn; rewrites: number; saved: number; rejoined: number; text: string } {
   return lowerIL(toIL(program));
 }

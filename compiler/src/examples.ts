@@ -769,7 +769,7 @@ function giftPostage(): Example {
   const gift = b.yesNo(b.field(order.el, 'gift'));
   const fee = b.call('courierFee', [b.field(order.el, 'region')], { name: 'fee' });
   const total = b.sum(b.collect(order.flow, fee, { name: 'fees' }), { name: 'total' });
-  const share = b.merge([[gift.yes, b.binary('/', b.field(order.el, 'price'), total)], [gift.no, 0]], { name: 'share' });
+  const share = b.merge([[gift.yes, b.binary('/', b.field(order.el, 'price'), total)], [gift.no, 0]]);
   return {
     title: 'A total that may not be wanted gets a loop of its own',
     about:
@@ -777,7 +777,9 @@ function giftPostage(): Example {
       'The names and the total could share one loop, and the total is only read for a gift. In one loop, every fee would be looked up even when no order is a gift. ' +
       'No test up front can say whether there will be a gift, so the total is not put to one: it gets a loop of its own, and that loop waits in a `once` cell until a gift asks for it. ' +
       'This is the fallback for a list or total that takes work of its own and that the rest of its loop is not sure to want. ' +
-      'A total wanted on every step, or one that adds up what the loop works out anyway, stays in the loop as before.',
+      'A total wanted on every step, or one that adds up what the loop works out anyway, stays in the loop as before. ' +
+      'On the way here the shares had been given a loop of their own as well, since they read the total. Once the total has left, nothing keeps the names and the shares apart: ' +
+      'both are always wanted and neither reads the other, so they go back into one `for`.',
     program: b.finish({ names: b.collect(order.flow, b.field(order.el, 'name')), shares: b.collect(order.flow, share) }),
     inputs: { orders: [{ name: 'kettle', gift: false, region: 'north', price: 30 }, { name: 'scarf', gift: true, region: 'south', price: 5 }, { name: 'lamp', gift: false, region: 'north', price: 45 }] },
     result: { names: ['kettle', 'scarf', 'lamp'], shares: [0, 0.3125, 0] },
@@ -795,10 +797,6 @@ function once(compute) {
 }
 
 function giftPostage(orders) {
-  const names = [];
-  for (const order of orders) {
-    names.push(order.name);
-  }
   const total = once(() => {
     let total = 0;
     for (const order of orders) {
@@ -806,8 +804,10 @@ function giftPostage(orders) {
     }
     return total;
   });
+  const names = [];
   const shares = [];
   for (const order of orders) {
+    names.push(order.name);
     shares.push(order.gift ? order.price / total() : 0);
   }
   return { names, shares };

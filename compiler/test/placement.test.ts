@@ -832,6 +832,83 @@ function rowTotals(rows) {
   );
 });
 
+test('loops that were one loop go back into one `for`, also inside another loop; the total that may not be wanted stays apart', () => {
+  // Per parcel: each item's name, and for a fragile item its weight against the parcel's total packing cost.
+  // The shares read the total, so they went to a second loop; the total may not be wanted (no fragile item),
+  // so it went to a third. The names and the shares are then two loops over the same items, both always
+  // wanted, neither reading the other: one `for`.
+  const b = new Builder('packing');
+  const parcel = b.uncollect(b.input('parcels'));
+  const item = b.uncollect(b.field(parcel.el, 'items'), { name: 'item' });
+  const fragile = b.yesNo(b.field(item.el, 'fragile'));
+  const total = b.sum(b.collect(item.flow, b.call('packingCost', [b.field(item.el, 'size')])), { name: 'total' });
+  const share = b.merge([[fragile.yes, b.binary('/', b.field(item.el, 'weight'), total)], [fragile.no, 0]]);
+  const names = b.collect(item.flow, b.field(item.el, 'name'), { name: 'names' });
+  const shares = b.collect(item.flow, share, { name: 'shares' });
+  const program = b.finish({ result: b.collect(parcel.flow, b.object({ names, shares })) });
+  const calls: number[] = [];
+  const packingCost = (size: number) => (calls.push(size), size * 2);
+  expect(
+    program,
+    `${ONCE}
+function packing(parcels) {
+  const result = [];
+  for (const parcel of parcels) {
+    const items = parcel.items;
+    const total = once(() => {
+      let total = 0;
+      for (const item of items) {
+        total += packingCost(item.size);
+      }
+      return total;
+    });
+    const names = [];
+    const shares = [];
+    for (const item of items) {
+      names.push(item.name);
+      shares.push(item.fragile ? item.weight / total() : 0);
+    }
+    result.push({ names, shares });
+  }
+  return result;
+}
+`,
+    { parcels: [{ items: [{ name: 'vase', fragile: true, weight: 3, size: 2 }, { name: 'book', fragile: false, weight: 1, size: 1 }] }, { items: [{ name: 'rope', fragile: false, weight: 2, size: 5 }] }] },
+    { packingCost },
+  );
+  assert.deepEqual(compileDetails(program), { ...compileDetails(program), eager: [], twice: [] });
+  assert.equal(lower(program).rejoined, 1);
+  // the second parcel has nothing fragile: its packing costs are never looked up
+  assert.ok(!calls.includes(5), `${calls}`);
+});
+
+test('two loops the program wrote over one list stay two loops', () => {
+  // Putting loops together is only for loops the compiler split. Two uncollects are two flows in the diagram.
+  const b = new Builder('twoWalks');
+  const x = b.uncollect(b.input('xs'));
+  const y = b.uncollect(b.input('xs'), { name: 'y' });
+  const program = b.finish({ labels: b.collect(x.flow, b.call('label', [x.el])), sizes: b.collect(y.flow, b.call('size', [y.el])) });
+  expect(
+    program,
+    `
+function twoWalks(xs) {
+  const labels = [];
+  for (const x of xs) {
+    labels.push(label(x));
+  }
+  const sizes = [];
+  for (const y of xs) {
+    sizes.push(size(y));
+  }
+  return { labels, sizes };
+}
+`,
+    { xs: [1, 2] },
+    { label: (n: number) => `#${n}`, size: (n: number) => n * 3 },
+  );
+  assert.equal(lower(program).rejoined, 0);
+});
+
 test('a loop does not wait for another loop over the same list: with no entries it does nothing anyway', () => {
   // The labels are only needed by the second loop. Both loops walk `xs`, so an `if (xs.length > 0)`
   // around the first would guard nothing. The `join` is a call, though, and does wait.

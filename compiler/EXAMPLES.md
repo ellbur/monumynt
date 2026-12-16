@@ -830,7 +830,7 @@ Sample run: `giftShares([{ rush: true, gift: false, region: 'north', price: 10 }
 
 ## A total that may not be wanted gets a loop of its own
 
-Two lists come out: every order's name, and for each gift its price against the total of all the courier fees. The names and the total could share one loop, and the total is only read for a gift. In one loop, every fee would be looked up even when no order is a gift. No test up front can say whether there will be a gift, so the total is not put to one: it gets a loop of its own, and that loop waits in a `once` cell until a gift asks for it. This is the fallback for a list or total that takes work of its own and that the rest of its loop is not sure to want. A total wanted on every step, or one that adds up what the loop works out anyway, stays in the loop as before.
+Two lists come out: every order's name, and for each gift its price against the total of all the courier fees. The names and the total could share one loop, and the total is only read for a gift. In one loop, every fee would be looked up even when no order is a gift. No test up front can say whether there will be a gift, so the total is not put to one: it gets a loop of its own, and that loop waits in a `once` cell until a gift asks for it. This is the fallback for a list or total that takes work of its own and that the rest of its loop is not sure to want. A total wanted on every step, or one that adds up what the loop works out anyway, stays in the loop as before. On the way here the shares had been given a loop of their own as well, since they read the total. Once the total has left, nothing keeps the names and the shares apart: both are always wanted and neither reads the other, so they go back into one `for`.
 
 ![giftPostage](diagrams/giftPostage.svg)
 
@@ -840,9 +840,8 @@ giftPostage(orders):
       fee = courierFee(order.region)
       yield fees: fee
       yield total: fee
-      share = choose(order.gift, yes: order.price / total, no: 0)
       yield names: order.name
-      yield shares: share
+      yield shares: choose(order.gift, yes: order.price / total, no: 0)
   return { names, shares }
 ```
 
@@ -850,9 +849,8 @@ After the back end gives loops of their own to what cannot share one:
 
 ```
 giftPostage(orders):
-  names <- loop order in orders:
+  names, shares <- loop order in orders:
       yield names: order.name
-  shares <- loop order in orders:
       yield shares: choose(order.gift, yes: order.price / total, no: 0)
   total (sum) <- loop order in orders:
       yield total: courierFee(order.region)
@@ -873,10 +871,6 @@ function once(compute) {
 }
 
 function giftPostage(orders) {
-  const names = [];
-  for (const order of orders) {
-    names.push(order.name);
-  }
   const total = once(() => {
     let total = 0;
     for (const order of orders) {
@@ -884,8 +878,10 @@ function giftPostage(orders) {
     }
     return total;
   });
+  const names = [];
   const shares = [];
   for (const order of orders) {
+    names.push(order.name);
     shares.push(order.gift ? order.price / total() : 0);
   }
   return { names, shares };
