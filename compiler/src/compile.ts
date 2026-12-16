@@ -22,7 +22,11 @@
 // Three things need more care, all to do with loops:
 //
 // 1. One loop, several fills. They share one `for`, because the loop is
-//    written once.
+//    written once. The exception is a fill that takes work of its own and
+//    may not be wanted when the loop runs: it gets a loop of its own, which
+//    can wait (see "A list that may not be wanted gets a loop of its own").
+//    Sharing the `for` is the clever form and is kept only where it is sure
+//    to waste nothing; where that is not sure, the fill is split off.
 //
 // 2. A loop that needs its own result. If a list filled by a loop is used
 //    inside that same loop (say, to divide each entry by the total), no
@@ -49,7 +53,7 @@ import { printIL } from './il-print.js';
 import * as js from './js.js';
 import { Names } from './names.js';
 import { casesOf, type SplitKind } from './ops.js';
-import { nothingMade, replay, type Split } from './store.js';
+import { copyMade, nothingMade, replay, type Split } from './store.js';
 
 type Fill = ItemOf<'fill'>;
 type Def = ItemOf<'def'>;
@@ -596,14 +600,7 @@ class Compiler {
         const need = this.loopNeed(n.id);
         if (need.startsWith('in:')) this.guarded.add(need.slice(3));
         // What cannot be said yet: one `for` serves all of a loop's lists, wanted or not.
-        for (const k of this.loose(n.id)) {
-          // Not a loss if the value it gathers is worked out on every step anyway, for something
-          // that is wanted whenever the loop runs: then the push costs nothing.
-          const madeAnyway = 'lit' in k.value || (this.live.has(k.value.ref) && (!isOp(t.item(k.value.ref)) || this.needOf(k.value.ref, true) === 'always'));
-          // Nor if filling it takes no costly work beyond what the loop's wanted lists take anyway:
-          // a total of fees that a saved record holds too, each in its case.
-          if (!madeAnyway && !this.costsNothingMore(k, n.id)) this.eager.push(k.id);
-        }
+        for (const k of this.riding(n.id)) this.eager.push(k.id);
         if (this.made.reads.has(n.id) && 'ref' in n.over) walked.set(n.over.ref, [...(walked.get(n.over.ref) ?? []), n]);
       }
     }
@@ -687,9 +684,9 @@ class Compiler {
   }
 
   /**
-   * The costly work a value brings with it, each piece with the cases it is
-   * reached in (`split:case`, outermost first): calls, and lists filled by
-   * other loops.
+   * The costly work a value brings with it: calls, and loops taking a step.
+   * Each piece comes with where it is reached, outermost first: the cases
+   * (`split:case`) and the loops (`@loop`) it is inside.
    */
   private costly(v: Val, ctx: string[] = [], found = new Map<Id, string[][]>(), seen = new Set<string>()): Map<Id, string[][]> {
     if ('lit' in v || seen.has(`${v.ref}@${ctx.join(' ')}`)) return found;
@@ -702,9 +699,14 @@ class Compiler {
     if (n.kind === 'loop' && this.made.reads.has(n.id)) note(`${n.id}.*`);
     else if (n.kind === 'def' && n.op.kind === 'field' && savedEntry(n.args[0])) note(`${(n.args[0] as { ref: Id }).ref}.${n.op.name}`);
     else if (n.kind === 'fill') {
-      note();
-      this.costly(n.value, ctx, found, seen);
-      for (const h of n.site.slice(n.outside)) this.costly(this.t.loop(h).over, ctx, found, seen);
+      // each loop that fills it, taking a step, and inside them all the value
+      let at = ctx;
+      for (const h of n.site.slice(n.outside)) {
+        this.costly(this.t.loop(h).over, at, found, seen);
+        at = [...at, `@${h}`];
+        found.set(h, [...(found.get(h) ?? []), at]);
+      }
+      this.costly(n.value, at, found, seen);
     } else if (n.kind === 'def') {
       if (isHold(n)) return found; // held: nothing is worked out for it
       // asking a held value is the work; carrying it along is none
@@ -723,13 +725,24 @@ class Compiler {
   }
 
   /** Whether filling `k` takes no costly work that the wanted fills of the same loop do not take too, in the same cases. */
-  private costsNothingMore(k: Fill, loop: Id): boolean {
+  private costsNothingMore(k: Fill, loop: Id, orElse: (ctx: string[]) => boolean = () => false): boolean {
     const loose = this.loose(loop);
     const wanted = new Map<Id, string[][]>(), seen = new Set<string>();
     // (wanted: asked for whenever the loop runs, by something that reads all of it)
-    for (const other of this.filling.get(loop) ?? []) if (other !== k && !loose.includes(other) && this.pull(loop, other) === 'always') this.costly(other.value, [], wanted, seen);
+    for (const other of this.filling.get(loop) ?? []) if (other !== k && !loose.includes(other) && this.pull(loop, other) === 'always') this.costOf(other, loop, wanted, seen);
     const covered = (id: Id, ctx: string[]) => (wanted.get(id) ?? []).some((had) => had.length <= ctx.length && had.every((one, i) => one === ctx[i]));
-    return [...this.costly(k.value)].every(([id, ctxs]) => ctxs.every((ctx) => covered(id, ctx)));
+    return [...this.costOf(k, loop)].every(([id, ctxs]) => ctxs.every((ctx) => covered(id, ctx) || orElse(ctx)));
+  }
+
+  /** The costly work of one step of `loop` for fill `k`: that of its value, and of the loops inside `loop` that its yield is in. */
+  private costOf(k: Fill, loop: Id, found = new Map<Id, string[][]>(), seen = new Set<string>()): Map<Id, string[][]> {
+    let at: string[] = [];
+    for (const h of k.site.slice(k.site.indexOf(loop) + 1)) {
+      this.costly(this.t.loop(h).over, at, found, seen);
+      at = [...at, `@${h}`];
+      found.set(h, [...(found.get(h) ?? []), at]);
+    }
+    return this.costly(k.value, at, found, seen);
   }
 
   /**
@@ -768,6 +781,92 @@ class Compiler {
     return found;
   }
 
+  /**
+   * The fills of a loop that ride along in its `for` at a cost: not wanted
+   * every time the loop runs (`loose`), and filling them takes work that
+   * would not be done otherwise.
+   */
+  private riding(loop: Id): Fill[] {
+    return this.loose(loop).filter((k) => {
+      // Not a loss if the value it gathers is worked out on every step anyway, for something
+      // that is wanted whenever the loop runs: then the push costs nothing.
+      const madeAnyway = 'lit' in k.value || (this.live.has(k.value.ref) && (!isOp(this.t.item(k.value.ref)) || this.needOf(k.value.ref, true) === 'always'));
+      // Nor if filling it takes no costly work beyond what the loop's wanted lists take anyway:
+      // a total of fees that a saved record holds too, each in its case.
+      // Nor if each piece of that work is either of those, or is only done on a step where the list is read.
+      return !madeAnyway && !this.costsNothingMore(k, loop, this.readWhereItCosts(k, loop));
+    });
+  }
+
+  /**
+   * Says, for work reached in given cases and loops, whether it is only
+   * ever done on a step where a second loop reads `k`: a total of fees, each fetched only for a
+   * courier, read by a loop with the same steps, and there for every
+   * courier. If any of the work is done, the total is wanted, so none of it
+   * is done for nothing.
+   *
+   * The work may be inside loops of its own (a total of each path's
+   * segments). Then the read has to be on that same step of those loops,
+   * or further out.
+   */
+  private readWhereItCosts(k: Fill, loop: Id): (ctx: string[]) => boolean {
+    const depth = this.t.loop(loop).in.length;
+    // the reads, in a loop that takes the same steps and runs whenever this one does
+    const readers = (this.users.get(k.id) ?? []).filter((u): u is Def => u.kind === 'def' && u.in.length > depth && this.runsWith(u.in[depth], loop));
+    const covers = (u: Def, ctx: string[]): boolean => {
+      const loops = ctx.filter((one) => one.startsWith('@')).map((one) => one.slice(1));
+      const own = new Map(ctx.filter((one) => !one.startsWith('@')).map((one) => [one.slice(0, one.indexOf(':')), one.slice(one.indexOf(':') + 1)] as [Id, string]));
+      const inner = u.in.slice(depth + 1);
+      // (as the value for one case of a choice, it is read only when that case comes up)
+      const op = u.op;
+      if (op.kind === 'choose' && !u.args.some((arg, i) => sameVal(arg, { ref: k.id }) && (i === 0 || own.get(op.split) === casesOf(op.how)[i - 1]))) return false;
+      if (inner.length > loops.length || !this.wheneverItsCase(u.id, own, new Set(), true)) return false;
+      // each loop around the read takes the steps of the loop the work is in, and what it makes is wanted whenever its case comes up
+      // (before a loop has its second pass, the read may be in the very loop the work is in)
+      return inner.every((r, i) => {
+        const wanted = (this.filling.get(r) ?? []).filter((f) => !this.loose(r).includes(f));
+        return (r === loops[i] || this.stepsOf(r) === loops[i]) && wanted.some((f) => this.wheneverItsCase(f.id, own, new Set(), true));
+      });
+    };
+    return (ctx) => readers.some((u) => covers(u, ctx));
+  }
+
+  /** The loop whose steps loop `r` takes again, one for one: `r` walks the one list that loop filled, read back out of a saved record. */
+  private stepsOf(r: Id): Id | undefined {
+    const from = [...this.sources(this.t.loop(r).over)];
+    const list = from.length === 1 ? this.t.item(from[0]) : undefined;
+    return list?.kind === 'fill' && list.how === 'list' && list.site.length === list.outside + 1 ? list.site[list.outside] : undefined;
+  }
+
+  /** The cases a need stands for, if it is simply "in these cases": none for 'always'. */
+  private inCases(need: Need): Map<Id, string> | undefined {
+    if (need === 'always') return new Map();
+    if (!need.startsWith('pick:') && !need.startsWith('arm:')) return undefined;
+    const at = need.slice(need.indexOf(':') + 1, need.lastIndexOf(':')), which = Number(need.slice(need.lastIndexOf(':') + 1));
+    const choice = this.t.item(at);
+    if (choice.kind !== 'def' || choice.op.kind !== 'choose') return undefined;
+    let up: Need | undefined;
+    for (const one of need.startsWith('pick:') ? this.reasons(at) : this.splitReasons(at)) up = this.both(up, one);
+    return this.inCases(up ?? 'always')?.set(choice.op.split, casesOf(choice.op.how)[which]);
+  }
+
+  /**
+   * Whether loop `r` takes every step loop `first` takes. Either they are
+   * in one block and `runsWith` says so, or `r` is inside a second loop and
+   * walks the list `first` filled inside the first: then `first` only runs
+   * where that list is saved, `r` runs wherever it was saved, and the loops
+   * around them match in the same way.
+   */
+  private walksAll(r: Id, first: Id, strictly: boolean): boolean {
+    if (this.runsWith(r, first)) return true;
+    const depth = this.t.loop(first).in.length;
+    if (depth === 0 || this.t.loop(r).in.length !== depth || this.stepsOf(r) !== first) return false;
+    const where = this.savedWhere([...this.sources(this.t.loop(r).over)][0]), runs = this.inCases(this.loopNeed(first));
+    const fills = this.filling.get(r) ?? [];
+    if (!where || !runs || fills.length !== 1 || ![...where].every(([split, name]) => runs.get(split) === name)) return false;
+    return this.wheneverItsCase(fills[0].id, where, new Set(), strictly) && this.walksAll(this.t.loop(r).in[depth - 1], this.t.loop(first).in[depth - 1], strictly);
+  }
+
   /** When the value of a definition or a fill is needed, per step of the block it belongs to. */
   private need(id: Id): Need {
     return this.needOf(id);
@@ -786,7 +885,8 @@ class Compiler {
     let need = cache.get(id);
     if (need) return need;
     for (const one of this.reasons(id, strictly)) need = this.both(need, one);
-    need ??= strictly ? 'lazy' : 'always';
+    // (while judging, a value nothing reads is one that is only held: nothing works it out)
+    need ??= strictly || this.judging ? 'lazy' : 'always';
     cache.set(id, need);
     return need;
   }
@@ -825,7 +925,7 @@ class Compiler {
         any = true;
       }
       // (a use nothing needs: not strictly a reason; for writing the code, it is there on every step)
-      if (!any && m && path.length > depth && !strictly) set.add('always');
+      if (!any && m && path.length > depth && !strictly && !this.judging) set.add('always');
       if (m) passOn(m);
     };
     if (this.fn.results.some((r) => 'ref' in r.value && r.value.ref === id)) found.add('always');
@@ -925,11 +1025,16 @@ class Compiler {
   private loopNeed(loop: Id): Need {
     let need = this.loopNeeds.get(loop);
     if (need) return need;
+    // (two loops that wait on each other, as they may before they are given second passes: no telling)
+    if (this.asking.has(loop)) return 'lazy';
+    this.asking.add(loop);
     for (const one of this.pulls(loop)) need = this.both(need, one);
+    this.asking.delete(loop);
     need ??= 'always';
     this.loopNeeds.set(loop, need);
     return need;
   }
+  private asking = new Set<Id>();
 
   /** Each separate reason a loop runs: the reasons its lists are needed. */
   private pulls(loop: Id): Need[] {
@@ -947,9 +1052,11 @@ class Compiler {
    * that one does.
    */
   private pulled(loop: Id, k: Fill, strictly = false): Need[] {
-    return [...this.reasons(k.id, strictly)].map((one) => {
+    return [...this.reasons(k.id, strictly)].flatMap((one) => {
       const other = one.startsWith('in:') ? one.slice(3) : undefined;
-      return other !== undefined && this.sameSteps(other) === this.sameSteps(loop) ? this.runs(other) : one;
+      // (read on every step of its own loop, as it may be before the loop is given a second pass: no reason of its own to run)
+      if (other === loop) return [];
+      return [other !== undefined && this.sameSteps(other) === this.sameSteps(loop) ? this.runs(other) : one];
     });
   }
 
@@ -957,6 +1064,8 @@ class Compiler {
   private pull(loop: Id, k: Fill, strictly = false): Need {
     let need: Need | undefined;
     for (const one of this.pulled(loop, k, strictly)) need = this.both(need, one);
+    // (read on every step of its own loop: wanted whenever the loop runs, whatever it runs for)
+    if (this.reasons(k.id, strictly).has(`in:${loop}`)) need = this.both(need, this.loopNeed(loop));
     return need ?? (strictly ? 'lazy' : 'always');
   }
 
@@ -981,7 +1090,7 @@ class Compiler {
   /** A reason, then what it waits on, and so on outward. */
   private chain(one: Need): Need[] {
     const found: Need[] = [];
-    for (let at: Need | undefined = one === 'always' || one === 'lazy' ? undefined : one; at; at = this.above(at)) found.push(at);
+    for (let at: Need | undefined = one === 'always' || one === 'lazy' ? undefined : one; at && !found.includes(at); at = this.above(at)) found.push(at);
     return found;
   }
 
@@ -1012,8 +1121,13 @@ class Compiler {
 
   /** The reason whose block a loop is written in. For a loop that does not wait in a cell, that is simply when it runs. */
   private where(loop: Id): Need {
-    return this.around(this.pulls(loop));
+    if (this.placing.has(loop)) return 'always'; // (loops that wait on each other, before their second passes)
+    this.placing.add(loop);
+    const found = this.around(this.pulls(loop));
+    this.placing.delete(loop);
+    return found;
   }
+  private placing = new Set<Id>();
 
   /** When a loop runs, as something others can wait for with it: a loop in a cell runs when the cell is asked. */
   private runs(loop: Id): Need {
@@ -1443,7 +1557,7 @@ class Compiler {
   // (`sources`), and a `hold` and its `ask`s change together or not at all.
 
   /** Takes the hold off every held value that is worked out anyway. */
-  private settle() {
+  private settle(last: boolean) {
     if (!this.fn.items.some(isHold)) return;
     const judge = new Compiler(nest(this.fn));
     judge.made = this.made;
@@ -1467,7 +1581,8 @@ class Compiler {
     for (const n of this.fn.items) {
       if (!aHold(n)) continue;
       const is = verdict.get(n.id) ?? 'held';
-      if (is === 'held') kept.add(top(n.id));
+      // (worked out all the same, with nobody sure to want it: left held until the lists that ride along have loops of their own)
+      if (is === 'held' || (is === 'unwanted' && !last)) kept.add(top(n.id));
       if (is === 'unwanted') unwanted.add(top(n.id));
     }
     for (const id of kept) kept.add(top(id));
@@ -1479,7 +1594,7 @@ class Compiler {
     const listsOf = (id: Id, seen = new Set<Id>()): Id[] =>
       (judge.users.get(id) ?? []).flatMap((u) => {
         if (u.kind === 'fill') return this.made.saved.has(u.id) ? [u.id] : [];
-        if (u.kind !== 'def' || (u.op.kind !== 'object' && u.op.kind !== 'choose') || seen.has(u.id)) return [];
+        if (u.kind !== 'def' || (u.op.kind !== 'object' && u.op.kind !== 'choose' && u.op.kind !== 'hold') || seen.has(u.id)) return [];
         seen.add(u.id);
         return listsOf(u.id, seen);
       });
@@ -1623,9 +1738,12 @@ class Compiler {
       const first = h.in[h.in.length - 1];
       // worked out as the code stands, wanted or not: a total that rides along in its `for` works out what it adds
       // (as against wanted: then the list it is saved in may still have been filled for nothing, and is reported)
-      const whenever = (id: Id, wanted: boolean) => this.wheneverItsCase(id, where!, new Set(), wanted);
-      const asked = (wanted: boolean) => (asks.get(h.id) ?? []).some((a) => a.in.length === h.in.length && first !== undefined && this.runsWith(a.in[a.in.length - 1], first) && whenever(a.id, wanted));
-      const there = where !== undefined && [...this.cases(v.ref)].every((one) => where.get(one.slice(0, one.indexOf(':'))) === one.slice(one.indexOf(':') + 1));
+      // (a value nothing reads but the hold is not worked out by anything)
+      const whenever = (id: Id, wanted: boolean) => (wanted || this.reasons(id).size > 0) && this.wheneverItsCase(id, where!, new Set(), wanted);
+      const asked = (wanted: boolean) => (asks.get(h.id) ?? []).some((a) => a.in.length === h.in.length && first !== undefined && this.walksAll(a.in[a.in.length - 1], first, wanted) && whenever(a.id, wanted));
+      // (not counting the cases its whole block is in: a loop inside a case has every step in that case)
+      const around = first === undefined ? new Set<string>() : this.cases(first);
+      const there = where !== undefined && [...this.cases(v.ref)].every((one) => around.has(one) || where.get(one.slice(0, one.indexOf(':'))) === one.slice(one.indexOf(':') + 1));
       if (there) used.set(h.id, new Set((asks.get(h.id) ?? []).filter((a) => a.in.length === h.in.length && whenever(a.id, true)).map((a) => a.id)));
       verdict.set(h.id, there && (!works(v) || whenever(v.ref, true) || asked(true)) ? 'wanted' : there && (whenever(v.ref, false) || asked(false)) ? 'unwanted' : 'held');
     }
@@ -1640,7 +1758,7 @@ class Compiler {
     const found: Array<Map<Id, string>> = [];
     for (const u of this.users.get(id) ?? []) {
       if (u.kind === 'fill' && this.made.saved.has(u.id)) found.push(new Map());
-      else if (u.kind === 'def' && u.op.kind === 'object') {
+      else if (u.kind === 'def' && (u.op.kind === 'object' || u.op.kind === 'hold')) {
         const up = this.savedWhere(u.id, hows);
         if (!up) return undefined;
         found.push(up);
@@ -1665,11 +1783,155 @@ class Compiler {
 
   /** Whether loop `r` takes the same steps as `first`, and runs whenever `first` does. */
   private runsWith(r: Id, first: Id): boolean {
+    if (r === first) return true;
     if (this.t.loop(first).in.length !== this.t.loop(r).in.length || this.sameSteps(r) !== this.sameSteps(first)) return false;
     const runs = this.loopNeed(r);
     if (runs === 'always') return true;
     const firstRuns = this.loopNeed(first);
     return (runs === firstRuns && runs !== 'lazy') || firstRuns === `cell:${r}`;
+  }
+
+  // -- A list that may not be wanted gets a loop of its own ----------------------
+  //
+  // One `for` serves every list of its loop. That is right when they are
+  // wanted together, and when the extra ones cost nothing. It is wrong for
+  // a list or a total that takes work of its own and may not be wanted when
+  // the loop runs: the labels are always returned, the total of the fees is
+  // only read for a gift.
+  //
+  //   for (const order of orders) {
+  //     labels.push(order.name);
+  //     total += courierFee(order.region);   // for nothing, if no order is a gift
+  //   }
+  //
+  // No test up front can say whether it will be wanted, so it is not put to
+  // one. The total gets a loop of its own, and that loop then waits like
+  // any other (in a `once` cell, or in the `if` of the loop that reads it):
+  //
+  //   const total = once(() => {
+  //     let total = 0;
+  //     for (const order of orders) {
+  //       total += courierFee(order.region);
+  //     }
+  //     return total;
+  //   });
+  //
+  // The loop of its own is made the way a second pass is (store.ts): it
+  // walks the list again, or what the first loop saved if the two share a
+  // value, and a shared value nobody is sure to want is saved held. So
+  // nothing is worked out twice, and nothing for nothing.
+
+  /**
+   * A list that rides along in a `for` at a cost, as a loop to split: it
+   * goes last, alone. Judged on a copy of the function in which the hold is
+   * off whatever is sure to be worked out as things stand, so that a total
+   * of values a second loop needs on every step anyway is seen to cost
+   * nothing. (Only on a copy: a later split may change what is sure, so the
+   * holds themselves stay until the end.)
+   */
+  private rider(): Split | undefined {
+    if (this.fn.items.every((n) => n.kind !== 'loop')) return undefined;
+    const trial = new Compiler(nest(this.fn));
+    trial.made = copyMade(this.made);
+    trial.settle(false);
+    const judge = new Compiler(nest(trial.fn));
+    judge.made = trial.made;
+    judge.judging = true;
+    judge.plan();
+    for (const n of trial.fn.items) {
+      if (n.kind !== 'loop' || !judge.live.has(n.id)) continue;
+      const fills = judge.filling.get(n.id) ?? [];
+      if (fills.length < 2) continue; // alone already
+      // (a list the compiler saves values in is never split off: what is costly in it is held)
+      const k = judge.riding(n.id).find((k) => !this.made.saved.has(k.id));
+      const mine = (x: Fill) => this.t.item(x.id) as Fill;
+      if (k) return { depth: n.in.length, loop: n.id, early: fills.filter((x) => x.id !== k.id).map(mine), late: [mine(k)] };
+    }
+    return undefined;
+  }
+
+  /**
+   * A list saved for a second loop that holds exactly what another list of
+   * the same loop holds: one list will do. The program's own list of each
+   * cost is the storage for the costs, and two loops that were handed the
+   * same records walk one list of them.
+   */
+  private shareLists() {
+    const t = this.t;
+    const same = (a: Val, b: Val): boolean => {
+      if (sameVal(a, b)) return true;
+      if ('lit' in a || 'lit' in b) return false;
+      // (two records with the same things in them, or two choices between such records)
+      const x = t.item(a.ref), y = t.item(b.ref);
+      if (x.kind !== 'def' || y.kind !== 'def' || x.in.join(' ') !== y.in.join(' ') || x.args.length !== y.args.length) return false;
+      if (x.op.kind !== 'object' && x.op.kind !== 'choose') return false;
+      return JSON.stringify(x.op) === JSON.stringify(y.op) && x.args.every((arg, i) => same(arg, y.args[i]));
+    };
+    const sub = new Map<Id, Id>();
+    // (and a list the rewrites made by walking another and keeping each entry is that other list)
+    for (const s of this.fn.items) {
+      if (s.kind !== 'fill' || s.how !== 'list' || s.site.length !== s.outside + 1 || !(this.made.saved.has(s.id) || this.made.aliasOf.has(s.id))) continue;
+      const loop = t.loop(s.site[s.outside]);
+      if (sameVal(s.value, { ref: loop.id }) && 'ref' in loop.over) sub.set(s.id, loop.over.ref);
+    }
+    for (const s of this.fn.items) {
+      if (s.kind !== 'fill' || !this.made.saved.has(s.id) || sub.has(s.id)) continue;
+      const p = this.fn.items.find((n): n is Fill => n.kind === 'fill' && n !== s && !sub.has(n.id) && n.how === 'list' && n.outside === s.outside && n.site.join(' ') === s.site.join(' ') && same(n.value, s.value));
+      if (!p) continue;
+      // (of two saved lists, the first one written stays)
+      if (this.made.saved.has(p.id) && t.position(p.id) > t.position(s.id)) sub.set(p.id, s.id);
+      else sub.set(s.id, p.id);
+    }
+    if (!sub.size) return;
+    const fix = (v: Val): Val => {
+      while ('ref' in v && sub.has(v.ref)) v = { ref: sub.get(v.ref)! };
+      return v;
+    };
+    // (the list that stays goes by the name the other was already written under, in the keys of saved records)
+    for (const [from] of sub) {
+      const to = (fix({ ref: from }) as { ref: Id }).ref;
+      if (t.item(to).kind !== 'fill') continue;
+      this.names.pass(from, to);
+      // (and is reported in its place)
+      for (const said of [this.made.repeated, this.forced]) if (said.has(from)) said.add(to);
+    }
+    for (const said of [this.made.repeated, this.forced]) for (const from of sub.keys()) said.delete(from);
+    this.fn = {
+      ...this.fn,
+      items: this.fn.items
+        .filter((n) => !sub.has(n.id))
+        .map((n) => (n.kind === 'def' ? { ...n, args: n.args.map(fix) } : n.kind === 'loop' ? { ...n, over: fix(n.over) } : n.kind === 'fill' ? { ...n, value: fix(n.value) } : n)),
+      results: this.fn.results.map((r) => ({ ...r, value: fix(r.value) })),
+    };
+    for (const names of [this.made.aliasOf, this.made.elementIs]) for (const [id, to] of names) if (sub.has(to)) names.set(id, (fix({ ref: to }) as { ref: Id }).ref);
+    this.sourcesOf.clear();
+    this.t = table(this.fn);
+  }
+
+  /**
+   * Two things that stand for one original share its name, which is fine
+   * while neither can see the other: a cost in the first loop and the same
+   * cost read back in the second. Where one is written inside the block of
+   * the other, the later one gets a name of its own.
+   */
+  private apartNames() {
+    const live = this.reachable(), made = this.made;
+    const root = (id: Id): Id => {
+      for (let up = made.aliasOf.get(id) ?? made.elementIs.get(id); up !== undefined; up = made.aliasOf.get(id) ?? made.elementIs.get(id)) id = up;
+      return id;
+    };
+    const seen = new Map<Id, Path[]>();
+    for (const n of this.fn.items) {
+      if (!live.has(n.id) || n.kind === 'param' || isAs(n) || isHold(n) || isAsk(n)) continue;
+      const path = this.t.path({ ref: n.id }), of = root(n.id);
+      const others = seen.get(of) ?? [];
+      const clash = others.some((p) => p.every((h, i) => path[i] === h) || path.every((h, i) => p[i] === h));
+      if (clash && of !== n.id) {
+        made.aliasOf.delete(n.id);
+        made.elementIs.delete(n.id);
+      }
+      seen.set(of !== n.id && clash ? n.id : of, [...(clash && of !== n.id ? [] : others), path]);
+    }
   }
 
   /** The top of the walk: the function body, asked for the results. */
@@ -1685,10 +1947,12 @@ class Compiler {
   lower(): Flat {
     for (let round = 0; ; round++) {
       if (round > 500) throw new Error('compile: giving second passes their own loops did not finish');
-      this.dry = true;
       this.split = undefined;
+      this.dry = true;
       this.top();
       this.dry = false;
+      // No loop needs a second pass: see whether a list rides along at a cost. That one gets a loop of its own.
+      this.split ??= this.rider();
       if (!this.split) break;
       this.fn = replay(this.t, this.split, this.made, (n, find) => {
         this.names.find = find;
@@ -1698,7 +1962,9 @@ class Compiler {
       this.t = table(this.fn);
       this.names.find = (id) => this.t.item(id);
     }
-    this.settle();
+    this.settle(true);
+    this.shareLists();
+    this.apartNames();
     // A loop over saved records unpacks them in its header, as long as the record is not also used whole.
     const live = this.reachable();
     for (const [loop, fields] of this.made.fields) {

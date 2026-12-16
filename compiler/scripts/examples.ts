@@ -64,7 +64,7 @@ export function examplesFiles(): Map<string, string> {
       printIL(toIL(program)).trimEnd(),
       '```',
       '',
-      ...(lowered.rewrites ? ['With a second loop over what the first one saved:', '', '```', lowered.text.trimEnd(), '```', ''] : []),
+      ...(lowered.rewrites ? ['After the back end gives loops of their own to what cannot share one:', '', '```', lowered.text.trimEnd(), '```', ''] : []),
       '```js',
       compile(program).trimEnd(),
       '```',

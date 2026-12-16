@@ -281,7 +281,43 @@ The cell is kept as tidy as the `if` block is, by the same rules:
 
 Two questions are kept apart to make this work. *When* a value is needed decides whether it waits and how. *Where* it must be written is the narrowest block holding every place that needs it, so a waiting value that reads a list sitting inside an `if` block is written in that block too, next to the list.
 
-**What is not handled yet.** One `for` doing more than was asked: a `for` that fills two lists wanted for different reasons, or a list and a total, fills both when either is asked for. (There used to be a second case: a first loop that saves values for a second loop worked all of them out, wanted or not. Now a saved value is worked out only if something was going to work it out anyway; see "A value nobody is sure to want is held" below.) The compiler knows when it has done this and says so: `compileDetails(program).eager` lists the nodes. It is empty for every example here, and for about 97 in 100 random programs.
+**A list that may not be wanted gets a loop of its own.** One `for` serves every list of its loop. That is the wrong thing when one of them takes real work and may not be wanted. Take a function that hands back each order's name and, for a gift, the order's share of the postage:
+
+```js
+function giftPostage(orders) {
+  const names = [];
+  for (const order of orders) {
+    names.push(order.name);
+  }
+  const total = once(() => {
+    let total = 0;
+    for (const order of orders) {
+      total += courierFee(order.region);
+    }
+    return total;
+  });
+  const shares = [];
+  for (const order of orders) {
+    shares.push(order.gift ? order.price / total() : 0);
+  }
+  return { names, shares };
+}
+```
+
+The names are always wanted. The total postage is only wanted if some order is a gift, and adding it up means a `courierFee` call per order. Written as one `for`, the names and the total would be filled together, and the fees looked up for nothing when there is no gift. So the total gets a loop of its own, and that loop waits in a `once` cell like any other waiting loop.
+
+The rule is "lazy unless sure". Sharing a `for` is the clever form. It is kept only where the compiler is sure it wastes nothing:
+
+- the list is wanted whenever the loop runs (an output, or read on every step of a loop that takes the same steps); or
+- it takes no work of its own (`names.push(order.name)` rides for free); or
+- every costly thing it reads is worked out for a wanted list of the same `for` anyway; or
+- its work is only done on steps where a second loop over the same steps reads it.
+
+Anything else is split off. The loop of its own is made the same way a second loop is (see "A flow that needs its own result"): it walks the list again, or what the first loop saved when the two share a value, so nothing is worked out twice.
+
+What is left to report: `compileDetails(program).eager` lists the nodes the compiler still works out without being sure they are wanted. It is empty for every example here, and for about 996 in 1,000 random programs. The report is cautious: across 40,000 random programs, with and without splits, it named something in 96, and the count of what actually ran found work done for nothing in one.
+
+The cost is in how the code reads, and it is real. Above, the names and the shares could share one `for` and do not: three loops where a person would write two. And a split-off loop that shares a value with the loop it left reads it from a saved list, where a person might just walk the orders again.
 
 **An `if` instead of a cell, more often? No.** A cell is always right but wordy; an `if` is plain but only right when the code can tell in advance, cheaply, whether anything will ask. More such cases could be found (for the budgets: `if (months.some((month) => month.length > 0))`), and it was decided not to chase them: a total like this usually feeds a result that waits in a cell itself, so the `if` would rarely make the code plainer. The reasoning is the first entry under open questions in [intermediate-language.md](intermediate-language.md).
 
@@ -370,8 +406,6 @@ Each fee is looked up once. The second loop asks the saved record which case it 
 - **A yes/no split** has no tag to copy, so the record holds the tested value under its own name: `{ rush, fee }` when it was a yes, `{ rush }` when not, read back as `savedOrder.rush ? savedOrder.fee / total : 0`.
 - **Records nest the way the program does.** A loop inside a case saves its list in that case's record (`{ kind: 'path', lengths }`). A split inside a case saves its record inside the outer one.
 - **One record per step.** Values every step works out go in the same record, in every case, so the first loop still pushes one thing.
-- **The price.** A first loop that fills a saved list has to run, so a total that could otherwise wait in a `once` cell until a step asks for it is now worked out even when no step turns out to need it (every parcel a pickup, say). Where that can cost real work, the compiler says so in `compileDetails(program).eager`.
-
 **A value nobody is sure to want is held, not worked out.** Say a rush order pays a fee on top of its price, and the result is each order's share of all costs: the price's share, or for a gift the share the fee would be. The first loop needs an order's fee only for rush orders, and the second loop needs it only for gifts. Nothing says any one order's fee will be wanted at all. So the step saves the fee *without working it out*, as a `once` cell, and both loops ask the same cell:
 
 ```js
@@ -399,7 +433,7 @@ Whichever loop asks first works the fee out, the other gets the same value, and 
 - nothing costly goes into it (holding `price + 1` saves nothing); or
 - the first loop needs it for itself on every step it is saved in; or
 - the second loop asks for it on every such step, and runs whenever the first does; or
-- the code as it stands works it out on every such step all the same (a total that rides along in its `for` adds it up, wanted or not).
+- the code as it stands works it out on every such step all the same (a total that is itself always wanted, in the same `for`, adds it up regardless).
 
 Change the example so that the second loop needs every order's fee, and the third rule applies. The cell is gone, and the first loop simply fetches each fee:
 
@@ -427,9 +461,35 @@ Some values are held for a second reason: no record could carry them even if the
 
 In the intermediate language this is two small pieces: `hold(fee)` is the fee, not worked out yet, and `ask(held)` is its value, worked out the first time anyone asks. One rule goes with it: when a held value is asked for, everything it reads is worked out too, in the first loop's step. So if the second loop needs one of those for itself, that one is held as well.
 
-**What is not handled yet.** A *list* is still worked out a second time in one shape: an inner loop whose list both loops need, where no step of the first loop is sure to make it. Lists are not held yet. The answer is right; the work is done twice. The compiler knows and says so: `compileDetails(program).twice` lists the nodes. It was none in 20,000 random programs with splits, and 35 in 20,000 programs built to have a split inside a flow that needs its own result.
+**A total nobody is sure to want leaves the first loop.** The first loop has to run, to save values. A total that rides along in it would then be added up even when no step of the second loop reads it, and so would every costly value that goes into it. It is split off like any other list that may not be wanted (see "A list that may not be wanted gets a loop of its own"), and the first loop is left only saving:
 
-The other thing left is the one from earlier, and it matters more here: a total that rides along in the first loop's `for`. The first loop has to run, to save values; if only some case of the second loop reads the total, the total is added up for nothing when that case never comes, and so is every costly value that goes into it. In those programs this is now where the wasted work comes from: the count catches work done for nothing in about one program in twelve, on the inputs tried, and in a sample of 5,000 every one of those had a list or total riding along. The report names such a list or total in about four of those programs in ten; it is cautious, so most of them waste nothing on the inputs tried. The lazy answer would be a loop of its own for the total, waiting in a `once` cell. Not built.
+```js
+function giftShares(orders) {
+  const savedOrders = [];
+  for (const order of orders) {
+    const fee = once(() => fetchFee(order.id));
+    savedOrders.push({ order, fee });
+  }
+  const total = once(() => {
+    let total = 0;
+    for (const { order, fee } of savedOrders) {
+      total += order.rush ? order.price + fee() : order.price;
+    }
+    return total;
+  });
+  const result = [];
+  for (const { order, fee } of savedOrders) {
+    result.push(order.gift ? fee() / total() : 0);
+  }
+  return result;
+}
+```
+
+Here only a gift reads the total. With no gift among the orders nothing is fetched and nothing added up.
+
+**What is not handled yet.** A *list* is still worked out a second time in one shape: an inner loop whose list both loops need, where no step of the first loop is sure to make it. Lists are not held yet. The answer is right; the work is done twice. The compiler knows and says so: `compileDetails(program).twice` lists the nodes. It was 2 in 20,000 random programs with splits, and 84 in 20,000 programs built to have a split inside a flow that needs its own result.
+
+Work done for nothing is now rare. In those same 20,000 hard programs the compiler names something it is not sure about in 7,200, and the count of what actually ran finds real waste in 15 of them (before lists that may not be wanted got loops of their own, it was about 1,700). What the compiler names is a saved list every time: it could not show that everything the first loop worked out, to save, is then read. That report is cautious, not sharp.
 
 Not built: early loop termination (a case wire stopping a flow), filtering, and a "may be missing" kind of split. Those wait for a look at how cases and the option flow meet.
 

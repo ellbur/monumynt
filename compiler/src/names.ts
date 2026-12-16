@@ -78,6 +78,13 @@ export class Names {
     return name;
   }
 
+  /** Hands the name one thing has to another that takes its place. */
+  pass(from: Id, to: Id) {
+    const name = this.names.get(from);
+    if (name !== undefined && !this.names.has(to)) this.names.set(to, name);
+    this.names.delete(from);
+  }
+
   /** Whether a thing already has a variable, or is sure to get one: false for a value so far only written in place. */
   has(n: Item): boolean {
     const original = this.made.aliasOf.get(n.id);

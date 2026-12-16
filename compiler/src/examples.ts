@@ -763,4 +763,57 @@ function giftShares(orders) {
   };
 }
 
-export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), settled(), squareTable(), tagIndex(), menu(), teamTotals(), budgetShares(), costShares(), invoice(), gridShares(), shipping(), areas(), salesTax(), strokes(), cardFees(), feeShares(), giftShares()];
+function giftPostage(): Example {
+  const b = new Builder('giftPostage');
+  const order = b.uncollect(b.input('orders'));
+  const gift = b.yesNo(b.field(order.el, 'gift'));
+  const fee = b.call('courierFee', [b.field(order.el, 'region')], { name: 'fee' });
+  const total = b.sum(b.collect(order.flow, fee, { name: 'fees' }), { name: 'total' });
+  const share = b.merge([[gift.yes, b.binary('/', b.field(order.el, 'price'), total)], [gift.no, 0]], { name: 'share' });
+  return {
+    title: 'A total that may not be wanted gets a loop of its own',
+    about:
+      'Two lists come out: every order\'s name, and for each gift its price against the total of all the courier fees. ' +
+      'The names and the total could share one loop, and the total is only read for a gift. In one loop, every fee would be looked up even when no order is a gift. ' +
+      'No test up front can say whether there will be a gift, so the total is not put to one: it gets a loop of its own, and that loop waits in a `once` cell until a gift asks for it. ' +
+      'This is the fallback for a list or total that takes work of its own and that the rest of its loop is not sure to want. ' +
+      'A total wanted on every step, or one that adds up what the loop works out anyway, stays in the loop as before.',
+    program: b.finish({ names: b.collect(order.flow, b.field(order.el, 'name')), shares: b.collect(order.flow, share) }),
+    inputs: { orders: [{ name: 'kettle', gift: false, region: 'north', price: 30 }, { name: 'scarf', gift: true, region: 'south', price: 5 }, { name: 'lamp', gift: false, region: 'north', price: 45 }] },
+    result: { names: ['kettle', 'scarf', 'lamp'], shares: [0, 0.3125, 0] },
+    js: `
+function once(compute) {
+  let ready = false;
+  let value;
+  return () => {
+    if (!ready) {
+      value = compute();
+      ready = true;
+    }
+    return value;
+  };
+}
+
+function giftPostage(orders) {
+  const names = [];
+  for (const order of orders) {
+    names.push(order.name);
+  }
+  const total = once(() => {
+    let total = 0;
+    for (const order of orders) {
+      total += courierFee(order.region);
+    }
+    return total;
+  });
+  const shares = [];
+  for (const order of orders) {
+    shares.push(order.gift ? order.price / total() : 0);
+  }
+  return { names, shares };
+}
+`,
+  };
+}
+
+export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), settled(), squareTable(), tagIndex(), menu(), teamTotals(), budgetShares(), costShares(), invoice(), gridShares(), shipping(), areas(), salesTax(), strokes(), cardFees(), feeShares(), giftShares(), giftPostage()];

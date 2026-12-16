@@ -30,8 +30,9 @@
 //   - Nothing is saved for its own sake. A value only the second pass needs
 //     is worked out there, from saved values. If all it needs is the element,
 //     the original list is simply walked again: that list is the storage.
-//   - If the function already has a list of exactly the value to be saved,
-//     that list is used and no new one is made.
+//   - A saved list is always a new list here. Where the function already
+//     has a list of exactly the same values, compile.ts drops the new one
+//     afterwards and reads the program's own (`shareLists` there).
 //   - A value the first pass works out only in one case of a split cannot be
 //     saved on every step. The step saves a record per case instead, made by
 //     a `choose` over the split: { kind: 'courier', fee } or { kind: 'pickup' }.
@@ -46,8 +47,9 @@
 //     value. Nothing here can tell whether a saved value will be wanted, so
 //     nothing here works one out to save it; compile.ts can tell, and takes
 //     the hold off again wherever the value is worked out anyway (`settle`
-//     there). Not held: the value a split tests, since its record cannot be
-//     built without it.
+//     there). The per-case record is held as well, since building it asks
+//     which case came up. Not held: the value a split tests when the step
+//     does save a record for that split.
 //   - A costly value both passes may need, that no step and no case of the
 //     first pass is sure to work out, is saved held with its step all the
 //     same. What a held value reads is held too, if the second pass needs
@@ -59,6 +61,12 @@
 // `replay` for each until none is left.) Two loops that came from one this
 // way take the same steps in the same order. Here that is true by
 // construction and nothing checks it.
+//
+// The same rewrite serves a second purpose. A list or total that rides
+// along in a `for` it may not be wanted in is taken out the same way:
+// compile.ts names it as the only `late` fill of its loop, and it becomes a
+// loop of its own over what the rest saved, which can then wait in a `once`
+// cell. Nothing here knows the difference.
 
 import { isCostly, needs, sameVal, type Flat, type Id, type Item, type ItemOf, type Path, type Table, type Val, type Work } from './il.js';
 import { casesOf, type SplitKind } from './ops.js';
@@ -112,6 +120,13 @@ export interface Made {
 }
 
 export const nothingMade = (): Made => ({ aliasOf: new Map(), elementIs: new Map(), reads: new Set(), saved: new Set(), fields: new Map(), fieldOf: new Map(), repeated: new Set(), caseReads: new Map(), cells: new Set(), count: 0 });
+
+/** A copy that can be changed without changing the original. */
+export const copyMade = (m: Made): Made => ({
+  aliasOf: new Map(m.aliasOf), elementIs: new Map(m.elementIs), reads: new Set(m.reads), saved: new Set(m.saved),
+  fields: new Map([...m.fields].map(([loop, fields]) => [loop, [...fields]])), fieldOf: new Map(m.fieldOf), repeated: new Set(m.repeated),
+  caseReads: new Map([...m.caseReads].map(([loop, reads]) => [loop, [...reads]])), cells: new Set(m.cells), count: m.count,
+});
 
 /** The cases it takes to get somewhere, outermost first: `shape is a ring`, and inside that `filled is yes`. None: every step. */
 type Ctx = Array<{ split: Id; case: string }>;
@@ -226,7 +241,8 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
       const n = t.item(v.ref);
       if (n.kind === 'def') {
         const op = n.op;
-        if (op.kind === 'hold') return; // holding a value does not work it out
+        // holding a value does not work it out. (A second pass that holds it builds what is held, to be asked for wherever the hold can reach.)
+        if (op.kind === 'hold' && !below) return;
         n.args.forEach((arg, i) => {
           const there = op.kind === 'choose' && i > 0 ? enter(ctx, op, i - 1) : ctx;
           if (there) value(arg, there);
@@ -401,24 +417,23 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
   const heldBefore = new Set(holds.keys());
   /** The values this rewrite saves held, for its second pass to ask. */
   const asked = new Set<Id>();
-  /** Values that turned out not to need holding: the program already keeps a list of exactly them. */
-  const unheld = new Set<Id>();
-  const tested = (id: Id) => [...kept.values()].some((k) => k !== 'no' && 'ref' in k.test && k.test.ref === id);
+  /** Whether a value is what a split with a saved record tests (`recorded`: the splits that get one). */
+  const tested = (id: Id, recorded: Set<Id>) => [...kept].some(([s, k]) => k !== 'no' && recorded.has(s) && 'ref' in k.test && k.test.ref === id);
   /**
    * Whether a saved value is saved held. Every definition is, to begin
    * with: saving it as it is would work it out, and nothing here can tell
    * whether that is wanted. compile.ts takes the hold away again wherever
    * it can see that the value is worked out anyway. Not held: a case's own
-   * name for a value, what a split tests (its record needs that to be
-   * built at all), and what is held already.
+   * name for a value, what a split with a saved record tests (the record
+   * needs that to be built at all), and what is held already.
    */
-  const holdable = (id: Id) => {
+  const holdable = (id: Id, recorded: Set<Id>) => {
     const n = t.item(id);
-    return n.kind === 'def' && n.op.kind !== 'as' && n.op.kind !== 'hold' && n.op.kind !== 'ask' && n.op.kind !== 'const' && !made.cells.has(id) && !tested(id);
+    return n.kind === 'def' && n.op.kind !== 'as' && n.op.kind !== 'hold' && n.op.kind !== 'ask' && n.op.kind !== 'const' && !made.cells.has(id) && !tested(id, recorded);
   };
   const holdOf = (id: Id, real: boolean): Id => {
     if (!real) return `hold of ${id}`;
-    if (!holds.has(id)) holds.set(id, add({ kind: 'def', id: newId('hold'), op: { kind: 'hold' }, args: [{ ref: id }], in: (t.item(id) as ItemOf<'def'>).in }).id);
+    if (!holds.has(id)) holds.set(id, add({ kind: 'def', id: newId('hold'), op: { kind: 'hold' }, args: [{ ref: id }], in: (find(id) as ItemOf<'def'>).in }).id);
     return holds.get(id)!;
   };
   const plan = (recorded: Set<Id>, under: Set<Id>, real: boolean) => {
@@ -451,7 +466,10 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
       if (recordsNeeded.has(s)) return;
       recordsNeeded.add(s);
       const k = kept.get(s) as Kept;
-      put(ownerFor(whenIn(k.ctx!), k.home!)!, recordOf(s, real));
+      // (held like any saved value: building the record needs the value its split tests)
+      const id = recordOf(s, real);
+      if (real) asked.add(id);
+      put(ownerFor(whenIn(k.ctx!), k.home!)!, holdOf(id, real));
     };
     const seen = new Set<Id>();
     const need = (v: Val) => {
@@ -460,10 +478,10 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
       const here = t.item(v.ref);
       // asking again costs nothing: what is carried over is the held value that is asked
       // (unless a split tests the answer: then the first pass has the answer, and its record keeps that)
-      if (here.kind === 'def' && here.op.kind === 'ask' && !tested(v.ref)) return need(here.args[0]);
+      if (here.kind === 'def' && here.op.kind === 'ask' && !tested(v.ref, recorded)) return need(here.args[0]);
       const o = owner(v.ref);
       if (o) {
-        if (!holdable(v.ref)) return put(o, v.ref);
+        if (!holdable(v.ref, recorded)) return put(o, v.ref);
         held.add(v.ref);
         if (real) asked.add(v.ref);
         return put(o, holdOf(v.ref, real));
@@ -503,9 +521,9 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
       }
       // One split's record and some plain values: the record of each case holds those too, and is
       // all the step saves. `{ kind: 'courier', parcel, fee }`, not `{ parcel, saved: { kind: 'courier', fee } }`.
-      const held = [...records].filter(([, id]) => values.includes(id));
-      if (real && held.length === 1 && values.length > 1) {
-        const [s, record] = held[0], k = kept.get(s) as Kept, all = casesOf(k.how);
+      const whole = [...records].flatMap(([s, id]) => (holds.has(id) && values.includes(holds.get(id)!) ? [[s, holds.get(id)!] as const] : []));
+      if (real && whole.length === 1 && values.length > 1) {
+        const [s, record] = whole[0], k = kept.get(s) as Kept, all = casesOf(k.how);
         for (const v of values) {
           if (v === record) continue;
           caseOf.set(v, { split: s, cases: all, sure: true });
@@ -513,12 +531,6 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
           if (!(k.how.kind === 'yesNo' && 'ref' in k.test && k.test.ref === v)) put({ kind: 'case', split: s, cases: all }, v, true);
         }
         values = [record];
-      }
-      // The program may already keep a list of exactly the one value: then that list is the storage, as it is.
-      const one = real && values.length === 1 ? [...holds].find(([, hold]) => hold === values[0])?.[0] : undefined;
-      if (one !== undefined && listOf(h, one) !== undefined) {
-        unheld.add(one);
-        values = [one];
       }
       const list = real ? savedList(h, values) : `list of ${h}`;
       shapes.set(h, { kind: 'saved', list, values });
@@ -568,12 +580,13 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
     }
   }
 
-  /** The list the first pass fills for loop `h`: an existing list of exactly this, or a new one. */
-  /** A list the function already has of exactly this value, one per step of loop `h`. */
+  /** A list the function already has of exactly this value, one per step of loop `h`. (Not one the second pass is to fill.) */
   function listOf(h: Id, value: Id): Id | undefined {
     const site = bodyOf(h);
-    return t.fn.items.find((n) => n.kind === 'fill' && n.how === 'list' && n.outside === site.length - 1 && n.site.join(' ') === site.join(' ') && sameVal(n.value, { ref: value }))?.id;
+    const late = (n: Item) => split.late.some((k) => k.id === n.id);
+    return t.fn.items.find((n) => n.kind === 'fill' && n.how === 'list' && n.outside === site.length - 1 && n.site.join(' ') === site.join(' ') && sameVal(n.value, { ref: value }) && !late(n))?.id;
   }
+  /** The list the first pass fills for loop `h`: an existing list of exactly this, or a new one. */
   function savedList(h: Id, values: Id[]): Id {
     const site = bodyOf(h);
     if (values.length === 1) {
@@ -646,8 +659,8 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
   };
   const build = (id: Id): Val => {
     // held by the first pass: ask what it held
-    const held = asked.has(id) && !unheld.has(id) ? holds.get(id) : undefined;
-    if (held !== undefined) return { ref: add({ kind: 'def', id: newId('ask'), op: { kind: 'ask' }, args: [late({ ref: held })], in: latePath((t.item(id) as ItemOf<'def'>).in) }).id };
+    const held = asked.has(id) ? holds.get(id) : undefined;
+    if (held !== undefined) return { ref: add({ kind: 'def', id: newId('ask'), op: { kind: 'ask' }, args: [late({ ref: held })], in: latePath((find(id) as ItemOf<'def'>).in) }).id };
     const where = caseOf.get(id);
     if (where !== undefined) {
       // saved with a case: read from the record, as that case

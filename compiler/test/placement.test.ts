@@ -248,7 +248,7 @@ test('the program as rewritten for its second loops means the same as the origin
   for (const example of examples) {
     const lowered = lower(example.program);
     assert.deepEqual(interpretIL(lowered.fn, example.inputs, externs), interpret(example.program, example.inputs, externs), example.program.name);
-    assert.equal(lowered.rewrites > 0, ['costShares', 'invoice', 'gridShares', 'feeShares', 'giftShares'].includes(example.program.name), example.program.name);
+    assert.equal(lowered.rewrites > 0, ['costShares', 'invoice', 'gridShares', 'feeShares', 'giftShares', 'giftPostage'].includes(example.program.name), example.program.name);
   }
 });
 
@@ -719,7 +719,7 @@ function inside(ys, xs) {
   );
 });
 
-test('what cannot wait yet is reported: one loop, two lists wanted for different reasons', () => {
+test('one loop, two lists wanted for different reasons: each gets a loop of its own, and nothing is left to report', () => {
   const b = new Builder('apart');
   const row = b.uncollect(b.input('rows'));
   const cell = b.uncollect(row.el, { name: 'cell' });
@@ -731,8 +731,42 @@ test('what cannot wait yet is reported: one loop, two lists wanted for different
     result: b.collect(b.join(row.flow, cell.flow), b.binary('/', cell.el, total)),
     more: b.collect(other.flow, b.binary('+', other.el, b.field(scaled, 'length'))),
   });
-  // one `for` fills both, so asking for the total also scales every weight
-  assert.deepEqual(compileDetails(program).eager, [scaled.node]);
+  // in one `for`, asking for the total would also scale every weight
+  expect(
+    program,
+    `${ONCE}
+function apart(rows, weights, others) {
+  const total = once(() => {
+    let total = 0;
+    for (const weight of weights) {
+      total += weight;
+    }
+    return total;
+  });
+  const result = [];
+  for (const row of rows) {
+    for (const cell of row) {
+      result.push(cell / total());
+    }
+  }
+  const more = [];
+  if (others.length > 0) {
+    const scaled = [];
+    for (const weight of weights) {
+      scaled.push(scale(weight));
+    }
+    const length = scaled.length;
+    for (const other of others) {
+      more.push(other + length);
+    }
+  }
+  return { result, more };
+}
+`,
+    { rows: [[1, 2], [3]], weights: [1, 2, 3], others: [10] },
+    { scale: (weight: number) => weight * 10 },
+  );
+  assert.deepEqual(compileDetails(program).eager, []);
   for (const example of examples) assert.deepEqual(compileDetails(example.program).eager, [], example.program.name);
 });
 

@@ -387,7 +387,7 @@ costShares(orders):
   return result
 ```
 
-With a second loop over what the first one saved:
+After the back end gives loops of their own to what cannot share one:
 
 ```
 costShares(orders):
@@ -435,7 +435,7 @@ invoice(orders):
   return result
 ```
 
-With a second loop over what the first one saved:
+After the back end gives loops of their own to what cannot share one:
 
 ```
 invoice(orders):
@@ -485,7 +485,7 @@ gridShares(rows):
   return result
 ```
 
-With a second loop over what the first one saved:
+After the back end gives loops of their own to what cannot share one:
 
 ```
 gridShares(rows):
@@ -718,7 +718,7 @@ feeShares(parcels):
   return result
 ```
 
-With a second loop over what the first one saved:
+After the back end gives loops of their own to what cannot share one:
 
 ```
 feeShares(parcels):
@@ -782,7 +782,7 @@ giftShares(orders):
   return result
 ```
 
-With a second loop over what the first one saved:
+After the back end gives loops of their own to what cannot share one:
 
 ```
 giftShares(orders):
@@ -827,3 +827,69 @@ function giftShares(orders) {
 ```
 
 Sample run: `giftShares([{ rush: true, gift: false, region: 'north', price: 10 }, { rush: false, gift: true, region: 'south', price: 14 }, { rush: false, gift: false, region: 'north', price: 20 }])` gives `[0.2, 0.08, 0.4]`.
+
+## A total that may not be wanted gets a loop of its own
+
+Two lists come out: every order's name, and for each gift its price against the total of all the courier fees. The names and the total could share one loop, and the total is only read for a gift. In one loop, every fee would be looked up even when no order is a gift. No test up front can say whether there will be a gift, so the total is not put to one: it gets a loop of its own, and that loop waits in a `once` cell until a gift asks for it. This is the fallback for a list or total that takes work of its own and that the rest of its loop is not sure to want. A total wanted on every step, or one that adds up what the loop works out anyway, stays in the loop as before.
+
+![giftPostage](diagrams/giftPostage.svg)
+
+```
+giftPostage(orders):
+  fees, total (sum), names, shares <- loop order in orders:
+      fee = courierFee(order.region)
+      yield fees: fee
+      yield total: fee
+      share = choose(order.gift, yes: order.price / total, no: 0)
+      yield names: order.name
+      yield shares: share
+  return { names, shares }
+```
+
+After the back end gives loops of their own to what cannot share one:
+
+```
+giftPostage(orders):
+  names <- loop order in orders:
+      yield names: order.name
+  shares <- loop order in orders:
+      yield shares: choose(order.gift, yes: order.price / total, no: 0)
+  total (sum) <- loop order in orders:
+      yield total: courierFee(order.region)
+  return { names, shares }
+```
+
+```js
+function once(compute) {
+  let ready = false;
+  let value;
+  return () => {
+    if (!ready) {
+      value = compute();
+      ready = true;
+    }
+    return value;
+  };
+}
+
+function giftPostage(orders) {
+  const names = [];
+  for (const order of orders) {
+    names.push(order.name);
+  }
+  const total = once(() => {
+    let total = 0;
+    for (const order of orders) {
+      total += courierFee(order.region);
+    }
+    return total;
+  });
+  const shares = [];
+  for (const order of orders) {
+    shares.push(order.gift ? order.price / total() : 0);
+  }
+  return { names, shares };
+}
+```
+
+Sample run: `giftPostage([{ name: 'kettle', gift: false, region: 'north', price: 30 }, { name: 'scarf', gift: true, region: 'south', price: 5 }, { name: 'lamp', gift: false, region: 'north', price: 45 }])` gives `{ names: ['kettle', 'scarf', 'lamp'], shares: [0, 0.3125, 0] }`.

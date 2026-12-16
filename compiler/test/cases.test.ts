@@ -548,24 +548,32 @@ test('a value outside an inner loop, needed only in a case inside it, is held wi
     program,
     `
 function taxShares(orders) {
-  let total = 0;
   const savedOrders = [];
+  const savedOrders2 = [];
   for (const order of orders) {
     const rate = once(() => loadRate(order.region));
+    const items = order.items;
     const taxeds = [];
-    for (const item of order.items) {
-      const taxed = item.taxed;
-      const cost = taxed ? item.price * rate() : item.price;
-      total += cost;
-      taxeds.push(taxed);
+    for (const item of items) {
+      taxeds.push(item.taxed);
     }
     savedOrders.push({ rate, taxeds });
+    savedOrders2.push({ rate, items });
   }
+  const total = once(() => {
+    let total = 0;
+    for (const { rate, items } of savedOrders2) {
+      for (const item of items) {
+        total += item.taxed ? item.price * rate() : item.price;
+      }
+    }
+    return total;
+  });
   const result = [];
   for (const { rate, taxeds } of savedOrders) {
     const shares = [];
     for (const taxed of taxeds) {
-      shares.push(taxed ? rate() / total : 0);
+      shares.push(taxed ? rate() / total() : 0);
     }
     result.push(shares);
   }
@@ -658,7 +666,7 @@ function labels(region, items) {
   );
 });
 
-test('a total read in both branches of a choice in the second loop is needed whenever that loop takes a step: nothing to report', () => {
+test('a total read in both branches of a choice in the second loop is needed whenever that loop takes a step; read in one branch only, it gets a loop of its own', () => {
   const b = new Builder('giftShares');
   const order = b.uncollect(b.input('orders'));
   const rush = b.yesNo(b.field(order.el, 'rush'));
@@ -670,7 +678,9 @@ test('a total read in both branches of a choice in the second loop is needed whe
   assert.deepEqual(compileDetails(both).eager, []);
   assert.match(compile(both), /result\.push\(order\.gift \? fee\(\) \/ total : order\.price \/ total\);/);
 
-  // Read for gifts only, the total may be added up for nothing (no gifts), and every rush order's fee with it. That is said.
+  // Read for gifts only, the total may not be wanted (no gifts). Riding along in the first loop it would be added up all the
+  // same, and every rush order's fee fetched for it. So it gets a loop of its own, which waits to be asked; the first loop
+  // only saves each order with its fee held.
   const c = new Builder('giftShares');
   const order2 = c.uncollect(c.input('orders'));
   const rush2 = c.yesNo(c.field(order2.el, 'rush'));
@@ -679,7 +689,39 @@ test('a total read in both branches of a choice in the second loop is needed whe
   const cost2 = c.merge([[rush2.yes, c.binary('+', c.field(order2.el, 'price'), fee2)], [rush2.no, c.field(order2.el, 'price')]], { name: 'cost' });
   const total2 = c.sum(c.collect(order2.flow, cost2, { name: 'costs' }), { name: 'total' });
   const one = c.finish({ result: c.collect(order2.flow, c.merge([[gift2.yes, c.binary('/', fee2, total2)], [gift2.no, 0]])) });
-  assert.deepEqual(compileDetails(one).eager, [total2.node]);
+  assert.deepEqual(compileDetails(one).eager, []);
+  const source = compile(one);
+  assert.equal(
+    source.slice(source.indexOf('function giftShares')),
+    `function giftShares(orders) {
+  const savedOrders = [];
+  for (const order of orders) {
+    const fee = once(() => fetchFee(order.id));
+    savedOrders.push({ order, fee });
+  }
+  const total = once(() => {
+    let total = 0;
+    for (const { order, fee } of savedOrders) {
+      total += order.rush ? order.price + fee() : order.price;
+    }
+    return total;
+  });
+  const result = [];
+  for (const { order, fee } of savedOrders) {
+    result.push(order.gift ? fee() / total() : 0);
+  }
+  return result;
+}
+`,
+  );
+  // no gifts: no fee is fetched, rush or not
+  const calls: string[] = [];
+  const fetchFee = (id: number) => (calls.push('fetchFee'), id);
+  const run = new Function('fetchFee', `${source}; return giftShares;`)(fetchFee);
+  assert.deepEqual(run([{ rush: true, gift: false, id: 1, price: 3 }, { rush: false, gift: false, id: 2, price: 4 }]), [0, 0]);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(run([{ rush: true, gift: true, id: 2, price: 3 }, { rush: true, gift: false, id: 5, price: 4 }]), [2 / 14, 0]);
+  assert.deepEqual(calls, ['fetchFee', 'fetchFee']);
 });
 
 test('a split inside a case', () => {
