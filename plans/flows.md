@@ -71,7 +71,49 @@ function allTags(posts) {
 }
 ```
 
-(The compiler does not have the option flow yet, so there is no compiled filter to show.)
+And here is the cross-kind join, the filter: the addresses of the people who have one. Each person's email may be missing. It is opened as an option flow inside the list flow of people, the join makes one flow of the two, and a single collect closes it:
+
+```diagram replyTo
+uncollect1 uncollect
+op1 ".email" (a) -> (out)
+uncollect2 uncollect "uncollect option"
+join1 join
+op2 ".toLowerCase()" (a) -> (out)
+collect1 collect
+"people" -> uncollect1.in
+uncollect1.flow -> join1.outer
+uncollect1.el -> op1.a
+op1.out -> uncollect2.in
+uncollect2.flow -> join1.inner
+uncollect2.el -> op2.a
+join1.out -> collect1.flow
+op2.out -> collect1.el
+collect1.out -> "addresses"
+order wire uncollect1.flow < op1
+order wire uncollect1.flow < wire uncollect2.flow
+order wire uncollect1.flow < op2
+order wire uncollect2.flow < op2
+```
+
+![diagram replyTo](diagrams/replyTo.svg)
+
+Compiled, the list flow is the `for` and the option flow is the `if` inside it. The join again is not a step that runs: it says that the collect's list belongs outside both, so a person with no email simply pushes nothing. ("Missing" is JavaScript's `null` or `undefined`.)
+
+<!-- compiled: replyTo -->
+```js
+function replyTo(people) {
+  const addresses = [];
+  for (const person of people) {
+    const email = person.email;
+    if (email != null) {
+      addresses.push(email.toLowerCase());
+    }
+  }
+  return addresses;
+}
+```
+
+Collected on its own, without the join, the same option flow gives one value per person instead: the address, or nothing. That keeps the gaps where the filter drops them.
 
 ### Sequencing commute (pure flow operation)
 

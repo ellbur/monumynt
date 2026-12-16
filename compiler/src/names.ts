@@ -5,6 +5,11 @@
 // result's name, the entry of `rows` is `row`, a value gathered into `costs`
 // is `cost`, a field read `x.price` is `price`, and anything else is `t1`,
 // `t2`, ...
+//
+// The entry of a `maybe` loop is the very value the loop tested, so the two
+// are one variable: `const coupon = order.coupon; if (coupon != null) { ...
+// coupon.code ... }`. If the program named the entry and not the value, the
+// value takes the entry's name.
 
 import type { Flat, Id, Item, ItemOf } from './il.js';
 import { isIdentifier } from './ops.js';
@@ -23,6 +28,8 @@ export class Names {
   private resultName = new Map<Id, string>();
   /** Unnamed values gathered into a named list, and that list's name: the value of `costs` is a `cost`. */
   private gatheredInto = new Map<Id, string>();
+  /** Unnamed values tested by a `maybe` loop whose entry has a name: that name. */
+  private entryName = new Map<Id, string>();
 
   /**
    * `find` looks a thing up by id. It can be swapped while a rewrite is in
@@ -40,6 +47,7 @@ export class Names {
     const walked = new Set(fn.items.flatMap((n) => (n.kind === 'loop' && 'ref' in n.over ? [n.over.ref] : [])));
     for (const n of fn.items)
       if (n.kind === 'fill' && n.how === 'list' && n.name && 'ref' in n.value && !walked.has(n.id) && !this.gatheredInto.has(n.value.ref)) this.gatheredInto.set(n.value.ref, n.name);
+    for (const n of fn.items) if (n.kind === 'loop' && n.maybe && n.name && 'ref' in n.over && !this.entryName.has(n.over.ref)) this.entryName.set(n.over.ref, n.name);
     for (const r of fn.results) if ('ref' in r.value && isIdentifier(r.name) && !this.resultName.has(r.value.ref)) this.resultName.set(r.value.ref, r.name);
   }
 
@@ -61,6 +69,8 @@ export class Names {
     if (original !== undefined) return this.of(this.find(original));
     // a value held for later goes by the value's own name, and so does what asking for it gives
     if (n.kind === 'def' && (n.op.kind === 'hold' || n.op.kind === 'ask') && 'ref' in n.args[0]) return this.of(this.find(n.args[0].ref));
+    // the entry of a `maybe` loop is the value it tested
+    if (n.kind === 'loop' && n.maybe && 'ref' in n.over) return this.of(this.find(n.over.ref));
     let name = this.names.get(n.id);
     if (name) return name;
     // The entry of a saved list is the value that was saved: it keeps that value's name, if the first loop gave it one.
@@ -68,9 +78,10 @@ export class Names {
     if (was !== undefined && this.has(this.find(was))) return this.of(this.find(was));
     const borrowed = n.kind === 'loop' ? undefined : this.resultName.get(n.id);
     if (n.name) name = this.fresh(n.name);
+    else if (n.kind === 'def' && this.entryName.has(n.id)) name = this.fresh(this.entryName.get(n.id)!);
     else if (borrowed) name = this.fresh(borrowed);
     else if (n.kind === 'loop') name = this.fresh(this.entryHint(n));
-    else if (n.kind === 'fill') name = this.fresh(this.made.saved.has(n.id) ? this.savedHint(n) : n.how === 'sum' ? 'total' : 'list');
+    else if (n.kind === 'fill') name = this.fresh(this.made.saved.has(n.id) ? this.savedHint(n) : n.how === 'sum' ? 'total' : n.how === 'maybe' ? 'found' : 'list');
     else if (n.op.kind === 'field') name = this.fresh(n.op.name);
     else if (singular(this.gatheredInto.get(n.id))) name = this.fresh(singular(this.gatheredInto.get(n.id))!);
     else name = this.fresh('t', true);
@@ -83,6 +94,14 @@ export class Names {
     const name = this.names.get(from);
     if (name !== undefined && !this.names.has(to)) this.names.set(to, name);
     this.names.delete(from);
+  }
+
+  /** Takes back the name given to a thing that turned out not to need a variable. */
+  drop(id: Id) {
+    const name = this.names.get(id);
+    if (name === undefined) return;
+    this.names.delete(id);
+    this.taken.delete(name);
   }
 
   /** Whether a thing already has a variable, or is sure to get one: false for a value so far only written in place. */
@@ -101,7 +120,8 @@ export class Names {
     if (value.kind === 'def' && value.op.kind === 'object') {
       // a record of several values, one per step of the loop: named after the loop's entry
       const entry = this.of(this.find(n.site[n.site.length - 1]));
-      return /^(item|t)\d*$/.test(entry) ? 'saved' : `saved${entry[0].toUpperCase()}${entry.slice(1)}s`;
+      // (one record, not a list of them, when the loop takes one step at most)
+      return /^(item|t)\d*$/.test(entry) ? 'saved' : `saved${entry[0].toUpperCase()}${entry.slice(1)}${n.how === 'maybe' ? '' : 's'}`;
     }
     if (value.kind === 'fill' && value.how === 'list') return 'saved'; // a list of lists
     const of = this.of(value);

@@ -6,9 +6,9 @@ A program in the core language is a diagram: nodes joined by value wires, flow w
 - a transform from a program to a **diagram** (drawn by [`render/`](../render/README.md)),
 - a transform from a program to **JavaScript**, in two halves with a small **intermediate language** between them.
 
-So far it covers the **list flow** (uncollect, collect and join over lists), **case splits** (a value split into cases and merged again), and pure operations on values. No option flow, no commute, no early stop, no threads.
+So far it covers the **list flow** (uncollect, collect and join over lists), the **option flow** (a value that may be missing; joined into a list flow, it filters), **case splits** (a value split into cases and merged again), and pure operations on values. No commute, no early stop, no threads.
 
-[`EXAMPLES.md`](EXAMPLES.md) shows twenty-two programs, each as its diagram, in the intermediate language, and as its compiled code. It is the quickest way to see what this does.
+[`EXAMPLES.md`](EXAMPLES.md) shows twenty-eight programs, each as its diagram, in the intermediate language, and as its compiled code. It is the quickest way to see what this does.
 
 ```
 npm install          # here, and once in ../render (the diagrams are drawn there)
@@ -80,6 +80,8 @@ A program is a list of nodes and a list of named outputs (`src/program.ts`). It 
 
 An `op` is a pure operation, described by the JavaScript it stands for: `a + b`, `fn(a, b)`, `a.name(b)`, `a.name`, `a[b]`, `[a, b]`, `{ key: a }`. One op is built in, because the compiler has to know what it does: `sum`, the total of a list of numbers (see "A sum is a running total").
 
+An `uncollect` and a `collect` each say which kind of flow they are for, `list` or `option`. A list is opened into a list flow, and a list flow is collected into a list. A value that may be missing is opened into an option flow, and an option flow is collected into a value that may be missing. A `join` has no kind of its own: two option flows make an option flow, and with a list flow on either side the result is a list flow. See "An option flow".
+
 A `split` takes one value and nothing else: the value itself says which case it is in. There are two kinds so far. A **yes/no** split has the cases `yes` and `no` (is the value true, as JavaScript's `if` takes it). A **tagged** split is for a record that names its case in a field, like `{ kind: 'circle', radius: 2 }`. See "A case split".
 
 The builder (`src/build.ts`) is the comfortable way to write a program. It hands back typed handles, so TypeScript stops you wiring a flow where a value belongs, and a plain number or string given as an argument becomes a `const` node. Use a handle twice to share a wire.
@@ -98,6 +100,7 @@ Programs that do not make sense are reported here, in plain words, as data (`che
 - **Closing the outer flow first.** Collecting the flow of rows while the value is still inside the flow of cells.
 - **An output still inside a flow.** It has to be collected.
 - **A join of flows that are not directly nested.**
+- **A collect of the wrong kind**: one that says `list` on an option flow, or `option` on a list flow. (The builder reads the kind off the flow, so this only happens to programs written as plain data.)
 - **A value in two cases at once.** Adding a circle's radius to a square's side: no shape is both.
 - **A value still inside a case** where it has to be out of it: an output, or a value collected by a flow from outside the case. It has to be merged first.
 - **A merge that does not close one split exactly**: a case left out, a case twice, or arms from two different splits.
@@ -106,6 +109,8 @@ Programs that do not make sense are reported here, in plain words, as data (`che
 ## The diagram
 
 `toDiagram` writes the program in `render/`'s diagram syntax, one drawn node per program node and one wire per output port. The text can be pasted into a design doc as a ```` ```diagram ```` block; `scripts/examples.ts` shows how to turn it straight into SVG. Inputs and outputs are labels on wire ends. A plain constant that feeds a single op is written into that op's label (`× 9`) instead of being drawn as a box. The transform also asks the layout to keep each flow wire to the left of the boxes inside it.
+
+An option flow is drawn with the same two brackets as a list flow, with "uncollect option" and "collect option" written beside them. How an option flow *should* look different from a list flow is not settled.
 
 A split is a box that names its cases, left to right. Under it each case has its case wire, with the case's value (if it has one) just left of it. A merge is drawn as the cases' values running into one, with each case wire ending beside its value. How these *should* look is not settled; this is a first drawing that keeps the rule that a case wire sits right of its values.
 
@@ -511,7 +516,86 @@ Here only a gift reads the total. With no gift among the orders nothing is fetch
 
 Work done for nothing is now rare. In those same 20,000 hard programs the compiler names something it is not sure about in 7,200, and the count of what actually ran finds real waste in 15 of them (before lists that may not be wanted got loops of their own, it was about 1,700). What the compiler names is a saved list every time: it could not show that everything the first loop worked out, to save, is then read. That report is cautious, not sharp.
 
-Not built: early loop termination (a case wire stopping a flow), filtering, and a "may be missing" kind of split. Those wait for a look at how cases and the option flow meet.
+Not built: early loop termination (a case wire stopping a flow), and a "may be missing" kind of split. The option flow (next section) now covers a value that may be missing; whether a split kind is wanted as well waits for a look at how cases and the option flow meet.
+
+## An option flow
+
+Some values may be missing: an order may have no coupon. An **option uncollect** opens such a value into an option flow and the value known to be there. Whatever is worked out from that value is inside the flow, so it is only worked out when the value is there. A collect closes the flow again and gives one value: the result, or nothing.
+
+```js
+function couponLine(order) {
+  const coupon = order.coupon;
+  return coupon != null ? coupon.code + ': -' + coupon.amount : null;
+}
+```
+
+The point of making it a *flow* is the join. Each person's email, opened as an option flow inside the list flow of people and joined with it, is one flow that takes a step only for a person who has an email. One collect then gathers just those. That is filtering, and no filter node was needed:
+
+```js
+function replyTo(people) {
+  const addresses = [];
+  for (const person of people) {
+    const email = person.email;
+    if (email != null) {
+      addresses.push(email.toLowerCase());
+    }
+  }
+  return addresses;
+}
+```
+
+What the pieces mean:
+
+- **Missing** is JavaScript's `null` or `undefined`. Everything else is there, `0`, `''` and `false` included. The test is `!= null`.
+- **A collect of an option flow** gives the collected value if the flow took its step, and `null` if not.
+- **A join** of a list flow with an option flow inside it is a list flow that skips the steps where the value was missing (the filter above). An option flow with a list flow inside it is a list flow too: no steps at all when the value is missing, so the collected list is empty. Two option flows are an option flow that takes its step only when both values are there.
+- Collecting the option flow *without* joining keeps the gap: a list collected from those results has a `null` where the value was missing.
+
+**In the intermediate language an option flow is a loop** that takes one step at most: `loop coupon in maybe order.coupon:`. Nothing else is new there except a third kind of fill, `maybe`: the one value yielded, or `null`. The filter is a list loop with such a loop inside it and a yield to the outer loop's list, which is how any join is written. So the back end already knew what to do with nearly all of it.
+
+**The back end writes such a loop as an `if`**, and it knows three things about it that are not true of a `for`:
+
+- The entry of the loop is the very value that was tested. So there is one variable for both (`coupon` above), named after the element if the program named that.
+- When all the step does is settle the loop's results, the `if` is written as `? :`, one per result. A result with no name of its own that is used once is written at that use, like any expression.
+- Asking whether a value is there is no work. An option flow with nothing costly in it never waits: it is written where it stands, like arithmetic. One with a call in it waits exactly as a loop does, in the `if` block of the one loop that reads it, or in a `once` cell:
+
+```js
+function couponPrices(coupon, orders) {
+  const prices = [];
+  if (orders.length > 0) {
+    const rate = coupon != null ? couponRate(coupon.code) : null;
+    const factor = 1 - (rate ?? 0);
+    for (const order of orders) {
+      prices.push(order.price * factor);
+    }
+  }
+  return prices;
+}
+```
+
+**A second pass** over an option flow (a result of the flow read back inside it, or a result that may not be wanted and so gets a pass of its own) reads what the first pass saved, as for a list. Only it is not a list: the first pass saves one record or nothing, and the second pass is an `if` on that record.
+
+```js
+  let savedUser = null;
+  if (user != null) {
+    const profile = fetchProfile(user);
+    name = profile.name;
+    savedUser = { profile };
+  }
+  ...
+    badge = savedUser != null ? renderBadge(savedUser.profile) : null;
+```
+
+**Rough spots.** When a *filter* needs a second pass, the first loop saves every step's value, there or not, and the second loop asks again whether each is there. Saving only the ones that are there would read better (see the last example in EXAMPLES.md). Two option flows one inside the other are two nested `if`s even when nothing stands between them; `a != null && b != null` is not written. Nor does the compiler write `?.` or `??` of its own accord (the `??` in `couponPrices` above is an op the program used).
+
+**Not settled: filtering by a test.** An option flow starts from a value that may be missing. A test such as "the order's total is over 100" is a yes/no case, not such a value, and nothing yet turns a case into an option flow. It can be said today by merging to a value that is missing in the `no` case and opening that, which works but is roundabout:
+
+```js
+    const kept = order.total > 100 ? order : null;
+    if (kept != null) {
+      names.push(kept.name);
+    }
+```
 
 ## Choices worth a second look
 
@@ -525,7 +609,9 @@ These are decisions the code had to make that the design docs do not settle.
 - **Which ops are costly is a fixed guess.** Calls and method calls are, except `Math.` functions; nothing else is. A program cannot yet say "this call is cheap" or "this field read is slow".
 - **`sum` is the one op the compiler understands.** It is marked in the program as a built-in op rather than a call, which is a stopgap: the diagram does not yet have a way to draw "keep a running total", so a box is used. Other things that walk a list (a maximum, a count, a `join`) are still opaque calls, and still wait in an `if` they may not need.
 - **"The same steps" is only seen in the simple case.** Two loops over one list, or a loop over a list that another loop filled one entry per step. A pair of nested loops that takes the same steps as another pair is not recognised.
-- **Values are splittable as they are.** The old compiler wired an explicit test into every split. Here the value itself carries its case, as in ML or Haskell, and the test appears only in the JavaScript. JavaScript has no values like that built in, so `how` has to say how the case shows: by being true or not, or by a tag field. A third kind, "may be missing", is the obvious next one and was left until it is clear how it relates to the option flow.
+- **Values are splittable as they are.** The old compiler wired an explicit test into every split. Here the value itself carries its case, as in ML or Haskell, and the test appears only in the JavaScript. JavaScript has no values like that built in, so `how` has to say how the case shows: by being true or not, or by a tag field. A third kind, "may be missing", would be the option flow said as a split; it is not built, and may not be wanted now that the flow is.
+- **A missing value is `null` or `undefined`, and nothing wraps one that is there.** That is how JavaScript code carries "may be missing", and it means opening an option costs nothing. The price: a value that is there and is itself "missing" cannot be told from one that is not there, so an option of an option is just an option. A collect that got nothing gives `null`, never `undefined`.
+- **An option flow is a loop to the compiler, not a kind of split.** It could have been a split with a "there" case and a "missing" case, which would have reused the `? :` and `if`/`else` already there. But a filter is a list flow that *skips steps*, and a case cannot say that; a loop that takes no step can. So the loop it is, and the `? :` is how the back end writes the simplest ones.
 - **A case's value is the whole record,** not a payload taken out of it. `{ kind: 'circle', radius: 2 }` on the circle wire is still that record, read with `.radius`. That is how tagged records are used in JavaScript, and it means entering a case costs nothing.
 - **A value with a tag no case names stops the program,** in the compiled code (`throw new Error(...)` in the `else`) as in the interpreter. Types could rule this out one day; until they do it is checked. It is the one error the compiler writes itself, and like JavaScript's own errors it does not count as something that must happen at a set time: placement assumes it never does.
 - **An `if` chain, not a `switch`,** for a tagged record. A `switch` on the tag with a `default` that throws would say the same and is common JavaScript; it was not built, to keep one statement form for both kinds of split.
@@ -541,7 +627,8 @@ These are decisions the code had to make that the design docs do not settle.
 - `test/random.test.ts` builds 1000 seeded random programs and requires four things of each. The intermediate language means what the diagram means. Compiled code and interpreter agree. The function as rewritten for its second loops still means the same (`lower`, run through the intermediate language's interpreter). And each node runs exactly when it is needed: every arithmetic node is turned into a counting call, the interpreter (which only works a value out when asked) reports the steps in which each one is needed, and the compiled code must run each exactly that many times. That one count catches a value worked out twice, and a value worked out when nothing needed it. Where the compiler reports `eager` nodes the exact count is not required, only "never more than once per step". The inputs include an empty list. The sample is checked to contain nested loops, second loops, saved lists, `if` blocks and `once` cells, and to be mostly exact. (`COUNT=20000 npm test` runs more, with larger programs.)
 - A second set of 1000 random programs has case splits in it: yes/no splits of numbers, tagged splits of records, field reads, merges, and lists opened inside cases. The same four things are required. The records are made so that reading a case's value outside its case would stop the program, not just waste work. Where the compiler reports `twice` nodes, "never more than once per step" is not required of that program.
 - A third set of 1000 is built to have a split inside a flow that needs its own result, the shape where a case's values are saved in a record. The general sets reach that shape in fewer than one program in a thousand, which is too few to trust. The same four things are required, and the sample is checked to contain saved records, most of them without anything worked out twice.
-- `test/cases.test.ts` fixes the JavaScript for the shapes of case split the examples do not show, and counts the costly calls each one makes.
+- Three more sets of 1000 are the same three kinds of program with option flows added: values that may be missing (some there, some not), option flows opened inside list flows and inside each other, joins both ways round, and the feedback shape over an option flow. The same four things are required of each.
+- `test/cases.test.ts` fixes the JavaScript for the shapes of case split the examples do not show, and counts the costly calls each one makes. `test/options.test.ts` does the same for option flows.
 
 ## Layout of the code
 
@@ -572,5 +659,5 @@ src/examples.ts    the example programs
 src/figures.ts     the programs shown in the design docs, beyond the examples
 scripts/examples.ts  writes EXAMPLES.md
 scripts/compiled.ts  writes the compiled code (and matching diagrams) into plans/*.md
-test/              examples, the intermediate language, placement cases, case splits, checker messages, random programs
+test/              examples, the intermediate language, placement cases, case splits, option flows, checker messages, random programs
 ```

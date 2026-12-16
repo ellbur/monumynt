@@ -18,7 +18,7 @@
 //
 // Sharing is by handle: use one handle twice and both uses are one wire.
 
-import { casePort, type BinaryOperator, type Json, type Node, type NodeId, type NodeOp, type Program, type Ref, type UnaryOperator } from './program.js';
+import { casePort, flowKind, type BinaryOperator, type Json, type Node, type NodeId, type NodeOp, type Program, type Ref, type UnaryOperator } from './program.js';
 
 export type Value = Ref & { readonly kind: 'value' };
 export type Flow = Ref & { readonly kind: 'flow' };
@@ -127,14 +127,33 @@ export class Builder {
     return { flow: { node: id, port: 'flow', kind: 'flow' }, el: this.value(id, 'el') };
   }
 
-  /** Closes a flow, gathering `value` into a list. */
+  /**
+   * Opens a value that may be missing (`null` or `undefined`) into an option
+   * flow, and `el`, the same value known to be there. What is worked out
+   * from `el` is only worked out when the value is there.
+   */
+  option(source: Arg, opts: { name?: string; within?: Flow | Case } = {}): { flow: Flow; el: Value } {
+    const id = this.id('uncollect');
+    this.nodes.push({
+      id, kind: 'uncollect', flow: 'option', source: this.arg(source),
+      ...(opts.within ? { within: plain(opts.within) } : {}),
+      ...(opts.name ? { name: opts.name } : {}),
+    });
+    return { flow: { node: id, port: 'flow', kind: 'flow' }, el: this.value(id, 'el') };
+  }
+
+  /**
+   * Closes a flow. A list flow gathers `value` into a list. An option flow
+   * gives `value` if the flow took its step, and `null` if it did not.
+   */
   collect(flow: Flow, value: Arg, opts: { name?: string } = {}): Value {
     const id = this.id('collect');
-    this.nodes.push({ id, kind: 'collect', how: 'list', flow: plain(flow), value: this.arg(value), ...opts });
+    const how = flowKind(flow, (node) => this.nodes.find((n) => n.id === node));
+    this.nodes.push({ id, kind: 'collect', how, flow: plain(flow), value: this.arg(value), ...opts });
     return this.value(id);
   }
 
-  /** Two nested flows become one. */
+  /** Two nested flows become one. A list flow with an option flow inside it keeps only the steps where the value was there. */
   join(outer: Flow, inner: Flow): Flow {
     const id = this.id('join');
     this.nodes.push({ id, kind: 'join', outer: plain(outer), inner: plain(inner) });

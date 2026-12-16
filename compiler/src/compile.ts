@@ -6,8 +6,12 @@
 // write:
 //
 //   a loop         is a `for ... of` loop
+//   a `maybe` loop (one step if its value is there, none if it is missing)
+//                  is `if (value != null) { ... }`, or `value != null ? x :
+//                  null` when the step only settles what the loop hands back
 //   a fill         is a list declared before the loop and a `push` inside it
-//                  (or, for a sum, a `let` and a `+=`)
+//                  (or, for a sum, a `let` and a `+=`; for a `maybe` fill,
+//                  a `let` that starts as `null` and an assignment)
 //   a definition   is an expression: written where it is used if it is used
 //                  once, otherwise a `const`
 //   a choice       between the cases of a split is `test ? a : b`, or an
@@ -45,6 +49,12 @@
 //    goes in an `if (list.length > 0)` block with the loop, or, where one
 //    `if` cannot say it, in a `once` cell that works the value out the
 //    first time it is asked for. A whole loop can wait in either, too.
+//
+// A `maybe` loop goes through all of the above as any loop does. What is
+// particular to it: its entry is the value it tested (`entriesAsValues`);
+// asking whether a value is there is no work, so one with nothing costly in
+// it never waits (`free`); and for a second pass it saves one record or
+// nothing, which a `maybe` loop reads back (`oneEach`, and store.ts).
 //
 // Ops are taken to be pure, so leaving one out when nothing uses it changes
 // nothing. A JavaScript exception is not part of the language: only cost
@@ -233,7 +243,7 @@ class Compiler {
   }
 
   constructor(fn: Fn) {
-    this.fn = flatten(fn);
+    this.fn = entriesAsValues(flatten(fn));
     this.t = table(this.fn);
     this.names = new Names(this.fn, (id) => this.t.item(id), this.made);
   }
@@ -360,6 +370,8 @@ class Compiler {
       u.usesInside.forEach(pin);
     }
     for (const l of new Set(loops.values())) count(l.source);
+    // The entry of a `maybe` loop is the value it tested: read in the body, that value needs a name out here.
+    for (const l of new Set(loops.values())) if (t.loop(l.loop).maybe && (this.users.get(l.loop) ?? []).length) pin(l.source);
     wanted.values.forEach(wanted.values.length > 1 ? pin : count);
     // A loop in an `if` block needs its list by name, for the test.
     for (const l of new Set(loops.values())) if (this.guarded.has(l.loop)) pin(l.source);
@@ -368,10 +380,14 @@ class Compiler {
       !this.branched(u.item.id) &&
       (isAs(u.item) || isHold(u.item) || this.folded(u.item.id) || (!u.item.name && !pinned.has(u.key) && usedHere.get(u.key) === 1 && !this.isLazy(u.item.id)));
 
+    /** What a `maybe` loop hands back, where that is written at its one use instead of in a variable: `coupon != null ? coupon.code : null`. */
+    const written = new Map<Id, js.Expr>();
     const value = (v: Val): js.Expr => {
       if ('lit' in v) return js.lit(v.lit);
       const n = t.item(v.ref);
+      if (written.has(n.id)) return written.get(n.id)!;
       if (n.kind === 'def' && n.op.kind === 'as') return value(n.args[0]); // the same value, known to be in a case
+      if (n.kind === 'loop' && n.maybe) return value(n.over); // the same value, known to be there
       if (n.kind === 'def' && n.op.kind === 'hold') return this.cellOf(n.args[0], value); // the cell itself, not what it works out
       if (this.made.fieldOf.has(n.id) && this.unpacked.has(this.made.fieldOf.get(n.id)!.loop)) return js.id(this.nameOf(n)); // unpacked in the loop header
       if (n.kind === 'def' && this.inPlace(n.id)) return this.expression(n, value); // only reads what is remembered already: no cell of its own
@@ -409,6 +425,7 @@ class Compiler {
       if (u.kind === 'push') {
         const k = u.item as Fill;
         if (k.how === 'sum') into.push({ t: 'add', name: this.nameOf(k), value: value(k.value) });
+        else if (k.how === 'maybe') into.push({ t: 'assign', name: this.nameOf(k), value: value(k.value) });
         else into.push({ t: 'expr', expr: { t: 'call', callee: { t: 'member', object: js.id(this.nameOf(k)), name: 'push' }, args: [value(k.value)] } });
       } else if (!inline(u) && !this.inPlace(u.item.id)) {
         const init = this.expression(u.item as Def, value);
@@ -484,27 +501,60 @@ class Compiler {
       l.targets.flatMap(dependencies).forEach(emit);
       // The fills that begin here: those this loop declares.
       const fills = l.targets.map((u) => u.item as Fill).filter((k) => k.outside === depth);
-      for (const k of fills) {
-        if (k.how === 'sum') cell.push({ t: 'let', name: this.nameOf(k), init: js.lit(0) });
-        else cell.push({ t: 'const', name: this.nameOf(k), init: { t: 'array', items: [] } });
-      }
-      // A loop over saved records unpacks them in its header: `for (const { order, cost } of saved)`.
-      const fields = this.unpacked.get(l.loop);
-      const binding = fields
-        ? `{ ${fields.map((f) => [f.key, this.nameOf(t.item(f.def))]).map(([key, name]) => (key === name ? key : `${key}: ${name}`)).join(', ')} }`
-        : this.nameOf(t.loop(l.loop));
-      inside.push({ t: 'forOf', binding, iterable: value(l.source), body: this.body([...path, l.loop], inner(l)) });
-      if (guard) {
-        // `if (list.length > 0) { what only the loop needs; the loop }`
-        open.delete(`if:${l.loop}`);
-        cell.push({ t: 'if', test: { t: 'binary', op: '>', left: { t: 'member', object: value(l.source), name: 'length' }, right: js.lit(0) }, body: inside });
+      const declare = (k: Fill): js.Stmt =>
+        k.how === 'sum'
+          ? { t: 'let', name: this.nameOf(k), init: js.lit(0) }
+          : k.how === 'maybe'
+            ? { t: 'let', name: this.nameOf(k), init: js.lit(null) }
+            : { t: 'const', name: this.nameOf(k), init: { t: 'array', items: [] } };
+      if (t.loop(l.loop).maybe) {
+        // A loop that takes one step at most is an `if`: `if (coupon != null) { the step }`. What only
+        // the step needs goes in that same `if`: nothing has to be worked out before the body, since
+        // the body runs once.
+        const step = this.body([...path, l.loop], inner(l));
+        const test: js.Expr = { t: 'there', arg: value(l.source) };
+        const settled = new Map(step.flatMap((s) => (s.t === 'assign' ? [[s.name, s.value] as [string, js.Expr]] : [])));
+        const waiting = guard ? inside : [];
+        if (!waiting.length && step.length === fills.length && fills.every((k) => k.how === 'maybe' && settled.has(this.nameOf(k)))) {
+          // all the step does is settle what the loop hands back: `const code = coupon != null ? coupon.code : null;`
+          const choice = (k: Fill): js.Expr => ({ t: 'cond', test, then: settled.get(this.nameOf(k))!, otherwise: js.lit(null) });
+          // One value with no name of its own, used once, in this block: written at that use, as any such expression is.
+          const only = fills.length === 1 && !celled && !fills[0].name ? `target:${fills[0].id}` : undefined;
+          if (only !== undefined && !pinned.has(only) && usedHere.get(only) === 1) {
+            written.set(fills[0].id, choice(fills[0]));
+            this.names.drop(fills[0].id);
+          } else for (const k of fills) cell.push({ t: 'const', name: this.nameOf(k), init: choice(k) });
+          if (guard) open.delete(`if:${l.loop}`);
+        } else {
+          for (const k of fills) cell.push(declare(k));
+          if (guard) open.delete(`if:${l.loop}`);
+          cell.push({ t: 'if', test, body: [...waiting, ...step] });
+        }
+      } else {
+        for (const k of fills) cell.push(declare(k));
+        // A loop over saved records unpacks them in its header: `for (const { order, cost } of saved)`.
+        const fields = this.unpacked.get(l.loop);
+        const binding = fields
+          ? `{ ${fields.map((f) => [f.key, this.nameOf(t.item(f.def))]).map(([key, name]) => (key === name ? key : `${key}: ${name}`)).join(', ')} }`
+          : this.nameOf(t.loop(l.loop));
+        inside.push({ t: 'forOf', binding, iterable: value(l.source), body: this.body([...path, l.loop], inner(l)) });
+        if (guard) {
+          // `if (list.length > 0) { what only the loop needs; the loop }`
+          open.delete(`if:${l.loop}`);
+          cell.push({ t: 'if', test: { t: 'binary', op: '>', left: { t: 'member', object: value(l.source), name: 'length' }, right: js.lit(0) }, body: inside });
+        }
       }
       if (celled) {
         // `const total = once(() => { ...; the loop; return total; })`
         open.delete(`cell:${l.loop}`);
         const made = fills.map((k) => this.nameOf(k));
-        cell.push({ t: 'return', expr: made.length === 1 ? js.id(made[0]) : { t: 'object', props: made.map((name) => [name, js.id(name)] as [string, js.Expr]) } });
-        around.push({ t: 'cell', name: this.cellName(l.loop), wrap: this.once(), body: cell });
+        const only = cell.length === 1 && cell[0].t === 'const' && made.length === 1 && cell[0].name === made[0] ? cell[0].init : undefined;
+        // (one expression and nothing else: `const code = once(() => coupon != null ? fetchCode(coupon) : null);`)
+        if (only) around.push({ t: 'const', name: this.cellName(l.loop), init: { t: 'call', callee: js.id(this.once()), args: [{ t: 'arrow', body: only }] } });
+        else {
+          cell.push({ t: 'return', expr: made.length === 1 ? js.id(made[0]) : { t: 'object', props: made.map((name) => [name, js.id(name)] as [string, js.Expr]) } });
+          around.push({ t: 'cell', name: this.cellName(l.loop), wrap: this.once(), body: cell });
+        }
       }
     };
     for (const v of wanted.values) {
@@ -708,7 +758,7 @@ class Compiler {
       for (const h of n.site.slice(n.outside)) {
         this.costly(this.t.loop(h).over, at, found, seen);
         at = [...at, `@${h}`];
-        found.set(h, [...(found.get(h) ?? []), at]);
+        if (!this.t.loop(h).maybe) found.set(h, [...(found.get(h) ?? []), at]); // (asking whether a value is there is no work)
       }
       this.costly(n.value, at, found, seen);
     } else if (n.kind === 'def') {
@@ -744,7 +794,7 @@ class Compiler {
     for (const h of k.site.slice(k.site.indexOf(loop) + 1)) {
       this.costly(this.t.loop(h).over, at, found, seen);
       at = [...at, `@${h}`];
-      found.set(h, [...(found.get(h) ?? []), at]);
+      if (!this.t.loop(h).maybe) found.set(h, [...(found.get(h) ?? []), at]);
     }
     return this.costly(k.value, at, found, seen);
   }
@@ -757,8 +807,18 @@ class Compiler {
   private sameSteps(loop: Id): string {
     const u = this.t.loop(loop), depth = u.in.length;
     const source = 'ref' in u.over ? this.t.item(u.over.ref) : undefined;
-    if (source?.kind === 'fill' && source.how === 'list' && source.site.length === source.outside + 1 && source.outside === depth) return this.sameSteps(source.site[source.outside]);
-    return `${'ref' in u.over ? u.over.ref : JSON.stringify(u.over.lit)}@${depth}`;
+    if (source?.kind === 'fill' && this.oneEach(source, u) && source.site.length === source.outside + 1 && source.outside === depth) return this.sameSteps(source.site[source.outside]);
+    return `${'ref' in u.over ? u.over.ref : JSON.stringify(u.over.lit)}${u.maybe ? '?' : ''}@${depth}`;
+  }
+
+  /**
+   * Whether a loop over what `source` gathered takes one step for each value
+   * yielded to it: a list loop over a list, or a `maybe` loop over the one
+   * record a first `maybe` loop saved (the compiler made that record, so it
+   * is there whenever that loop took its step).
+   */
+  private oneEach(source: Fill, reader: ItemOf<'loop'>): boolean {
+    return reader.maybe ? source.how === 'maybe' && this.made.saved.has(source.id) : source.how === 'list';
   }
 
   /**
@@ -794,7 +854,10 @@ class Compiler {
     return this.loose(loop).filter((k) => {
       // Not a loss if the value it gathers is worked out on every step anyway, for something
       // that is wanted whenever the loop runs: then the push costs nothing.
-      const madeAnyway = 'lit' in k.value || (this.live.has(k.value.ref) && (!isOp(this.t.item(k.value.ref)) || this.needOf(k.value.ref, true) === 'always'));
+      // (Only said of a yield in the loop's own body. One inside a loop further in is made by that
+      // loop, which is work the next check counts: the inner loop, and the list it walks.)
+      const direct = k.site[k.site.length - 1] === loop;
+      const madeAnyway = direct && ('lit' in k.value || (this.live.has(k.value.ref) && (!isOp(this.t.item(k.value.ref)) || this.needOf(k.value.ref, true) === 'always')));
       // Nor if filling it takes no costly work beyond what the loop's wanted lists take anyway:
       // a total of fees that a saved record holds too, each in its case.
       // Nor if each piece of that work is either of those, or is only done on a step where the list is read.
@@ -839,7 +902,7 @@ class Compiler {
   private stepsOf(r: Id): Id | undefined {
     const from = [...this.sources(this.t.loop(r).over)];
     const list = from.length === 1 ? this.t.item(from[0]) : undefined;
-    return list?.kind === 'fill' && list.how === 'list' && list.site.length === list.outside + 1 ? list.site[list.outside] : undefined;
+    return list?.kind === 'fill' && this.oneEach(list, this.t.loop(r)) && list.site.length === list.outside + 1 ? list.site[list.outside] : undefined;
   }
 
   /** The cases a need stands for, if it is simply "in these cases": none for 'always'. */
@@ -1035,10 +1098,29 @@ class Compiler {
     for (const one of this.pulls(loop)) need = this.both(need, one);
     this.asking.delete(loop);
     need ??= 'always';
+    // a `maybe` loop with no costly work in it never waits, any more than arithmetic does
+    if (this.free(loop)) need = 'always';
     this.loopNeeds.set(loop, need);
     return need;
   }
   private asking = new Set<Id>();
+
+  /**
+   * Whether a loop can run without anyone being able to tell: it is a
+   * `maybe` loop (asking whether a value is there is no work), and what it
+   * hands back brings no costly work with it, inside the loop or outside.
+   * Not so if any of that only exists in one case of a split: then running
+   * it in another case is wrong, however cheap.
+   */
+  private free(loop: Id): boolean {
+    let is = this.frees.get(loop);
+    if (is === undefined) {
+      is = this.t.loop(loop).maybe === true && (this.filling.get(loop) ?? []).every((k) => !this.bound(k.id) && this.costly({ ref: k.id }).size === 0);
+      this.frees.set(loop, is);
+    }
+    return is;
+  }
+  private frees = new Map<Id, boolean>();
 
   /** Each separate reason a loop runs: the reasons its lists are needed. */
   private pulls(loop: Id): Need[] {
@@ -1683,11 +1765,11 @@ class Compiler {
     const n = this.t.item(v.ref);
     const all = (x: Val) => this.sources(x).forEach((id) => found.add(id));
     if (n.kind === 'loop') {
-      // the entry of a list: what was yielded to it
+      // the entry of a list: what was yielded to it. (Of a `maybe` loop: the record a first loop saved, or else the value itself.)
       for (const id of this.sources(n.over)) {
         const list = this.t.item(id);
-        if (list.kind === 'fill' && list.how === 'list') all(list.value);
-        else found.add(n.id);
+        if (list.kind === 'fill' && this.oneEach(list, n)) all(list.value);
+        else found.add(n.maybe ? id : n.id);
       }
     } else if (n.kind === 'def' && n.op.kind === 'field') {
       // (a record without the field is another case's: not the one this reads)
@@ -2147,7 +2229,8 @@ class Compiler {
     for (const [loop, fields] of this.made.fields) {
       const used = fields.filter((f) => live.has(f.def)).sort((x, y) => x.at - y.at);
       const whole = [...live].some((id) => !used.some((f) => f.def === id) && reads(this.t.item(id)).some((v) => 'ref' in v && v.ref === loop));
-      if (used.length && !whole) this.unpacked.set(loop, used);
+      // (a `maybe` loop has no header to unpack in: its record is read field by field, `saved.rate`)
+      if (used.length && !whole && !this.t.loop(loop).maybe) this.unpacked.set(loop, used);
     }
     return this.fn;
   }
@@ -2171,6 +2254,31 @@ class Compiler {
     });
     return { t: 'function', name: fn.name, params, body };
   }
+}
+
+/**
+ * The entry of a `maybe` loop is the very value the loop tested, so a read
+ * of the entry is written as a read of that value. Nothing changes in what
+ * the function means: the read is still in the loop's body, so it still
+ * only happens when the value is there. What it saves is a special case
+ * everywhere else: the value sits outside the loop, where a second loop can
+ * read it without anything being saved for it.
+ *
+ * (A `maybe` loop the back end makes later, over a record a first loop
+ * saved, keeps its entry: that entry is the record.)
+ */
+function entriesAsValues(fn: Flat): Flat {
+  const tested = new Map<Id, Val>(fn.items.flatMap((n) => (n.kind === 'loop' && n.maybe ? [[n.id, n.over] as [Id, Val]] : [])));
+  if (!tested.size) return fn;
+  const fix = (v: Val): Val => {
+    while ('ref' in v && tested.has(v.ref)) v = tested.get(v.ref)!;
+    return v;
+  };
+  return {
+    ...fn,
+    items: fn.items.map((n) => (n.kind === 'def' ? { ...n, args: n.args.map(fix) } : n.kind === 'loop' ? { ...n, over: fix(n.over) } : n.kind === 'fill' ? { ...n, value: fix(n.value) } : n)),
+    results: fn.results.map((r) => ({ ...r, value: fix(r.value) })),
+  };
 }
 
 /**

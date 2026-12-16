@@ -889,3 +889,197 @@ function giftPostage(orders) {
 ```
 
 Sample run: `giftPostage([{ name: 'kettle', gift: false, region: 'north', price: 30 }, { name: 'scarf', gift: true, region: 'south', price: 5 }, { name: 'lamp', gift: false, region: 'north', price: 45 }])` gives `{ names: ['kettle', 'scarf', 'lamp'], shares: [0, 0.3125, 0] }`.
+
+## A value that may be missing
+
+An order may or may not have a coupon. The option uncollect opens the value that may be missing into an option flow and the value known to be there. What is worked out from that value is only worked out when the coupon is there, and the collect closes the flow again: the line, or nothing. "Missing" is JavaScript's `null` or `undefined`, so the test is `!= null`, and a collect that got nothing gives `null`. An option flow takes one step at most, so its loop is an `if`. Here all the step does is settle one value, and the `if` is written as `? :`. The value the option flow hands on is the very value that was tested, so the two share one variable.
+
+![couponLine](diagrams/couponLine.svg)
+
+```
+couponLine(order):
+  line (maybe) <- loop coupon in maybe order.coupon:
+      yield line: coupon.code + ': -' + coupon.amount
+  return line
+```
+
+```js
+function couponLine(order) {
+  const coupon = order.coupon;
+  return coupon != null ? coupon.code + ': -' + coupon.amount : null;
+}
+```
+
+Sample run: `couponLine({ id: 7, coupon: { code: 'SPRING', amount: 5 } })` gives `'SPRING: -5'`.
+
+## Filtering: a list flow with an option flow inside it
+
+The addresses of the people who have one. There is no filter node: each person's email is opened as an option flow inside the list flow, and the join makes one flow of the two. That flow takes a step only for a person whose email is there, so the one collect gathers only those. In the code the list is declared outside both, and the push sits inside the `if` inside the `for`.
+
+![replyTo](diagrams/replyTo.svg)
+
+```
+replyTo(people):
+  addresses <- loop person in people:
+      loop email in maybe person.email:
+          yield addresses: email.toLowerCase()
+  return addresses
+```
+
+```js
+function replyTo(people) {
+  const addresses = [];
+  for (const person of people) {
+    const email = person.email;
+    if (email != null) {
+      addresses.push(email.toLowerCase());
+    }
+  }
+  return addresses;
+}
+```
+
+Sample run: `replyTo([{ name: 'Ada', email: 'Ada@Example.org' }, { name: 'Bo' }, { name: 'Cy', email: null }, { name: 'Di', email: 'DI@example.org' }])` gives `['ada@example.org', 'di@example.org']`.
+
+## An option inside an option
+
+The user may be missing, and a user that is there may have no address. Two option flows, one inside the other, joined into one option flow: it takes its step only when both values are there. The collect gives the city, or nothing if either was missing.
+
+![homeCity](diagrams/homeCity.svg)
+
+```
+homeCity(user):
+  city (maybe) <- loop user in maybe user:
+      loop address in maybe user.address:
+          yield city: address.city
+  return city
+```
+
+```js
+function homeCity(user) {
+  let city = null;
+  if (user != null) {
+    const address = user.address;
+    if (address != null) {
+      city = address.city;
+    }
+  }
+  return city;
+}
+```
+
+Sample run: `homeCity({ name: 'Ada', address: { city: 'Lyon' } })` gives `'Lyon'`.
+
+## A list inside an option
+
+The other way round: a list flow inside an option flow. Joined, they are a list flow again, so the collect gives a list. With no team it is the empty list: the option flow takes no step, so nothing is ever pushed.
+
+![memberNames](diagrams/memberNames.svg)
+
+```
+memberNames(team):
+  names <- loop team in maybe team:
+      loop member in team.members:
+          yield names: member.name
+  return names
+```
+
+```js
+function memberNames(team) {
+  const names = [];
+  if (team != null) {
+    for (const member of team.members) {
+      names.push(member.name);
+    }
+  }
+  return names;
+}
+```
+
+Sample run: `memberNames({ members: [{ name: 'Ada' }, { name: 'Bo' }] })` gives `['Ada', 'Bo']`.
+
+## Work behind an option waits like any other
+
+The coupon's rate is looked up with a call, and only if there is a coupon: the call is in the option flow. The rate is then only used inside the loop over the orders. With no orders nothing needs it, so the whole `? :` goes in the `if` block with the loop, exactly as a value outside any flow would. An option flow with nothing costly in it would not wait: asking whether a value is there is no work, any more than arithmetic is.
+
+![couponPrices](diagrams/couponPrices.svg)
+
+```
+couponPrices(coupon, orders):
+  rate (maybe) <- loop coupon in maybe coupon:
+      yield rate: couponRate(coupon.code)
+  factor = 1 - (rate ?? 0)
+  prices <- loop order in orders:
+      yield prices: order.price * factor
+  return prices
+```
+
+```js
+function couponPrices(coupon, orders) {
+  const prices = [];
+  if (orders.length > 0) {
+    const rate = coupon != null ? couponRate(coupon.code) : null;
+    const factor = 1 - (rate ?? 0);
+    for (const order of orders) {
+      prices.push(order.price * factor);
+    }
+  }
+  return prices;
+}
+```
+
+Sample run: `couponPrices({ code: 'SPRING' }, [{ price: 40 }, { price: 10 }])` gives `[30, 7.5]`.
+
+## A filter that needs its own total
+
+Each tip as a share of all the tips, for the orders that left one. The total needs every tip before any share can be worked out, so there are two loops, as in the examples further up. The first loop saves each order's tip, there or not, and the second loop walks what was saved and asks again whether each one is there. (Saving only the tips that are there, so that the second loop need not ask, would read better. The compiler does not do that yet.)
+
+![tipShares](diagrams/tipShares.svg)
+
+```
+tipShares(orders):
+  tips, total (sum), shares <- loop order in orders:
+      loop tip in maybe order.tip:
+          yield tips: tip
+          yield total: tip
+          yield shares: tip / total
+  return shares
+```
+
+After the back end gives loops of their own to what cannot share one:
+
+```
+tipShares(orders):
+  total (sum), tips <- loop order in orders:
+      tip = order.tip
+      loop tip in maybe tip:
+          yield total: tip
+      yield tips: tip
+  shares <- loop tip in tips:
+      loop tip in maybe tip:
+          yield shares: tip / total
+  return shares
+```
+
+```js
+function tipShares(orders) {
+  let total = 0;
+  const tips = [];
+  for (const order of orders) {
+    const tip = order.tip;
+    if (tip != null) {
+      total += tip;
+    }
+    tips.push(tip);
+  }
+  const shares = [];
+  for (const tip of tips) {
+    if (tip != null) {
+      shares.push(tip / total);
+    }
+  }
+  return shares;
+}
+```
+
+Sample run: `tipShares([{ id: 1, tip: 2 }, { id: 2 }, { id: 3, tip: 6 }])` gives `[0.25, 0.75]`.

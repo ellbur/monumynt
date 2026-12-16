@@ -4,9 +4,12 @@
 // means. Each node becomes one piece:
 //
 //   an op          a definition, in the block for the flows its wire is inside
-//   an uncollect   a loop, in the block for the flows around it
+//   an uncollect   a loop, in the block for the flows around it. An option
+//                  flow is a loop too: one that takes a step if its value
+//                  is there, and none if it is missing
 //   a collect      a fill of the outermost loop its flow wire covers, and a
-//                  yield in the body of the innermost
+//                  yield in the body of the innermost. Of a list flow, a
+//                  list; of an option flow, the one value or nothing
 //   a sum          the same, kept as a running total instead of a list
 //   a join         nothing of its own: it only decided where a yield is written
 //   a split        an `as` definition for each case that hands on a value
@@ -50,7 +53,7 @@ export function toIL(program: Program): Fn {
   const loops = new Map<string, { at: number; entry: Loop }>();
   for (const n of program.nodes) {
     if (n.kind !== 'uncollect') continue;
-    const loop = { at: Infinity, entry: { kind: 'loop' as const, id: n.id, ...named(n.name), over: val(n.source), fills: [], body: [] } };
+    const loop = { at: Infinity, entry: { kind: 'loop' as const, id: n.id, ...named(n.name), over: val(n.source), ...(n.flow === 'option' ? { maybe: true as const } : {}), fills: [], body: [] } };
     loops.set(n.id, loop);
     entries(blockOf({ node: n.id, port: 'el' }).slice(0, -1)).push(loop);
   }
@@ -71,7 +74,7 @@ export function toIL(program: Program): Fn {
    */
   const sum = (n: NodeOf<'op'>, at: number) => {
     const list = a.node(n.args[0].node);
-    if (list.kind === 'collect') return fill(n.id, n.name, 'sum', a.flowWire(list.flow), val(list.value), at);
+    if (list.kind === 'collect' && list.how === 'list') return fill(n.id, n.name, 'sum', a.flowWire(list.flow), val(list.value), at);
     const each = `${n.id}:each`, stack = blockOf({ node: n.id, port: 'out' });
     const loop = { at, entry: { kind: 'loop' as const, id: each, over: val(n.args[0]), fills: [], body: [] } };
     loops.set(each, loop);
@@ -102,7 +105,7 @@ export function toIL(program: Program): Fn {
         break;
       }
       case 'collect':
-        fill(n.id, n.name, n.how, a.flowWire(n.flow), val(n.value), at);
+        fill(n.id, n.name, n.how === 'option' ? 'maybe' : 'list', a.flowWire(n.flow), val(n.value), at);
         break;
     }
   });

@@ -15,7 +15,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { analyze, check, compile, compileDetails, inputRefs, interpret, interpretIL, lower, toIL, type Node, type Program, type Ref } from '../src/index.js';
+import { analyze, check, compile, compileDetails, flowKind, inputRefs, interpret, interpretIL, lower, toIL, type Node, type Program, type Ref } from '../src/index.js';
 import { externs } from '../src/examples.js';
 import { run } from '../src/run.js';
 
@@ -37,6 +37,14 @@ interface Typed {
   record?: boolean;
   /** For a record on a case's wire: the case it is known to be in. */
   tag?: string;
+  /**
+   * The value may be missing (`null`). A list or a record that may be
+   * missing is only ever opened into an option flow: anything else would
+   * stop the program. A number that may be missing is used like any other,
+   * since arithmetic on `null` gives a number in the interpreter and in the
+   * compiled code alike.
+   */
+  maybe?: boolean;
 }
 
 /**
@@ -50,10 +58,13 @@ const inputs = {
   xs: [1, 2, 3], ys: [4, 5], grid: [[1, 2], [3], [], [4, 5, 6]], k: 10, none: [], zero: 0,
   pieces: [piece('a', 'l', 2, [1, 2]), piece('b', 'r', 0, []), piece('c', 'l', 5, [3]), piece('a', 'r', 7, [4, 5, 6])],
   piece: piece('b', 'l', 3, [7, 8]),
+  // for option flows: values that are there, values that are missing, and lists of both
+  some: 6, nothing: null, gaps: [3, null, 0, null, 8], maybeList: [2, 9], noList: null,
+  maybePieces: [piece('c', 'r', 4, [1]), null, piece('a', 'l', 1, [2, 3]), null],
 };
 const TAGS = { kind: ['a', 'b', 'c'], side: ['l', 'r'] };
 
-function randomProgram(seed: number, size: number, cases: boolean | 'feedback' = false): Program {
+function randomProgram(seed: number, size: number, cases: boolean | 'feedback' = false, options = false): Program {
   const rand = rng(seed);
   const pick = <T>(xs: T[]): T => xs[Math.floor(rand() * xs.length)];
   const out = (node: string, port = 'out'): Ref => ({ node, port });
@@ -72,7 +83,20 @@ function randomProgram(seed: number, size: number, cases: boolean | 'feedback' =
     nodes.push({ id: 'zero', kind: 'input', name: 'zero' }, { id: 'pieces', kind: 'input', name: 'pieces' }, { id: 'piece', kind: 'input', name: 'piece' }); // `zero`: a number that is "no" when split
     values.push({ ref: out('zero'), depth: 0 }, { ref: out('pieces'), depth: 1, record: true }, { ref: out('piece'), depth: 0, record: true });
   }
+  if (options) {
+    for (const name of ['some', 'nothing', 'gaps', 'maybeList', 'noList']) nodes.push({ id: name, kind: 'input', name });
+    values.push({ ref: out('some'), depth: 0, maybe: true }, { ref: out('nothing'), depth: 0, maybe: true }, { ref: out('gaps'), depth: 1 });
+    values.push({ ref: out('maybeList'), depth: 1, maybe: true }, { ref: out('noList'), depth: 1, maybe: true });
+    if (cases) {
+      // a list of records, some missing: its entries are records that may be missing
+      nodes.push({ id: 'maybePieces', kind: 'input', name: 'maybePieces' }, { id: 'maybeEach', kind: 'uncollect', flow: 'list', source: out('maybePieces') });
+      values.push({ ref: out('maybeEach', 'el'), depth: 0, record: true, maybe: true });
+    }
+  }
   const flows: Ref[] = [];
+  if (options && cases) flows.push(out('maybeEach', 'flow'));
+  /** The kind of flow on a flow wire made so far. */
+  const kindOf = (f: Ref) => flowKind(f, (id) => nodes.find((n) => n.id === id));
   /** The splits made so far, each with its case wires. */
   const splits: Array<{ id: string; cases: Ref[] }> = [];
   const of = (depth: (d: number) => boolean) => values.filter((v) => depth(v.depth));
@@ -103,12 +127,15 @@ function randomProgram(seed: number, size: number, cases: boolean | 'feedback' =
     let node!: Node, made: Typed | undefined, flow: Ref | undefined, loose = false;
     const before: Array<{ node: Node; made?: Typed }> = [];
     const also: Typed[] = [];
-    const numbers = of((d) => d === 0).filter((v) => !v.record), lists = of((d) => d >= 1), records = of((d) => d === 0).filter((v) => v.record);
+    // (a list or a record that may be missing is not one yet: only an option flow may open it)
+    const numbers = of((d) => d === 0).filter((v) => !v.record), lists = of((d) => d >= 1).filter((v) => !v.maybe), records = of((d) => d === 0).filter((v) => v.record && !v.maybe);
     /** Flow wires and case wires a new uncollect or split could be opened within, given where its source is. */
     const around = (source: Ref) => [...flows.filter((f) => related(a.flowWire(f).stack, a.stack(source))), ...splits.flatMap((s) => s.cases).filter((c) => related(a.caseWire(c), a.stack(source)))];
     const kinds = ['op', 'op', 'op', 'uncollect', 'uncollect', 'uncollect', 'collect', 'collect', 'collect', 'collect', 'join', 'join', 'sum', 'sum', 'length', 'feedback'];
     if (cases) kinds.push('yesNo', 'tagged', 'tagged', 'field', 'field', 'field', 'merge', 'merge', 'merge', 'merge');
     if (cases === 'feedback') kinds.push('uncollect', 'tagged', 'field', 'field', ...Array(6).fill('caseFeedback'));
+    // (more of them where there is more else to pick from, so that they still turn up)
+    if (options) for (let n = cases === 'feedback' ? 4 : cases ? 2 : 1; n > 0; n--) kinds.push(...Array(5).fill('option'), 'collect', 'collect', 'join', 'join', 'join', 'feedback');
     switch (pick(kinds)) {
       case 'op': {
         const left = recent(numbers);
@@ -125,14 +152,26 @@ function randomProgram(seed: number, size: number, cases: boolean | 'feedback' =
         flow = out(id, 'flow');
         break;
       }
+      case 'option': {
+        // mostly something that may be missing; sometimes a plain number, which is simply always there
+        const missing = values.filter((v) => v.maybe);
+        const source = missing.length && rand() < 0.8 ? recent(missing) : recent(numbers);
+        const within = around(source.ref);
+        node = { id, kind: 'uncollect', flow: 'option', source: source.ref, ...(within.length && rand() < 0.3 ? { within: recent(within) } : {}) };
+        made = { ref: out(id, 'el'), depth: source.depth, record: source.record };
+        flow = out(id, 'flow');
+        break;
+      }
       case 'collect': {
         if (!flows.length) continue;
         const f = recent(flows), stack = a.flowWire(f).stack;
-        const inside = values.filter((v) => isPrefix(a.stack(v.ref), stack));
+        // (a list of lists or records that may be missing would have entries nothing here knows to be careful with)
+        const inside = values.filter((v) => isPrefix(a.stack(v.ref), stack) && (kindOf(f) === 'option' || !v.maybe || (v.depth === 0 && !v.record)));
+        if (!inside.length) continue;
         const deepest = inside.filter((v) => a.stack(v.ref).length === stack.length);
         const value = deepest.length && rand() < 0.8 ? recent(deepest) : recent(inside);
-        node = { id, kind: 'collect', how: 'list', flow: f, value: value.ref };
-        made = { ref: out(id), depth: value.depth + 1, record: value.record };
+        node = { id, kind: 'collect', how: kindOf(f), flow: f, value: value.ref };
+        made = kindOf(f) === 'option' ? { ref: out(id), depth: value.depth, record: value.record, maybe: true } : { ref: out(id), depth: value.depth + 1, record: value.record };
         break;
       }
       case 'join': {
@@ -146,7 +185,7 @@ function randomProgram(seed: number, size: number, cases: boolean | 'feedback' =
         break;
       }
       case 'sum': {
-        node = { id, kind: 'op', op: { kind: 'sum' }, args: [recent(of((d) => d === 1).filter((v) => !v.record)).ref] };
+        node = { id, kind: 'op', op: { kind: 'sum' }, args: [recent(of((d) => d === 1).filter((v) => !v.record && !v.maybe)).ref] };
         made = { ref: out(id), depth: 0 };
         break;
       }
@@ -160,9 +199,10 @@ function randomProgram(seed: number, size: number, cases: boolean | 'feedback' =
         if (!here.length) continue;
         const operator = () => pick(['+', '-', '*'] as const);
         const step: Node = { id: `${id}a`, kind: 'op', op: { kind: 'binary', operator: operator() }, args: [recent(here).ref, recent(here).ref] };
-        const list: Node = { id: `${id}b`, kind: 'collect', how: 'list', flow: f, value: out(step.id) };
-        const total: Node = { id: `${id}c`, kind: 'op', op: { kind: 'sum' }, args: [out(list.id)] };
-        before.push({ node: step, made: { ref: out(step.id), depth: 0 } }, { node: list, made: { ref: out(list.id), depth: 1 } }, { node: total, made: { ref: out(total.id), depth: 0 } });
+        const list: Node = { id: `${id}b`, kind: 'collect', how: kindOf(f), flow: f, value: out(step.id) };
+        // (the same shape over an option flow: what is collected is one number or nothing, and there is nothing to sum)
+        const total: Node = kindOf(f) === 'option' ? { id: `${id}c`, kind: 'op', op: { kind: 'binary', operator: '+' }, args: [out(list.id), out('k')] } : { id: `${id}c`, kind: 'op', op: { kind: 'sum' }, args: [out(list.id)] };
+        before.push({ node: step, made: { ref: out(step.id), depth: 0 } }, { node: list, made: { ref: out(list.id), depth: kindOf(f) === 'option' ? 0 : 1, maybe: kindOf(f) === 'option' } }, { node: total, made: { ref: out(total.id), depth: 0 } });
         node = { id, kind: 'op', op: { kind: 'binary', operator: operator() }, args: [rand() < 0.5 ? out(step.id) : recent(here).ref, out(total.id)] };
         made = { ref: out(id), depth: 0 };
         break;
@@ -177,6 +217,7 @@ function randomProgram(seed: number, size: number, cases: boolean | 'feedback' =
         if (!inFlow.length) continue;
         const split = recent(inFlow);
         const f = recent(flows.filter((g) => a.flowWire(g).stack.join(' ') === within(split)));
+        if (kindOf(f) === 'option') continue;
         const binary = (x: Ref, y: Ref): Node => ({ id: `${id}${'abcdefghijklmnopqrstuvwxyz'[before.length]}`, kind: 'op', op: { kind: 'binary', operator: pick(['+', '-', '*'] as const) }, args: rand() < 0.5 ? [x, y] : [y, x] });
         const reach = split.cases.map((c) => numbers.filter((v) => isPrefix(a.stack(v.ref), a.caseWire(c))));
         if (reach.some((vs) => !vs.length)) continue;
@@ -246,7 +287,7 @@ function randomProgram(seed: number, size: number, cases: boolean | 'feedback' =
         if (!splits.length) continue;
         const split = recent(splits);
         const fits = split.cases.map((c) => values.filter((v) => isPrefix(a.stack(v.ref), a.caseWire(c))));
-        const type = (v: Typed) => `${v.depth}${v.record ? 'r' : ''}`;
+        const type = (v: Typed) => `${v.depth}${v.record ? 'r' : ''}${v.maybe && (v.record || v.depth > 0) ? '?' : ''}`;
         const types = [...new Set(fits[0].map(type))].filter((ty) => fits.every((vs) => vs.some((v) => type(v) === ty)));
         if (!types.length) continue;
         const ty = rand() < 0.7 && types.includes('0') ? '0' : pick(types);
@@ -256,7 +297,7 @@ function randomProgram(seed: number, size: number, cases: boolean | 'feedback' =
           return { case: c, value: (inCase.length && rand() < 0.8 ? recent(inCase) : recent(all)).ref };
         });
         node = { id, kind: 'merge', arms };
-        made = { ref: out(id), depth: Number(ty[0]), record: ty.endsWith('r') };
+        made = { ref: out(id), depth: Number(ty[0]), record: ty.includes('r'), maybe: ty.endsWith('?') };
         break;
       }
     }
@@ -334,22 +375,24 @@ function steps(program: Program): Map<string, number> {
         flow = { node: id, port: 'out' };
       }
       const id = `steps${nodes.length}`;
-      nodes.push({ id, kind: 'collect', how: 'list', flow, value: { node: 'one', port: 'out' } });
+      nodes.push({ id, kind: 'collect', how: flowKind(flow, (node) => nodes.find((n) => n.id === node)), flow, value: { node: 'one', port: 'out' } });
       outputs.push({ name: id, value: { node: id, port: 'out' } });
       outputOf.set(key, id);
     }
     outputOf.set(n.id, outputOf.get(key)!);
   }
   const lists = interpret({ name: 'p', nodes, outputs }, inputs, externs);
-  for (const n of program.nodes) if (outputOf.has(n.id)) result.set(n.id, lists[outputOf.get(n.id)!].length);
+  // (option flows alone give the one entry or nothing, not a list)
+  const count = (gathered: unknown) => (Array.isArray(gathered) ? gathered.length : gathered === null ? 0 : 1);
+  for (const n of program.nodes) if (outputOf.has(n.id)) result.set(n.id, count(lists[outputOf.get(n.id)!]));
   return result;
 }
 
 /** Compiles and checks `count` random programs, with or without case splits, and counts what they exercised. */
-function sweep(count: number, cases: boolean | 'feedback') {
-  let loops = 0, passes = 0, nested = 0, saved = 0, guards = 0, cells = 0, exact = 0, eager = 0, cautious = 0, twice = 0, choices = 0, branches = 0, merged = 0, records = 0, recordsExact = 0, rejoined = 0;
+function sweep(count: number, cases: boolean | 'feedback', options = false) {
+  let loops = 0, passes = 0, nested = 0, saved = 0, guards = 0, cells = 0, exact = 0, eager = 0, cautious = 0, twice = 0, choices = 0, branches = 0, merged = 0, records = 0, recordsExact = 0, rejoined = 0, tests = 0, filters = 0;
   for (let seed = 1; seed <= count; seed++) {
-    const program = randomProgram(seed, 6 + (seed % 20) + (seed > 1000 ? seed % 37 : 0), cases);
+    const program = randomProgram(seed, 6 + (seed % 20) + (seed > 1000 ? seed % 37 : 0), cases, options);
     const asked = new Set<string>(), askedIL = new Set<string>();
     const meaning = interpret(program, inputs, externs, (node, step) => asked.add(`${node}@${step}`));
     const expected = program.outputs.length === 1 ? meaning[program.outputs[0].name] : meaning;
@@ -398,6 +441,8 @@ function sweep(count: number, cases: boolean | 'feedback') {
       if (source.includes('once(() =>')) cells++;
       source = compile(program);
       if (source.includes(' ? ')) choices++;
+      if (source.includes(' != null')) tests++;
+      if (program.nodes.some((n) => n.kind === 'collect' && n.how === 'list' && reachesOption(program, n.flow)) && source.includes(' != null')) filters++;
       if (source.includes('} else ')) branches++;
       if (JSON.stringify(lower(program).fn).includes('"closed":true')) records++;
       if (sure && JSON.stringify(lower(counted).fn).includes('"closed":true')) recordsExact++;
@@ -405,14 +450,21 @@ function sweep(count: number, cases: boolean | 'feedback') {
     } catch (e) {
       throw new Error(`seed ${seed}: ${(e as Error).message}\n${source}\n${JSON.stringify(program)}`);
     }
-    if (process.env.SHOW === String(seed)) console.log(source);
+    if (process.env.SHOW?.split(',').includes(String(seed))) console.log(`${seed}\n${source}`);
     if (process.env.DUMP === String(seed)) console.log(`DUMP ${JSON.stringify(process.env.PLAIN ? program : counting(program))}`);
     loops += source.split('for (').length - 1;
     const headers = source.split('\n').filter((l) => l.trim().startsWith('for ('));
     if (headers.some((l) => l.startsWith('    '))) nested++;
   }
-  if (process.env.STATS) console.log({ cases, loops, passes, nested, saved, guards, cells, exact, eager, cautious, twice, choices, branches, merged, records, recordsExact, rejoined });
-  return { loops, passes, nested, saved, guards, cells, exact, eager, cautious, twice, choices, branches, merged, records, recordsExact, rejoined };
+  if (process.env.STATS) console.log({ cases, options, loops, passes, nested, saved, guards, cells, exact, eager, cautious, twice, choices, branches, merged, records, recordsExact, rejoined, tests, filters });
+  return { loops, passes, nested, saved, guards, cells, exact, eager, cautious, twice, choices, branches, merged, records, recordsExact, rejoined, tests, filters };
+}
+
+/** Whether a flow wire covers an option flow: collected into a list, that is a filter. */
+function reachesOption(program: Program, flow: Ref): boolean {
+  const n = program.nodes.find((x) => x.id === flow.node)!;
+  if (n.kind === 'uncollect') return n.flow === 'option';
+  return n.kind === 'join' && (reachesOption(program, n.outer) || reachesOption(program, n.inner));
 }
 
 /** Whether a value depends on a node of some kind. */
@@ -457,4 +509,27 @@ test('1000 random programs with a split inside a flow that needs its own result:
   assert.ok(records > count * 0.1, `only ${records} programs where a second loop reads a record saved for a case`);
   assert.ok(recordsExact > count * 0.1, `only ${recordsExact} such programs where every node is also checked to run exactly when needed`);
   assert.ok(twice < count * 0.15, `${twice} programs where a value is worked out a second time`);
+});
+
+test('1000 random programs with option flows: values that may be missing, filters, and options inside options', () => {
+  const count = Number(process.env.COUNT ?? 1000);
+  const { tests, filters, exact } = sweep(count, false, true);
+  assert.ok(tests > count * 0.5, `only ${tests} programs that ask whether a value is there`);
+  assert.ok(filters > count * 0.1, `only ${filters} programs with a filter: an option flow inside a list flow, joined`);
+  assert.ok(exact > count * 0.6, `only ${exact} programs where every node runs exactly when needed`);
+});
+
+test('1000 random programs with option flows and case splits', () => {
+  const count = Number(process.env.COUNT ?? 1000);
+  const { tests, merged, exact } = sweep(count, true, true);
+  assert.ok(tests > count * 0.3, `only ${tests} programs that ask whether a value is there`);
+  assert.ok(merged > count * 0.12, `only ${merged} programs whose result depends on a merge`);
+  assert.ok(exact > count * 0.6, `only ${exact} programs where every node runs exactly when needed`);
+});
+
+test('1000 random programs with option flows, and a split inside a flow that needs its own result', () => {
+  const count = Number(process.env.COUNT ?? 1000);
+  const { tests, passes } = sweep(count, 'feedback', true);
+  assert.ok(tests > count * 0.12, `only ${tests} programs that ask whether a value is there`);
+  assert.ok(passes > count * 0.2, `only ${passes} programs with a flow walked in more than one pass`);
 });

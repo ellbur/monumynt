@@ -18,7 +18,7 @@
 // (`check`), or thrown together as one ProgramError (`analyze`).
 
 import { casesOf, isIdentifier } from './ops.js';
-import { caseOfPort, casePort, inputRefs, outputPorts, refKey, type Node, type NodeId, type NodeOf, type Program, type Ref } from './program.js';
+import { caseOfPort, casePort, flowKind, inputRefs, outputPorts, refKey, type Node, type NodeId, type NodeOf, type Program, type Ref } from './program.js';
 
 /** A flow is named by the uncollect node that opened it. (Stacks hold cases as well: see `isCase`.) */
 export type FlowId = NodeId;
@@ -253,6 +253,13 @@ function run(program: Program): Result {
             );
           return fail(`${id}: its value is not in the flow being collected (${fork(stack, wire.stack)} have no nesting between them)`);
         }
+        const kind = flowKind(n.flow, (node) => nodes.get(node));
+        if (n.how !== kind)
+          return fail(
+            kind === 'option'
+              ? `${id} collects an option flow, which gives a value that may be missing, not a list`
+              : `${id} collects a list flow, which gives a list, not a value that may be missing`,
+          );
         values.set(`${id}.out`, wire.stack.slice(0, wire.outside));
         break;
       }

@@ -15,7 +15,7 @@ it. It has a plain-data encoding of programs and two transforms: program →
 diagram (drawn by [`render/`](render/README.md)) and program → idiomatic
 JavaScript, by way of a small lazy intermediate language
 ([`compiler/intermediate-language.md`](compiler/intermediate-language.md)).
-It covers the list flow and case splits so far;
+It covers the list flow, the option flow and case splits so far;
 [`compiler/EXAMPLES.md`](compiler/EXAMPLES.md) shows each example program as
 its diagram, in the intermediate language, and as its compiled code. The ReScript code described below is the
 earlier compiler.

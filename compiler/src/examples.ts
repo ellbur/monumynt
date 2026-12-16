@@ -24,6 +24,8 @@ export const externs: Externs = {
   loadRates: (region: string) => ({ eu: { standard: 0.2, reduced: 0.05 }, uk: { standard: 0.2, reduced: 0 } })[region],
   /** Another slow lookup. */
   courierFee: (region: string) => ({ north: 6, south: 4 })[region],
+  /** And another: what a coupon takes off, as a fraction. */
+  couponRate: (code: string) => ({ SPRING: 0.25 })[code] ?? 0,
 };
 
 function fahrenheit(): Example {
@@ -816,4 +818,179 @@ function giftPostage(orders) {
   };
 }
 
-export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), settled(), squareTable(), tagIndex(), menu(), teamTotals(), budgetShares(), costShares(), invoice(), gridShares(), shipping(), areas(), salesTax(), strokes(), cardFees(), feeShares(), giftShares(), giftPostage()];
+function couponLine(): Example {
+  const b = new Builder('couponLine');
+  const coupon = b.option(b.field(b.input('order'), 'coupon'), { name: 'coupon' });
+  const line = b.binary('+', b.binary('+', b.field(coupon.el, 'code'), ': -'), b.field(coupon.el, 'amount'));
+  return {
+    title: 'A value that may be missing',
+    about:
+      'An order may or may not have a coupon. The option uncollect opens the value that may be missing into an option flow and the value known to be there. ' +
+      'What is worked out from that value is only worked out when the coupon is there, and the collect closes the flow again: the line, or nothing. ' +
+      '"Missing" is JavaScript\'s `null` or `undefined`, so the test is `!= null`, and a collect that got nothing gives `null`. ' +
+      'An option flow takes one step at most, so its loop is an `if`. Here all the step does is settle one value, and the `if` is written as `? :`. ' +
+      'The value the option flow hands on is the very value that was tested, so the two share one variable.',
+    program: b.finish({ line: b.collect(coupon.flow, line) }),
+    inputs: { order: { id: 7, coupon: { code: 'SPRING', amount: 5 } } },
+    result: 'SPRING: -5',
+    js: `
+function couponLine(order) {
+  const coupon = order.coupon;
+  return coupon != null ? coupon.code + ': -' + coupon.amount : null;
+}
+`,
+  };
+}
+
+function replyTo(): Example {
+  const b = new Builder('replyTo');
+  const person = b.uncollect(b.input('people'), { name: 'person' });
+  const email = b.option(b.field(person.el, 'email'), { name: 'email' });
+  return {
+    title: 'Filtering: a list flow with an option flow inside it',
+    about:
+      'The addresses of the people who have one. There is no filter node: each person\'s email is opened as an option flow inside the list flow, ' +
+      'and the join makes one flow of the two. That flow takes a step only for a person whose email is there, so the one collect gathers only those. ' +
+      'In the code the list is declared outside both, and the push sits inside the `if` inside the `for`.',
+    program: b.finish({ addresses: b.collect(b.join(person.flow, email.flow), b.method(email.el, 'toLowerCase')) }),
+    inputs: { people: [{ name: 'Ada', email: 'Ada@Example.org' }, { name: 'Bo' }, { name: 'Cy', email: null }, { name: 'Di', email: 'DI@example.org' }] },
+    result: ['ada@example.org', 'di@example.org'],
+    js: `
+function replyTo(people) {
+  const addresses = [];
+  for (const person of people) {
+    const email = person.email;
+    if (email != null) {
+      addresses.push(email.toLowerCase());
+    }
+  }
+  return addresses;
+}
+`,
+  };
+}
+
+function homeCity(): Example {
+  const b = new Builder('homeCity');
+  const user = b.option(b.input('user'));
+  const address = b.option(b.field(user.el, 'address'), { name: 'address' });
+  return {
+    title: 'An option inside an option',
+    about:
+      'The user may be missing, and a user that is there may have no address. Two option flows, one inside the other, joined into one option flow: ' +
+      'it takes its step only when both values are there. The collect gives the city, or nothing if either was missing.',
+    program: b.finish({ city: b.collect(b.join(user.flow, address.flow), b.field(address.el, 'city')) }),
+    inputs: { user: { name: 'Ada', address: { city: 'Lyon' } } },
+    result: 'Lyon',
+    js: `
+function homeCity(user) {
+  let city = null;
+  if (user != null) {
+    const address = user.address;
+    if (address != null) {
+      city = address.city;
+    }
+  }
+  return city;
+}
+`,
+  };
+}
+
+function memberNames(): Example {
+  const b = new Builder('memberNames');
+  const team = b.option(b.input('team'));
+  const member = b.uncollect(b.field(team.el, 'members'), { name: 'member' });
+  return {
+    title: 'A list inside an option',
+    about:
+      'The other way round: a list flow inside an option flow. Joined, they are a list flow again, so the collect gives a list. ' +
+      'With no team it is the empty list: the option flow takes no step, so nothing is ever pushed.',
+    program: b.finish({ names: b.collect(b.join(team.flow, member.flow), b.field(member.el, 'name')) }),
+    inputs: { team: { members: [{ name: 'Ada' }, { name: 'Bo' }] } },
+    result: ['Ada', 'Bo'],
+    js: `
+function memberNames(team) {
+  const names = [];
+  if (team != null) {
+    for (const member of team.members) {
+      names.push(member.name);
+    }
+  }
+  return names;
+}
+`,
+  };
+}
+
+function couponPrices(): Example {
+  const b = new Builder('couponPrices');
+  const coupon = b.option(b.input('coupon'));
+  const rate = b.collect(coupon.flow, b.call('couponRate', [b.field(coupon.el, 'code')]), { name: 'rate' });
+  const factor = b.binary('-', 1, b.binary('??', rate, 0), { name: 'factor' });
+  const order = b.uncollect(b.input('orders'), { name: 'order' });
+  return {
+    title: 'Work behind an option waits like any other',
+    about:
+      'The coupon\'s rate is looked up with a call, and only if there is a coupon: the call is in the option flow. ' +
+      'The rate is then only used inside the loop over the orders. With no orders nothing needs it, so the whole `? :` goes in the `if` block with the loop, ' +
+      'exactly as a value outside any flow would. ' +
+      'An option flow with nothing costly in it would not wait: asking whether a value is there is no work, any more than arithmetic is.',
+    program: b.finish({ prices: b.collect(order.flow, b.binary('*', b.field(order.el, 'price'), factor)) }),
+    inputs: { coupon: { code: 'SPRING' }, orders: [{ price: 40 }, { price: 10 }] },
+    result: [30, 7.5],
+    js: `
+function couponPrices(coupon, orders) {
+  const prices = [];
+  if (orders.length > 0) {
+    const rate = coupon != null ? couponRate(coupon.code) : null;
+    const factor = 1 - (rate ?? 0);
+    for (const order of orders) {
+      prices.push(order.price * factor);
+    }
+  }
+  return prices;
+}
+`,
+  };
+}
+
+function tipShares(): Example {
+  const b = new Builder('tipShares');
+  const order = b.uncollect(b.input('orders'), { name: 'order' });
+  const tip = b.option(b.field(order.el, 'tip'), { name: 'tip' });
+  const tipped = b.join(order.flow, tip.flow);
+  const total = b.sum(b.collect(tipped, tip.el, { name: 'tips' }), { name: 'total' });
+  return {
+    title: 'A filter that needs its own total',
+    about:
+      'Each tip as a share of all the tips, for the orders that left one. The total needs every tip before any share can be worked out, so there are two loops, as in the examples further up. ' +
+      'The first loop saves each order\'s tip, there or not, and the second loop walks what was saved and asks again whether each one is there. ' +
+      '(Saving only the tips that are there, so that the second loop need not ask, would read better. The compiler does not do that yet.)',
+    program: b.finish({ shares: b.collect(tipped, b.binary('/', tip.el, total)) }),
+    inputs: { orders: [{ id: 1, tip: 2 }, { id: 2 }, { id: 3, tip: 6 }] },
+    result: [0.25, 0.75],
+    js: `
+function tipShares(orders) {
+  let total = 0;
+  const tips = [];
+  for (const order of orders) {
+    const tip = order.tip;
+    if (tip != null) {
+      total += tip;
+    }
+    tips.push(tip);
+  }
+  const shares = [];
+  for (const tip of tips) {
+    if (tip != null) {
+      shares.push(tip / total);
+    }
+  }
+  return shares;
+}
+`,
+  };
+}
+
+export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), settled(), squareTable(), tagIndex(), menu(), teamTotals(), budgetShares(), costShares(), invoice(), gridShares(), shipping(), areas(), salesTax(), strokes(), cardFees(), feeShares(), giftShares(), giftPostage(), couponLine(), replyTo(), homeCity(), memberNames(), couponPrices(), tipShares()];

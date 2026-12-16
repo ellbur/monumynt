@@ -7,8 +7,8 @@
 // port may feed any number of inputs: that is one wire, fanned out.
 //
 // Every output port is a value port, a flow port or a case port (see
-// `outputPorts`). There is one kind of flow so far, the list flow, and two
-// kinds of case split.
+// `outputPorts`). There are two kinds of flow so far, the list flow and the
+// option flow, and two kinds of case split.
 
 export type NodeId = string;
 
@@ -33,8 +33,18 @@ import { casesOf, type Json, type Op, type SplitKind } from './ops.js';
  */
 export type NodeOp = Op | { kind: 'sum' };
 
-/** The kinds of flow. Only lists so far. */
-export type FlowKind = 'list';
+/**
+ * The kinds of flow.
+ *   list     one step per entry of a list
+ *   option   one step if a value is there, none if it is missing
+ *
+ * "Missing" is JavaScript's `null` or `undefined`. Any other value is there,
+ * `0`, `''` and `false` included.
+ */
+export type FlowKind = 'list' | 'option';
+
+/** Whether a value is there, as an option flow takes it. */
+export const isThere = (value: unknown) => value !== null && value !== undefined;
 
 export type Node =
   /** A value handed to the program from outside. Port: `out`. */
@@ -45,7 +55,9 @@ export type Node =
   | { id: NodeId; kind: 'op'; op: NodeOp; args: Ref[]; name?: string }
   /**
    * Opens a value into a flow. Ports: `flow` (the flow wire) and `el` (the
-   * value wire that stands for each element).
+   * value wire that stands for each element). A list is opened into a list
+   * flow. A value that may be missing is opened into an option flow, and
+   * `el` is then that same value, known to be there.
    *
    * `within` names a flow (or a case) this one is nested inside. It is only
    * needed when the source does not already sit there: opening two unrelated
@@ -53,9 +65,20 @@ export type Node =
    * which one is the inner loop. `name` names the element.
    */
   | { id: NodeId; kind: 'uncollect'; flow: FlowKind; source: Ref; within?: Ref; name?: string }
-  /** Closes a flow: gathers `value`, once per step of `flow`, into a list. Port: `out`. */
-  | { id: NodeId; kind: 'collect'; how: 'list'; flow: Ref; value: Ref; name?: string }
-  /** Two nested flows become one. No values take part. Port: `out` (a flow). */
+  /**
+   * Closes a flow. What comes out is as the flow was (`how` says which, and
+   * has to agree with the flow wire):
+   *   list     `value`, once per step, gathered into a list
+   *   option   `value` if the flow took its step, and `null` if it did not
+   * Port: `out`.
+   */
+  | { id: NodeId; kind: 'collect'; how: FlowKind; flow: Ref; value: Ref; name?: string }
+  /**
+   * Two nested flows become one. No values take part. Port: `out` (a flow).
+   * Two option flows make an option flow. With a list flow on either side
+   * the result is a list flow: a list flow with an option flow inside it
+   * keeps only the steps where the value was there, which is filtering.
+   */
   | { id: NodeId; kind: 'join'; outer: Ref; inner: Ref }
   /**
    * Splits a value into cases. The value itself says which case it is in
@@ -143,6 +166,17 @@ export function inputRefs(node: Node): Array<{ name: string; ref: Ref; kind: Por
     case 'join':
       return [{ name: 'outer', ref: node.outer, kind: 'flow' }, { name: 'inner', ref: node.inner, kind: 'flow' }];
   }
+}
+
+/**
+ * The kind of flow on a flow wire: an uncollect's own kind, and for a join
+ * a list flow unless both sides are option flows.
+ */
+export function flowKind(ref: Ref, node: (id: NodeId) => Node | undefined): FlowKind {
+  const n = node(ref.node);
+  if (n?.kind === 'uncollect') return n.flow;
+  if (n?.kind === 'join') return flowKind(n.outer, node) === 'option' && flowKind(n.inner, node) === 'option' ? 'option' : 'list';
+  return 'list';
 }
 
 /** a, b, c, ... */

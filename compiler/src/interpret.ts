@@ -2,13 +2,14 @@
 // obvious way, to check the compiler against.
 //
 // It reads a value by walking back along its wires. A collect runs its own
-// loops over the flows it covers, every time it is asked. Nothing is shared
+// loops over the flows it covers, every time it is asked. (An option flow is
+// walked like a list of one entry, or of none.) Nothing is shared
 // or placed, which is the point: the compiler makes all its choices about
 // where statements go, and this makes none.
 
 import { analyze, type FlowId } from './analyze.js';
 import { apply, caseOf, type Externs, type Json } from './ops.js';
-import { caseOfPort, type NodeOf, type Program, type Ref } from './program.js';
+import { caseOfPort, isThere, type NodeOf, type Program, type Ref } from './program.js';
 
 export type { Externs };
 
@@ -58,7 +59,13 @@ export function interpret(
     }
   };
 
-  const collect = (k: NodeOf<'collect'>, elements: Map<FlowId, any>): any[] => {
+  /** The steps a flow takes, as the elements they are for: a list's entries, or the one value of an option if it is there. */
+  const steps = (flow: FlowId, elements: Map<FlowId, any>): any[] => {
+    const u = a.uncollect(flow), source = value(u.source, elements);
+    return u.flow === 'option' ? (isThere(source) ? [source] : []) : source;
+  };
+
+  const collect = (k: NodeOf<'collect'>, elements: Map<FlowId, any>): any => {
     const wire = a.flowWire(k.flow);
     const out: any[] = [];
     /** Walks the flows the wire covers, outermost first, and gathers the value at the bottom. */
@@ -66,13 +73,15 @@ export function interpret(
       if (i === wire.stack.length) return void out.push(value(k.value, els));
       const flow = wire.stack[i];
       let at = 0;
-      for (const el of value(a.uncollect(flow).source, els)) {
+      for (const el of steps(flow, els)) {
         const inner = new Map(els).set(flow, el);
         positions.set(inner, new Map(positions.get(els)).set(flow, at++));
         walk(i + 1, inner);
       }
     };
     walk(wire.outside, elements);
+    // an option flow takes one step at most: the value of that step, or nothing
+    if (k.how === 'option') return out.length ? out[0] : null;
     return out;
   };
 

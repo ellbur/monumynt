@@ -135,22 +135,34 @@ export interface Def {
  *
  * `fills` are the things this loop builds up. Each one belongs to the block
  * the loop is written in: there it is one value, finished when the loop is.
+ *
+ * With `maybe`, `over` is not a list but one value that may be missing
+ * (`null` or `undefined`), and the loop takes one step if it is there and
+ * none if it is not: `loop coupon in maybe order.coupon:`. The entry is
+ * that value. Everything else about it is as for any loop, which is the
+ * point: a list loop with such a loop inside it, both filling one list, is
+ * a filter, and nothing more has to be said.
  */
 export interface Loop {
   kind: 'loop';
   id: Id;
   name?: string;
   over: Val;
+  maybe?: true;
   fills: Fill[];
   body: Block;
 }
 
 /**
  * How yielded values are gathered:
- *   list   every value, in order
- *   sum    a running total, starting from 0
+ *   list    every value, in order
+ *   sum     a running total, starting from 0
+ *   maybe   the one value yielded, or `null` if none was. Only for a fill
+ *           that gets one value at most: every loop that fills it is a
+ *           `maybe` loop (or walks a list the back end made that has one
+ *           entry at most).
  */
-export type How = 'list' | 'sum';
+export type How = 'list' | 'sum' | 'maybe';
 
 export interface Fill {
   id: Id;
@@ -181,7 +193,7 @@ export type Path = Id[];
 export type Item =
   | { kind: 'param'; id: Id; name: string }
   | { kind: 'def'; id: Id; name?: string; op: Work; args: Val[]; in: Path }
-  | { kind: 'loop'; id: Id; name?: string; over: Val; in: Path }
+  | { kind: 'loop'; id: Id; name?: string; over: Val; maybe?: true; in: Path }
   /**
    * A fill together with its yield. `site` is the block the yield is written
    * in; the loop that declares the fill is `site[outside]`, so the fill
@@ -200,6 +212,7 @@ export interface Flat {
 }
 
 const named = (name: string | undefined) => (name === undefined ? {} : { name });
+const maybe = (is: true | undefined) => (is ? { maybe: is } : {});
 
 export function flatten(fn: Fn): Flat {
   const fills = new Map<Id, { fill: Fill; loop: Id; outside: number }>();
@@ -221,7 +234,7 @@ export function flatten(fn: Fn): Flat {
     for (const e of block) {
       if (e.kind === 'def') items.push({ kind: 'def', id: e.id, ...named(e.name), op: e.op, args: e.args, in: path });
       else if (e.kind === 'loop') {
-        items.push({ kind: 'loop', id: e.id, ...named(e.name), over: e.over, in: path });
+        items.push({ kind: 'loop', id: e.id, ...named(e.name), over: e.over, ...maybe(e.maybe), in: path });
         walk(e.body, [...path, e.id]);
       } else {
         const to = fills.get(e.to);
@@ -246,7 +259,7 @@ export function nest(flat: Flat): Fn {
     return blocks.get(key)!;
   };
   const loops = new Map<Id, Loop>();
-  for (const i of flat.items) if (i.kind === 'loop') loops.set(i.id, { kind: 'loop', id: i.id, ...named(i.name), over: i.over, fills: [], body: block([...i.in, i.id]) });
+  for (const i of flat.items) if (i.kind === 'loop') loops.set(i.id, { kind: 'loop', id: i.id, ...named(i.name), over: i.over, ...maybe(i.maybe), fills: [], body: block([...i.in, i.id]) });
   const params: Param[] = [];
   for (const i of flat.items) {
     if (i.kind === 'param') params.push({ id: i.id, name: i.name });

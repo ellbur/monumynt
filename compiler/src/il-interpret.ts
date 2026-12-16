@@ -69,7 +69,9 @@ export function interpretIL(
   const stepsOf = (loop: Loop, frame: Frame): Frame[] => {
     let steps = frame.steps.get(loop.id);
     if (!steps) {
-      steps = [...value(loop.over, frame)].map((entry, at) => ({ parent: frame, depth: frame.depth + 1, entry, at, values: new Map(), steps: new Map() }));
+      const over = value(loop.over, frame);
+      // a `maybe` loop: one step if the value is there, none if it is missing
+      steps = (loop.maybe ? (over === null || over === undefined ? [] : [over]) : [...over]).map((entry: any, at: number) => ({ parent: frame, depth: frame.depth + 1, entry, at, values: new Map(), steps: new Map() }));
       frame.steps.set(loop.id, steps);
     }
     return steps;
@@ -116,7 +118,8 @@ export function interpretIL(
         for (const step of stepsOf(w.loops[i], f)) walk(i + 1, step);
       };
       walk(0, frame);
-      result = w.fill.how === 'sum' ? list.reduce((total, x) => total + x, 0) : list;
+      if (w.fill.how === 'maybe' && list.length > 1) throw new Error(`${v.ref} was yielded ${list.length} values, and can take one`);
+      result = w.fill.how === 'sum' ? list.reduce((total, x) => total + x, 0) : w.fill.how === 'maybe' ? (list.length ? list[0] : null) : list;
     }
     frame.values.set(v.ref, result);
     return result;

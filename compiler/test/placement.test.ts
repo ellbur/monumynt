@@ -248,7 +248,7 @@ test('the program as rewritten for its second loops means the same as the origin
   for (const example of examples) {
     const lowered = lower(example.program);
     assert.deepEqual(interpretIL(lowered.fn, example.inputs, externs), interpret(example.program, example.inputs, externs), example.program.name);
-    assert.equal(lowered.rewrites > 0, ['costShares', 'invoice', 'gridShares', 'feeShares', 'giftShares', 'giftPostage'].includes(example.program.name), example.program.name);
+    assert.equal(lowered.rewrites > 0, ['costShares', 'invoice', 'gridShares', 'feeShares', 'giftShares', 'giftPostage', 'tipShares'].includes(example.program.name), example.program.name);
   }
 });
 
@@ -938,6 +938,57 @@ function ranked(xs) {
     { xs: [1, 2] },
     { label: (n: number) => `#${n}` },
   );
+  assert.deepEqual(compileDetails(program).eager, []);
+});
+
+test('a list filled from inside an inner loop, wanted in one case only, does not ride along in the other case', () => {
+  // The names of a boxed order's items; for any other order, the parts of its items.
+  // Both lists are made by the loop over the items; the parts are yielded from a loop inside it.
+  const b = new Builder('packing');
+  const order = b.uncollect(b.input('orders'), { name: 'order' });
+  const item = b.uncollect(b.field(order.el, 'items'), { name: 'item' });
+  const names = b.collect(item.flow, b.field(item.el, 'name'));
+  const part = b.uncollect(b.call('partsOf', [item.el]), { name: 'part' });
+  const parts = b.collect(b.join(item.flow, part.flow), part.el);
+  const boxed = b.yesNo(b.field(order.el, 'boxed'));
+  const program = b.finish({ lists: b.collect(order.flow, b.merge([[boxed.yes, names], [boxed.no, parts]])) });
+  let calls = 0;
+  const partsOf = (item: { name: string }) => (calls++, [`${item.name} top`, `${item.name} base`]);
+  const orders = [{ boxed: true, items: [{ name: 'lamp' }, { name: 'desk' }] }, { boxed: false, items: [{ name: 'stool' }] }];
+  expect(
+    program,
+    `
+function packing(orders) {
+  const lists = [];
+  for (const order of orders) {
+    const items = order.items;
+    let t1;
+    if (order.boxed) {
+      const list = [];
+      for (const item of items) {
+        list.push(item.name);
+      }
+      t1 = list;
+    } else {
+      const list2 = [];
+      for (const item of items) {
+        for (const part of partsOf(item)) {
+          list2.push(part);
+        }
+      }
+      t1 = list2;
+    }
+    lists.push(t1);
+  }
+  return lists;
+}
+`,
+    { orders },
+    { partsOf },
+  );
+  calls = 0;
+  assert.deepEqual(run(program, { orders }, { partsOf }), [['lamp', 'desk'], ['stool top', 'stool base']]);
+  assert.equal(calls, 1);
   assert.deepEqual(compileDetails(program).eager, []);
 });
 

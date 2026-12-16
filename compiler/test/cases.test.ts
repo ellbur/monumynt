@@ -858,6 +858,35 @@ function marks(mark) {
   );
 });
 
+test('a total of every step, read back only in one case, still needs every step\'s value saved', () => {
+  // Found by the random sweep (2026-12-16). Each team's hours are a total over all its members; only a
+  // lead's line reads that total. The grand total feeds back into every line, so there is a second
+  // pass, and it adds the team's hours up again from what the first pass saved. The hours of a staff
+  // member were not saved, because the one reader of the total is in the `lead` case.
+  const b = new Builder('lines');
+  const team = b.uncollect(b.input('teams'), { name: 'team' });
+  const member = b.uncollect(b.field(team.el, 'members'), { name: 'member' });
+  const all = b.join(team.flow, member.flow);
+  const role = b.tagged(member.el, 'role', ['lead', 'staff']);
+  const standard = b.binary('-', b.input('week'), b.field(b.input('holidays'), 'length'));
+  const hours = b.merge([[role.lead.case, standard], [role.staff.case, b.field(role.staff.value, 'hours')]]);
+  const teamHours = b.sum(b.collect(member.flow, hours));
+  const spare = b.binary('-', b.input('budget'), teamHours);
+  const pay = b.binary('*', b.field(role.staff.value, 'hours'), b.input('rate'));
+  const allCost = b.sum(b.collect(all, b.merge([[role.lead.case, spare], [role.staff.case, pay]])));
+  const line = b.merge([[role.lead.case, b.binary('-', allCost, spare)], [role.staff.case, b.binary('/', pay, allCost)]]);
+  const program = b.finish({ lines: b.collect(all, line) });
+  const inputs: Record<string, any> = {
+    teams: [{ members: [{ role: 'lead' }, { role: 'staff', hours: 30 }, { role: 'staff', hours: 20 }] }, { members: [{ role: 'staff', hours: 10 }] }],
+    week: 40, holidays: ['Friday'], budget: 100, rate: 2,
+  };
+  const meaning = interpret(program, inputs, {});
+  assert.deepEqual(meaning.lines, [120, 60 / 131, 40 / 131, 20 / 131]);
+  assert.deepEqual(interpretIL(toIL(program), inputs, {}), meaning);
+  assert.deepEqual(interpretIL(lower(program).fn, inputs, {}), meaning);
+  assert.deepEqual(run(program, inputs, {}), meaning.lines);
+});
+
 test('a tag that is none of the cases stops the program, in a statement and in an expression', () => {
   const b = new Builder('sized');
   const shape = b.input('shape');

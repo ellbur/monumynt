@@ -25,6 +25,9 @@
 //   - The second pass walks that list. "Run the loop again and see the
 //     values from last time" is exactly a loop over what was saved, in the
 //     same order.
+//   - A `maybe` loop takes one step at most, so what it saves is not a list
+//     but one record or nothing, and its second pass is a `maybe` loop over
+//     that.
 //   - A loop inside the loop is treated the same way, one level down: its
 //     saved list is one of the values the outer step saves.
 //   - Nothing is saved for its own sake. A value only the second pass needs
@@ -129,7 +132,7 @@ export const copyMade = (m: Made): Made => ({
 });
 
 /** The cases it takes to get somewhere, outermost first: `shape is a ring`, and inside that `filled is yes`. None: every step. */
-type Ctx = Array<{ split: Id; case: string }>;
+type Ctx = Array<{ split: Id; case: string; /** How deep the tested value sits: the number of loops around it. */ at?: number }>;
 const key = (ctx: Ctx) => ctx.map((e) => JSON.stringify([e.split, e.case])).join(' ');
 /** Per thing, every list of cases it was reached in. */
 type Marks = Map<Id, Map<string, Ctx>>;
@@ -229,10 +232,10 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
   const firstLoops: Marks = new Map([[split.loop, new Map([['', []]])]]);
   const hows = new Map<Id, SplitKind>();
   /** The cases it takes to reach one case's value of a choice. Nothing, if it cannot be reached: a ring's value, where the shape is already known to be a dot. */
-  const enter = (ctx: Ctx, op: Extract<Work, { kind: 'choose' }>, arm: number): Ctx | undefined => {
+  const enter = (ctx: Ctx, op: Extract<Work, { kind: 'choose' }>, arm: number, test: Val): Ctx | undefined => {
     hows.set(op.split, op.how);
     const name = casesOf(op.how)[arm], known = ctx.find((e) => e.split === op.split);
-    return known === undefined ? [...ctx, { split: op.split, case: name }] : known.case === name ? ctx : undefined;
+    return known === undefined ? [...ctx, { split: op.split, case: name, at: t.depth(test) }] : known.case === name ? ctx : undefined;
   };
   /** Follows what a value reads, case by case. `stop` says where to go no further. */
   const follow = (values: Marks, loops: Marks, below: boolean, stop: (id: Id) => boolean) => {
@@ -244,12 +247,17 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
         // holding a value does not work it out. (A second pass that holds it builds what is held, to be asked for wherever the hold can reach.)
         if (op.kind === 'hold' && !below) return;
         n.args.forEach((arg, i) => {
-          const there = op.kind === 'choose' && i > 0 ? enter(ctx, op, i - 1) : ctx;
+          const there = op.kind === 'choose' && i > 0 ? enter(ctx, op, i - 1, n.args[0]) : ctx;
           if (there) value(arg, there);
         });
       } else if (n.kind === 'fill') fill(n, ctx);
     };
     const fill = (k: Fill, ctx: Ctx) => {
+      // The case of a split tested inside the loops that fill `k` is the case of one step of
+      // those loops: the step the read is on. The list is made by all their steps, whatever
+      // case each is in. So such a case says nothing about them, and is left behind here:
+      // a total of every item's price, read only for a gift, is still every item's price.
+      ctx = ctx.filter((e) => (e.at ?? 0) <= k.outside);
       for (const h of walked(k, below)) {
         note(loops, h, ctx);
         value(t.loop(h).over, ctx);
@@ -580,6 +588,16 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
     }
   }
 
+  /**
+   * Whether loop `h` takes one step at most (a `maybe` loop). What such a
+   * loop saves is not a list but one record or nothing, and the second pass
+   * is a `maybe` loop over that: `if (saved != null) { ... saved.rate ... }`.
+   * Always a record, even for one value, so that a saved value that is
+   * itself missing is not taken for "no step".
+   */
+  function oneStep(h: Id): boolean {
+    return t.loop(h).maybe === true;
+  }
   /** A list the function already has of exactly this value, one per step of loop `h`. (Not one the second pass is to fill.) */
   function listOf(h: Id, value: Id): Id | undefined {
     const site = bodyOf(h);
@@ -589,13 +607,14 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
   /** The list the first pass fills for loop `h`: an existing list of exactly this, or a new one. */
   function savedList(h: Id, values: Id[]): Id {
     const site = bodyOf(h);
-    if (values.length === 1) {
+    const once = oneStep(h);
+    if (values.length === 1 && !once) {
       const has = listOf(h, values[0]);
       if (has) return has;
     }
     let value = values[0];
-    if (values.length > 1) value = add({ kind: 'def', id: newId('op'), op: { kind: 'object', keys: values.map(name) }, args: values.map((ref) => ({ ref })), in: site }).id;
-    const list = add({ kind: 'fill', id: newId('saved'), how: 'list', site, outside: site.length - 1, value: { ref: value } });
+    if (values.length > 1 || once) value = add({ kind: 'def', id: newId('op'), op: { kind: 'object', keys: values.map(name) }, args: values.map((ref) => ({ ref })), in: site }).id;
+    const list = add({ kind: 'fill', id: newId('saved'), how: once ? 'maybe' : 'list', site, outside: site.length - 1, value: { ref: value } });
     made.saved.add(list.id);
     return list.id;
   }
@@ -610,11 +629,12 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
     lateLoopId.set(h, id);
     const within = latePath(u.in);
     const over = shape.kind === 'again' ? late(u.over) : p ? late({ ref: shape.list }) : { ref: shape.list };
-    add({ kind: 'loop', id, over, in: within });
+    // (a `maybe` loop walked again asks again whether its value is there, or whether anything was saved)
+    add({ kind: 'loop', id, over, ...(u.maybe ? { maybe: true as const } : {}), in: within });
     if (shape.kind === 'saved' || made.reads.has(h)) made.reads.add(id);
     if (made.cells.has(h) && shape.kind === 'again') made.cells.add(id);
     if (shape.kind === 'again') made.aliasOf.set(id, h); // the same entry, under the same name
-    else if (shape.values.length === 1) made.elementIs.set(id, shape.values[0]); // one saved value per step: the entry *is* that value
+    else if (shape.values.length === 1 && !oneStep(h)) made.elementIs.set(id, shape.values[0]); // one saved value per step: the entry *is* that value
     return id;
   };
   /** The second pass's version of a block: the same, with its own loops from this block's loop inward. */
@@ -685,7 +705,7 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
     if (h !== undefined) {
       const shape = shapes.get(h) as Extract<Shape, { kind: 'saved' }>;
       const el = lateLoop(h);
-      if (shape.values.length === 1) {
+      if (shape.values.length === 1 && !oneStep(h)) {
         cell(el, id);
         return { ref: el };
       }

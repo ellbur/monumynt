@@ -13,6 +13,9 @@
 //               opened `within` another flow has a dotted line from that
 //               flow, in its colour: a relationship, not a wire
 //   collect     a closing bracket
+//               (of an option flow, the same two brackets, with "option"
+//               in the name beside them: how an option flow should look
+//               different from a list flow is not settled)
 //   join        the join symbol
 //   split       a box naming the cases, left to right. Under it each case
 //               has its case wire, with the case's value (if it has one)
@@ -122,10 +125,10 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
         break;
       }
       case 'uncollect':
-        lines.push(`${id(n.id)} uncollect`);
+        lines.push(`${id(n.id)} uncollect${n.flow === 'option' ? ' "uncollect option"' : ''}`);
         break;
       case 'collect':
-        lines.push(`${id(n.id)} collect`);
+        lines.push(`${id(n.id)} collect${n.how === 'option' ? ' "collect option"' : ''}`);
         break;
       case 'join':
         lines.push(`${id(n.id)} join`);

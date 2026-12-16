@@ -14,6 +14,8 @@ export type Expr =
   | { t: 'index'; object: Expr; index: Expr }
   | { t: 'array'; items: Expr[] }
   | { t: 'object'; props: Array<[string, Expr]> }
+  /** `arg != null`: the value is there, neither `null` nor `undefined` */
+  | { t: 'there'; arg: Expr }
   /** `test ? then : otherwise` */
   | { t: 'cond'; test: Expr; then: Expr; otherwise: Expr }
   /** `` `unknown kind: ${shape.kind}` `` */
@@ -91,6 +93,8 @@ function precedence(e: Expr): number {
       return BINARY[e.op];
     case 'unary':
       return UNARY;
+    case 'there':
+      return BINARY['!=='];
     case 'call':
     case 'member':
     case 'index':
@@ -149,6 +153,8 @@ export function expr(e: Expr): string {
       const arg = at(e.arg, UNARY);
       return `${e.op}${e.op === '-' && arg.startsWith('-') ? ' ' : ''}${arg}`; // never `--x`
     }
+    case 'there':
+      return `${at(e.arg, BINARY['!=='])} != null`;
     case 'call':
       return `${at(e.callee, POSTFIX)}(${e.args.map(expr).join(', ')})`;
     case 'member':

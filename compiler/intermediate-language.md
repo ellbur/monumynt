@@ -63,8 +63,8 @@ There are few of them.
 
 - **A block** is a set of entries with no order among them. The function body is a block, and so is the body of each loop.
 - **A definition** `name = expression` gives a name to the result of one op or one call. In the data, every op node of the diagram is its own definition. The listings write an unnamed, single-use one in place to stay readable; whether a value ends up with a name in the JavaScript is decided at the very end.
-- **A loop** `loop x in list:` has a block as its body, which is run once per entry of the list.
-- **A fill** is something a loop builds up. `names <-` in front of a loop declares its fills, and puts them in the block where the loop is written. There are two kinds: a **list** keeps every value yielded to it, in order; a **sum** keeps a running total, starting from 0.
+- **A loop** `loop x in list:` has a block as its body, which is run once per entry of the list. A loop can also be over one value that may be missing, `loop x in maybe value:`, and then takes one step if the value is there and none if it is not (see "A value that may be missing").
+- **A fill** is something a loop builds up. `names <-` in front of a loop declares its fills, and puts them in the block where the loop is written. There are three kinds: a **list** keeps every value yielded to it, in order; a **sum** keeps a running total, starting from 0; a **maybe** is the one value yielded to it, or `null` if none was (only loops of one step at most fill it).
 - **A yield** `yield name: value` adds the value to a fill, once per step. A yield can add to a fill that belongs further out than its own loop. That is how a join shows up: the inner loop yields straight to the outer loop's list.
 - **A case split** is two special kinds of definition (see "Case splits" below). `shape as circle` is the shape, known to be a circle; it may only be asked for when it is one. `choose(shape, circle: a, square: b)` is `a` or `b`, whichever the shape's case calls for.
 
@@ -172,7 +172,7 @@ feeShares(parcels):
 
 Nothing new was needed in the language for the idea, which is the good news: a value that is there only in some case is a value inside a case of a record, and `as` and `choose` already say how to read one safely. Two small marks were added to the data, neither of them shown in the notation. A `choose` over a record the compiler made is marked `closed`: every tag in it is known, so the back end writes no check for an unknown one. And an `as` can say `at` which field the case shows: a yes/no split has no tag to copy, so its record holds the tested value under its own name (`{ rush, fee }` or `{ rush }`), and the saved order is "in the yes case" when its `rush` field is true.
 
-The record follows the shape of the program. A loop inside a case saves its list in that case's record; a split inside a case saves its record inside the outer one; values every step works out go into every case's record, so a step still saves one thing. What is still worked out twice is open question 7.
+The record follows the shape of the program. A loop inside a case saves its list in that case's record; a split inside a case saves its record inside the outer one; values every step works out go into every case's record, so a step still saves one thing. A case says something about its own step only: a total over all the steps of an inner loop, read in one case, still adds up every step's value, so that value is in every case's record. What is still worked out twice is open question 7.
 
 **Held values** (2026-12-15: "for cases that can't completely be handled otherwise, do it the Haskell way and make everything lazy"). The first loop needs an order's fee only for rush orders; the second needs it only for gifts. Nothing says any one order's fee will be wanted at all, and saving it as it is would work it out on every step. So the step saves the fee without working it out:
 
@@ -224,7 +224,7 @@ names, total <- loop order in orders:    names <- loop order in orders:
 Lazy is the default; sharing the `for` is the cleverness, and it is kept only where it is sure to waste nothing:
 
 - the fill is wanted whenever the loop runs; or
-- it takes no work of its own; or
+- it takes no work of its own (a loop between the fill and its yield counts as work, and so does the list that loop walks); or
 - each costly thing it reads is worked out for a wanted fill of the same loop anyway; or
 - each costly thing it reads is only worked out on a step where a second loop, taking the same steps, reads the fill.
 
@@ -251,13 +251,52 @@ Not done: folding a loop over a *saved* list back into the loop that fills it. M
 
 Two tidy-ups follow the splits, both needed because every split saves into a new list. A saved list with the same values as another list of the same loop is dropped and the other one read (the program's own list is the storage where there is one). And entries of different lists that would share a name inside nested blocks are told apart.
 
+## A value that may be missing
+
+*The problem, in plain terms.* An order may have no coupon. The diagram opens `order.coupon` into an **option flow**: whatever is worked out from the coupon is inside that flow, and only happens when the coupon is there. Joined into a list flow, an option flow is a filter: the list flow skips the steps where the value was missing. How should the intermediate language say that?
+
+*What is done.* An option flow is a loop that takes one step at most. Nothing else had to be invented:
+
+```
+couponLine(order):
+  line (maybe) <- loop coupon in maybe order.coupon:
+      yield line: coupon.code + ': -' + coupon.amount
+  return line
+
+replyTo(people):
+  addresses <- loop person in people:
+      loop email in maybe person.email:
+          yield addresses: email.toLowerCase()
+  return addresses
+```
+
+- `loop x in maybe v:` takes one step, with `x` being `v`, if `v` is there, and no step if `v` is `null` or `undefined`.
+- A `maybe` fill is the one value yielded, or `null` if none was. Only loops that take one step at most fill it.
+- The filter is the second listing: a list loop, a `maybe` loop inside it, and a yield from the inner body to the outer loop's list. That is how every join is written. The three rules need no change: the list needs every value yielded to it, and on a step where the inner loop takes no step, none is.
+
+This is what a lazy functional language would write as a list comprehension over `maybeToList v`.
+
+*Why a loop and not a split.* "There or missing" looks like a split with two cases, and `choose(v, there: ..., missing: null)` would have reused everything a case split already has. It cannot say the filter, though. A `choose` always gives a value; a filter needs a step in which nothing is yielded at all. A loop that takes no step is exactly that. So the option flow is a loop, and the `? :` comes back at the very end, as how the back end *writes* the simplest such loops.
+
+*What the back end does with it.* It is a loop, so second passes, waiting and placement all apply as they stand. Five things are particular to a loop of one step:
+
+1. **It is written as an `if`**: `if (coupon != null) { the step }`. What waits for the loop to take a step goes in that same `if`, before the step.
+2. **Its entry is the value it tested.** Before anything else, every read of a `maybe` loop's entry is rewritten as a read of the tested value (`entriesAsValues` in `compile.ts`). The read is still in the loop's body, so it still only happens when the value is there. After this the value sits outside the loop like any other, and a second pass can read it without anything being saved for it.
+3. **`? :` where that is all it is.** When the step does nothing but settle the loop's own results, each becomes `const x = v != null ? value : null`. One with no name, used once, is written at its use.
+4. **Asking whether a value is there is no work.** A `maybe` loop whose results bring no costly work with them (inside the loop or outside) never waits, as arithmetic never does: it is "needed always". Not so if any of it only exists in one case of a split; then it stays in its case, however cheap. A `maybe` loop taking its step is also not counted as work anywhere costs are compared.
+5. **What it saves for a second pass is one record or nothing**, not a list, and the second pass is a `maybe` loop over that record: `if (saved != null) { ... saved.profile ... }`. Always a record, even for one value, so that a saved value that is itself missing is not taken for "no step". (`store.ts`: a `maybe` fill where a list loop gets a `list` fill. A loop over such a record takes the same steps as the loop that saved it, which the back end relies on in the same places as for a list.)
+
+*Not done.* When a filter needs a second pass, the outer loop saves each step's value, there or not, and the second pass tests again. One saved list of just the values that were there, walked by one loop, would be the natural code; it needs the rewrite to treat a joined pair of loops as one, which it does not. Nested `maybe` loops are nested `if`s, never `a != null && b != null`.
+
+*Open.* How a **test** becomes an option flow. "Orders over 100" is a yes/no case, not a value that may be missing. Today the program has to merge to a value that is missing in the `no` case and open that. Whether a case wire can be turned into an option flow directly, or a split is a kind of flow opener, is a question for the visual language first.
+
 ## What each side does
 
 ### The front end (knows about flows)
 
 - Works out which flows each wire is inside (`analyze.ts`). That decides which block each definition is written in and which loop is inside which.
 - Refuses programs that do not make sense: two unrelated flows combined, a flow closed in the wrong order, an output still inside a flow or a case, a value in two cases at once.
-- Writes each node as one piece: an op as a definition, an uncollect as a loop, a collect as a fill and a yield, a sum as a fill that keeps a total, a split as an `as` per case, a merge as a `choose`. A join writes nothing of its own; it only decided where a yield goes.
+- Writes each node as one piece: an op as a definition, an uncollect as a loop (of an option flow: a `maybe` loop), a collect as a fill and a yield, a sum as a fill that keeps a total, a split as an `as` per case, a merge as a `choose`. A join writes nothing of its own; it only decided where a yield goes.
 
 That is all. Later work on the visual language lands here too, and stays out of the back end: accepting time-travel programs (choosing the nesting), and new kinds of flow, each of which needs only a way to be written in the middle language.
 
@@ -455,6 +494,8 @@ In twelve steps, each held steady by the tests: they check the exact JavaScript 
 
 12. **Loops that were one loop go back into one `for`** (2026-12-16). See "A list that may not be wanted". One example changed: `giftPostage` went from three loops to two. It is rare in random programs: loops were put back together in 25 of the plain 20,000, 2 of the 20,000 with splits, and 357 of the 20,000 in the third sweep. That is as it should be. Of the pairs that could be put together by shape (same block, same list, from one loop), 98 in 100 in the plain sweep are turned down because one reads the other's list. In the third sweep about half are, and nearly all the rest because one of them would then ride at a cost, which is the reason it was split off; under 2 in 100 go together. Not one was turned down only because of the cautious report on saved lists (3,000 programs of the third sweep looked at). The counts of exact programs did not move in any sweep.
 
+13. **The option flow** (2026-12-16). See "A value that may be missing". The language grew by one word: a loop can be `maybe`, and so can a fill. The front end grew by two lines. The back end needed more than that, though nothing in it is about flows: how such a loop is written (`if`, or `? :`), its entry being the tested value, never waiting when there is nothing costly in it, and one saved record in place of a saved list. Six examples were added and no old one changed. Three sweeps were added, the three old ones with option flows mixed in, so there are six. Of 20,000 programs each: with option flows alone, 15,943 ask whether a value is there, 7,184 have a filter, and 19,941 are vouched for as exact; with case splits too, 13,244, 7,611 and 19,959; with a split inside a flow that needs its own result, 6,925, 2,556 and 16,738 (174 with an inner list made twice). The three old sweeps moved by two programs (the plain one: 19,930 exact to 19,928) and by a few more loops put back together (25 to 37, 2 to 5, 357 to 359), all from the first of the two old mistakes below.
+
 Two mistakes were caught by the random sweep during step 4, both in what the compiler *reports* rather than in the code it writes. A list and its running total, filled from one value, were each excusing the other ("that value is worked out anyway"). And "the same steps as that loop" was taken to be enough without checking that the other loop runs at all.
 
 Two more were caught during step 5. A first loop was saving values whose only real reader now waited in a cell, so they could be worked out for nothing, and nothing said so (a report mistake again). And a value was written outside the `if` block that held the list it read, which does not run at all. That one came from treating "when is it needed" and "where must it be written" as one question; they are now two (see "A loop that waits").
@@ -472,6 +513,8 @@ One more during step 10, and it was older than the step. A value was saved by a 
 About a dozen during step 11, found by all three sweeps; most stopped the program or the compiler rather than giving a wrong answer. The ones worth remembering. Riders were first judged while every saved value was still held, so everything looked unwanted and far too much was split off; then the holds were taken off for good before judging, and a later split removed the reader that had justified one. Hence the trial copy. A split-off total reused, as its saved list, the very list it was being split from. A value saved plain because "its split's record needs it" was saved plain even where no record was made. A compiler-made record forced the test of its split on every step, wanted or not; records are now held like any other saved value. A read of a held value inside a record that a later rewrite moved lost track of its hold. One gave a wrong answer: a compiler-made copy of a list took the name of the loop entry it was read from. And the last: a total read as the value for one case of a choice was counted as read on every step.
 
 One during step 12, caught by a fixed test before any sweep ran. "Neither reads a list the other fills" was first asked list by list. But a total and a list filled by one loop come out of one `for`, so needing the total needs whatever the list needs: the scaled values needed the total of `ys`, the loop over `ys` also needed the squares, and putting the two loops over `xs` together made a loop that waits on itself.
+
+Two during step 13, both found by the new sweeps, and both older than the option flow: each was reproduced on the code as it stood before, with no option flow in the program. Option flows only made the shapes common enough to be drawn, since any number can be opened as an option where a list loop needs a list. The first was wasted work with no report. A list yielded from *inside an inner loop* was taken to cost nothing whenever the value yielded was not an op ("it is worked out anyway"); but the inner loop's entry is not an op, and making it takes the inner loop and the list it walks. So such a list rode along in a `for` that ran for another list's sake. Now "worked out anyway" is only said of a yield in the loop's own body, and the rest is left to the piece-by-piece check, which counts inner loops. The second gave a wrong answer. A total over every step of an inner loop was read, in the second pass, only in one case of a split tested inside that loop; the second pass adds the total up again from saved records (the list made twice of open question 7). The value added up was saved only in that one case's record, because the case of the step that *reads* the total was carried over to every step that *feeds* it. A case is now left behind when a read crosses into a list made by the loop the case was tested in (`follow` in `store.ts`). Both have a fixed test now.
 
 The six in the reports all come from one fact: saving a case's value makes the first loop work it out, so the saving is only free if the second loop then reads it every time that case comes up. Nothing said so at first. Then "every time that case comes up" was judged too kindly, three ways: a read inside a choice that can never pick it (a choice written inside another case of its own split) counted; a read that also waits for a second, unrelated split counted; and when a second loop was itself given a second loop, the reads that moved there were forgotten, so one reader was vouching for a record another reader only partly used. A shortcut took the entry of a *saved* list for something that costs nothing, like the entry of a list the program was given, when reading it is what makes the first loop run. And one hole was older than step 7 and only came to light now: a list whose one use was to be gathered, whole, into a list nobody read counted as wanted. A list is now wanted only by something that is itself wanted.
 
@@ -500,13 +543,13 @@ The six in the reports all come from one fact: saving a case's value makes the f
 3. **One `for`, several fills, not all wanted.** *Answered 2026-12-16:* a fill that takes work of its own and may not be wanted gets a loop of its own, which waits (see "A list that may not be wanted"). Loops that can share a `for` again after the splits are put back together (step 12). What is left is tidiness, not correctness. A loop over a saved list is never folded back into the loop that fills the list, even where nothing stands between them. A split-off loop that shares a value with its old loop reads a saved list where walking the original list again would often read better. And two splits of one loop can save nearly the same thing in two lists (`savedOrders`, `savedOrders2`).
 4. **Is a yield to an outer list the right way to write a join?** It is direct, and it means a join costs nothing: no flattening step to undo. The alternative, inner lists flattened afterwards, would reintroduce the bottleneck the visual language exists to avoid.
 5. **Which other kinds of fill?** See "What the rule does not reach yet". A general fold would cover sum, count, maximum and the rest, and is also what state from the previous step will need.
-6. **Does it leave room for what is coming?** A sketch, not a plan: an option flow is a loop that takes at most one step, so it could be the same `loop`, printed as an `if`. Two aligned flows are one loop over two lists in step. State from the previous step is a fill whose current value can be read inside the loop (a running total is the simplest one, read only at the end). Early termination is natural in a lazy language, since nothing past the stopping point is ever asked for; whether it prints as a clean `break` is the back end's problem. Each of these should be tried on paper before the language grows.
+6. **Does it leave room for what is coming?** The option flow was the first test of this, and it held: an option flow is a loop that takes at most one step, the same `loop`, written as an `if` (see "A value that may be missing"; built 2026-12-16). The rest is still a sketch, not a plan. Two aligned flows are one loop over two lists in step. State from the previous step is a fill whose current value can be read inside the loop (a running total is the simplest one, read only at the end). Early termination is natural in a lazy language, since nothing past the stopping point is ever asked for; whether it prints as a clean `break` is the back end's problem. Each of these should be tried on paper before the language grows.
 
 7. **Saving a value that only exists in a case: what is left.** The plain shape is handled by a record per case (see "The second loop and a split"). Where no record can carry a value (the second loop needs it in more cases than the first had it in; it is needed in two cases of three; it sits outside an inner loop and is needed only in a case inside it), the value is held: see "Held values" below. What is left is the same for a whole *list*: an inner loop whose list both loops need, where no step of the first is sure to make it. A list cannot be held yet, so it is made twice, and reported (`compileDetails(program).twice`).
    (A total that rode along in a first loop and was worked out for nothing used to be noted here as a price; it now gets a loop of its own, question 3.)
 8. **Should a merge pull the code after it into the branches?** Today `let x; if (...) { x = a; } else { x = b; }` and then the use of `x`. A person often writes the use in each branch, or returns from each. That is a different program shape (the continuation copied into every case), and it matters most for early termination, which is deliberately not started.
 9. **A choice inside a case of its own split.** Nothing stops a diagram from merging a split's cases inside one of that split's own cases, and random programs do it often. The inner choice can only ever pick one way, but it is written out in full: `y ? n : f(y ? y : total())`. Worse, the value in the arm that can never be picked may be what makes a flow "need its own result", so a second loop and a saved record are made for a value nobody can ask for (the compiler reports the wasted work as `eager`). Replacing such a choice by the one value it can have, before anything else looks at the function, would fix both. Not done; a person is unlikely to draw it.
-10. **The reports are cautious about saved lists.** In the sweep built for saved records (20,000 programs), 7,200 are reported as possibly doing work nothing needed, and the count shows such work in 15 of them on the inputs tried. The report is safe, not sharp. What is named is a saved list every time (in a sample of 600): the compiler could not show that everything the first loop worked out, to save, is then read by the loop that walks the list. Why it cannot is not yet looked into; the place to start is the check on a saved list, which has grown rule by rule. Also still blunt: uses two loops down are "no telling", even when every step of both loops reads the value.
+10. **The reports are cautious about saved lists.** In the sweep built for saved records (20,000 programs), 7,200 are reported as possibly doing work nothing needed, and the count shows such work in 14 of them on the inputs tried. The report is safe, not sharp. What is named is a saved list every time (in a sample of 600): the compiler could not show that everything the first loop worked out, to save, is then read by the loop that walks the list. Why it cannot is not yet looked into; the place to start is the check on a saved list, which has grown rule by rule. Also still blunt: uses two loops down are "no telling", even when every step of both loops reads the value.
 
 ## Sources
 
