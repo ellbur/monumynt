@@ -170,6 +170,8 @@ class Compiler {
   private judging = false;
   /** Reads, in a second loop, of values that `settle` found are worked out anyway: saving them forced nothing. */
   private sure = new Set<Id>();
+  /** Saved lists holding a value whose hold came off though nothing is sure to want it (see `settle`). */
+  private forced = new Set<Id>();
   /** Set once the function is final and `plan` has run: from then on, values wait until they are needed. */
   private planned = false;
   private live = new Set<Id>();
@@ -649,6 +651,8 @@ class Compiler {
       if (!exact && saved.kind === 'fill' && first !== undefined && this.costsNothingMore(saved, first)) exact = true;
       if (!exact) this.eager.push(list);
     }
+    // (and the lists that save a value nobody is sure to want, worked out all the same, where `settle` had to say so)
+    for (const list of this.forced) if (!this.eager.includes(list)) this.eager.push(list);
   }
 
   /**
@@ -801,59 +805,80 @@ class Compiler {
     if (strictly) this.strictVia.set(id, via);
     const forValue = (one: Need, m: Id) => void (via.get(one)?.add(m) ?? via.set(one, new Set([m])));
     const passOn = (m: Item) => {
-      if (strictly && m.kind === 'def' && m.in.length === depth) for (const [one, members] of this.strictVia.get(m.id) ?? []) for (const x of members) forValue(one, x);
+      if (strictly && m.kind === 'def') for (const [one, members] of this.strictVia.get(m.id) ?? []) for (const x of members) forValue(one, x);
     };
-    // A use in the same block passes its own reasons on. A use one loop down, on every step of that loop,
-    // means "when that loop takes a step". Anything else is only known at the use.
-    const from = (path: Path, reasons: () => Iterable<Need>, need: () => Need) => {
-      if (path.length === depth) for (const one of reasons()) found.add(one);
-      else found.add(path.length === depth + 1 && need() === 'always' ? `in:${path[depth]}` : 'lazy');
+    // A use in the same block passes its own reasons on. Uses further in are gathered per loop of this
+    // block that they are under, and judged together below: the reasons of a use one loop down, and
+    // "no telling" for anything deeper.
+    const under = new Map<Id, Set<Need>>();
+    const into = (path: Path): Set<Need> => {
+      if (path.length === depth) return found;
+      if (!under.has(path[depth])) under.set(path[depth], new Set());
+      return under.get(path[depth])!;
+    };
+    const from = (path: Path, reasons: () => Iterable<Need>, m?: Item) => {
+      const set = into(path);
+      if (path.length > depth + 1) return void set.add('lazy');
+      let any = false;
+      for (const one of reasons()) {
+        set.add(one);
+        any = true;
+      }
+      // (a use nothing needs: not strictly a reason; for writing the code, it is there on every step)
+      if (!any && m && path.length > depth && !strictly) set.add('always');
+      if (m) passOn(m);
     };
     if (this.fn.results.some((r) => 'ref' in r.value && r.value.ref === id)) found.add('always');
     for (const m of this.users.get(id) ?? []) {
       if (m.kind === 'def' && m.op.kind === 'choose') {
         // The value that says which case: needed whenever the choice is. A case's own value: only when that case comes up.
-        if (sameVal(m.args[0], { ref: id })) {
-          from(m.in, () => this.reasons(m.id, strictly), () => this.needOf(m.id, strictly));
-          passOn(m);
-        }
+        if (sameVal(m.args[0], { ref: id })) from(m.in, () => this.reasons(m.id, strictly), m);
         m.args.forEach((arg, i) => {
           if (i === 0 || !sameVal(arg, { ref: id })) return;
-          if (m.in.length !== depth) return void found.add('lazy');
+          if (m.in.length > depth + 1) return void into(m.in).add('lazy');
           // counted per `if` statement where the split is written as one, else per choice
           const g = this.groupOf.get(m.id)!;
-          found.add(this.stmts.has(g) ? `arm:${g}:${i - 1}` : `pick:${m.id}:${i - 1}`);
+          into(m.in).add(this.stmts.has(g) ? `arm:${g}:${i - 1}` : `pick:${m.id}:${i - 1}`);
           if (this.stmts.has(g)) forValue(`arm:${g}:${i - 1}`, m.id);
         });
       } else if (isHold(m)) {
         if (!this.judging) found.add('lazy'); // held: needed whenever someone asks what was held, wherever that is
-      }
-      else if (m.kind === 'def') {
-        from(m.in, () => this.reasons(m.id, strictly), () => this.needOf(m.id, strictly));
-        passOn(m);
-      } else if (m.kind === 'fill') {
+      } else if (m.kind === 'def') from(m.in, () => this.reasons(m.id, strictly), m);
+      else if (m.kind === 'fill') {
         if (strictly && this.loose(m.site[m.outside]).includes(m)) continue;
-        from(m.site, () => ['always'], () => 'always');
-      } else if (m.kind === 'loop') from(m.in, () => [this.runs(m.id)], () => this.runs(m.id));
+        from(m.site, () => ['always']);
+      } else if (m.kind === 'loop') from(m.in, () => [this.runs(m.id)]);
     }
     // Needed in every case of a choice, one way or another: needed whenever the choice is.
-    for (;;) {
-      const cases = new Map<string, Need[]>();
-      for (const one of found) if (one.startsWith('pick:') || one.startsWith('arm:')) cases.set(one.slice(0, one.lastIndexOf(':')), [...(cases.get(one.slice(0, one.lastIndexOf(':'))) ?? []), one]);
-      const whole = [...cases].find(([choice, seen]) => seen.length === choices(this.t.item(choice.slice(choice.indexOf(':') + 1))));
-      if (!whole) break;
-      for (const one of whole[1]) found.delete(one);
-      const choice = whole[0].slice(whole[0].indexOf(':') + 1);
-      if (strictly && whole[0].startsWith('arm:')) {
-        // wanted whenever one of the `if`'s values is that needs it in every branch; failing that, always
-        // if every branch has a value that is always wanted and needs it; and otherwise there is no telling
-        const members = whole[1].map((one) => via.get(one) ?? new Set<Id>());
-        const full = this.groups.get(choice)!.filter((m) => members.every((ms) => ms.has(m.id)));
-        for (const m of full) for (const one of this.reasons(m.id, true)) found.add(one);
-        if (!full.length) found.add(members.every((ms) => [...ms].some((m) => this.needOf(m, true) === 'always')) ? 'always' : 'lazy');
-        continue;
+    const whole = (found: Set<Need>) => {
+      for (;;) {
+        const cases = new Map<string, Need[]>();
+        for (const one of found) if (one.startsWith('pick:') || one.startsWith('arm:')) cases.set(one.slice(0, one.lastIndexOf(':')), [...(cases.get(one.slice(0, one.lastIndexOf(':'))) ?? []), one]);
+        const all = [...cases].find(([choice, seen]) => seen.length === choices(this.t.item(choice.slice(choice.indexOf(':') + 1))));
+        if (!all) break;
+        for (const one of all[1]) found.delete(one);
+        const choice = all[0].slice(all[0].indexOf(':') + 1);
+        if (strictly && all[0].startsWith('arm:')) {
+          // wanted whenever one of the `if`'s values is that needs it in every branch; failing that, always
+          // if every branch has a value that is always wanted and needs it; and otherwise there is no telling
+          const members = all[1].map((one) => via.get(one) ?? new Set<Id>());
+          const full = this.groups.get(choice)!.filter((m) => members.every((ms) => ms.has(m.id)));
+          for (const m of full) for (const one of this.reasons(m.id, true)) found.add(one);
+          if (!full.length) found.add(members.every((ms) => [...ms].some((m) => this.needOf(m, true) === 'always')) ? 'always' : 'lazy');
+          continue;
+        }
+        for (const one of this.splitReasons(choice, strictly)) found.add(one);
       }
-      for (const one of this.splitReasons(choice, strictly)) found.add(one);
+    };
+    whole(found);
+    // Under one loop: if the uses there add up to "on every step of that loop", the value is needed
+    // when that loop takes a step. (A total read in both branches of a choice in the loop, say, or read
+    // on every step and once more somewhere deeper.) Anything less is only known at the use.
+    for (const [loop, uses] of under) {
+      whole(uses);
+      let need: Need | undefined;
+      for (const one of uses) need = this.both(need, one);
+      found.add(need === 'always' ? `in:${loop}` : 'lazy');
     }
     return found;
   }
@@ -1404,8 +1429,10 @@ class Compiler {
   //     first does; or
   //   - nobody is sure to want it, but the code as it stands works it out on
   //     every such step all the same: a total that rides along in its `for`
-  //     adds it up, wanted or not. Holding it would change nothing. (The
-  //     list it is saved in is then reported in `eager`, as before.)
+  //     adds it up, wanted or not. Holding it would change nothing. (Work
+  //     may then be done for nothing, and `eager` says so: it names the
+  //     total, or the saved list where its readers do not use the value
+  //     every time.)
   //
   // What is left held is what nothing works out for sure: those become
   // `once` cells. So a cell in the output means "this may never be run".
@@ -1422,7 +1449,7 @@ class Compiler {
     judge.made = this.made;
     judge.judging = true;
     judge.plan();
-    const verdict = judge.workedOutAnyway();
+    const { verdict, used } = judge.workedOutAnyway();
     // An `ask` may be handed what any of several `hold`s held, and one `hold` may be asked in several
     // places: all of them change together, or none does.
     const group = new Map<Id, Id>();
@@ -1446,7 +1473,29 @@ class Compiler {
     for (const id of kept) kept.add(top(id));
     for (const id of unwanted) unwanted.add(top(id));
     const sub = new Map<Id, Val>();
-    for (const n of this.fn.items) if (aHold(n) && !kept.has(top(n.id))) sub.set(n.id, n.args[0]);
+    // A value worked out all the same, with nobody sure to want it. Whether the loop that walks its list
+    // reads it every time is looked at when the lists are reported (`usesAll`). That cannot see a read by
+    // a later loop still, out of a record carried along whole: then the list is reported here and now.
+    const listsOf = (id: Id, seen = new Set<Id>()): Id[] =>
+      (judge.users.get(id) ?? []).flatMap((u) => {
+        if (u.kind === 'fill') return this.made.saved.has(u.id) ? [u.id] : [];
+        if (u.kind !== 'def' || (u.op.kind !== 'object' && u.op.kind !== 'choose') || seen.has(u.id)) return [];
+        seen.add(u.id);
+        return listsOf(u.id, seen);
+      });
+    for (const n of this.fn.items) {
+      if (!aHold(n) || kept.has(top(n.id))) continue;
+      sub.set(n.id, n.args[0]);
+      if (!unwanted.has(top(n.id)) || !judge.live.has(n.id)) continue;
+      const lists = listsOf(n.id);
+      const direct = ({ ask }: { ask: Def }) => {
+        const loop = ask.in[ask.in.length - 1];
+        return loop !== undefined && [...this.sources(this.t.loop(loop).over)].every((id) => lists.includes(id));
+      };
+      // (not if that loop itself uses the value whenever it is saved: then a later reader changes nothing)
+      const mine = asks.filter((a) => judge.live.has(a.ask.id) && a.from.includes(n.id));
+      if (mine.some((a) => !direct(a)) && !mine.some((a) => direct(a) && used.get(n.id)?.has(a.ask.id))) for (const list of lists) this.forced.add(list);
+    }
     for (const { ask, from } of asks) {
       if (!from.length || kept.has(top(from[0]))) continue;
       sub.set(ask.id, ask.args[0]);
@@ -1550,8 +1599,10 @@ class Compiler {
    * saved. `unwanted`: it is not, but the code as it stands works it out all
    * the same. `held`: neither. Asked of a compiler that is `judging`.
    */
-  private workedOutAnyway(): Map<Id, 'wanted' | 'unwanted' | 'held'> {
+  private workedOutAnyway(): { verdict: Map<Id, 'wanted' | 'unwanted' | 'held'>; used: Map<Id, Set<Id>> } {
     const verdict = new Map<Id, 'wanted' | 'unwanted' | 'held'>();
+    /** Per `hold`: its `ask`s that are sure to be needed whenever the value is saved (whether or not their loop runs). */
+    const used = new Map<Id, Set<Id>>();
     const asks = new Map<Id, Def[]>();
     for (const n of this.fn.items) {
       if (!this.live.has(n.id) || !anAsk(n)) continue;
@@ -1575,9 +1626,10 @@ class Compiler {
       const whenever = (id: Id, wanted: boolean) => this.wheneverItsCase(id, where!, new Set(), wanted);
       const asked = (wanted: boolean) => (asks.get(h.id) ?? []).some((a) => a.in.length === h.in.length && first !== undefined && this.runsWith(a.in[a.in.length - 1], first) && whenever(a.id, wanted));
       const there = where !== undefined && [...this.cases(v.ref)].every((one) => where.get(one.slice(0, one.indexOf(':'))) === one.slice(one.indexOf(':') + 1));
+      if (there) used.set(h.id, new Set((asks.get(h.id) ?? []).filter((a) => a.in.length === h.in.length && whenever(a.id, true)).map((a) => a.id)));
       verdict.set(h.id, there && (!works(v) || whenever(v.ref, true) || asked(true)) ? 'wanted' : there && (whenever(v.ref, false) || asked(false)) ? 'unwanted' : 'held');
     }
-    return verdict;
+    return { verdict, used };
   }
 
   /**

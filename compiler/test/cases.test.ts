@@ -579,6 +579,109 @@ function taxShares(orders) {
   assert.deepEqual(compileDetails(program).twice, []);
 });
 
+test('a costly value read in both branches of a choice in a loop is needed on every step: it waits in the loop\'s `if`, not in a cell', () => {
+  const b = new Builder('labels');
+  const rate = b.call('loadRate', [b.input('region')], { name: 'rate' });
+  const item = b.uncollect(b.input('items'));
+  const taxed = b.yesNo(b.field(item.el, 'taxed'));
+  const price = b.merge([[taxed.yes, b.binary('*', b.field(item.el, 'price'), rate)], [taxed.no, b.binary('+', b.field(item.el, 'price'), rate)]]);
+  expect(
+    b.finish({ result: b.collect(item.flow, price) }),
+    `
+function labels(region, items) {
+  const result = [];
+  if (items.length > 0) {
+    const rate = loadRate(region);
+    for (const item of items) {
+      result.push(item.taxed ? item.price * rate : item.price + rate);
+    }
+  }
+  return result;
+}
+`,
+    [
+      [{ region: 'eu', items: [{ taxed: true, price: 2 }, { taxed: false, price: 3 }] }, ['loadRate']],
+      [{ region: 'eu', items: [] }, []],
+    ],
+  );
+});
+
+test('read on every step and once more inside a branch: the same', () => {
+  const b = new Builder('labels');
+  const rate = b.call('loadRate', [b.input('region')], { name: 'rate' });
+  const item = b.uncollect(b.input('items'));
+  const taxed = b.yesNo(b.field(item.el, 'taxed'));
+  const price = b.binary('+', rate, b.merge([[taxed.yes, b.binary('*', b.field(item.el, 'price'), rate)], [taxed.no, 0]]));
+  expect(
+    b.finish({ result: b.collect(item.flow, price) }),
+    `
+function labels(region, items) {
+  const result = [];
+  if (items.length > 0) {
+    const rate = loadRate(region);
+    for (const item of items) {
+      result.push(rate + (item.taxed ? item.price * rate : 0));
+    }
+  }
+  return result;
+}
+`,
+    [
+      [{ region: 'eu', items: [{ taxed: false, price: 3 }] }, ['loadRate']],
+      [{ region: 'eu', items: [] }, []],
+    ],
+  );
+});
+
+test('read in one branch only: no step is sure to need it, so it is a cell', () => {
+  const b = new Builder('labels');
+  const rate = b.call('loadRate', [b.input('region')], { name: 'rate' });
+  const item = b.uncollect(b.input('items'));
+  const taxed = b.yesNo(b.field(item.el, 'taxed'));
+  const price = b.merge([[taxed.yes, b.binary('*', b.field(item.el, 'price'), rate)], [taxed.no, b.field(item.el, 'price')]]);
+  expect(
+    b.finish({ result: b.collect(item.flow, price) }),
+    `
+function labels(region, items) {
+  const rate = once(() => loadRate(region));
+  const result = [];
+  for (const item of items) {
+    result.push(item.taxed ? item.price * rate() : item.price);
+  }
+  return result;
+}
+`,
+    [
+      [{ region: 'eu', items: [{ taxed: true, price: 2 }, { taxed: true, price: 3 }] }, ['loadRate']],
+      [{ region: 'eu', items: [{ taxed: false, price: 3 }] }, []],
+    ],
+  );
+});
+
+test('a total read in both branches of a choice in the second loop is needed whenever that loop takes a step: nothing to report', () => {
+  const b = new Builder('giftShares');
+  const order = b.uncollect(b.input('orders'));
+  const rush = b.yesNo(b.field(order.el, 'rush'));
+  const gift = b.yesNo(b.field(order.el, 'gift'));
+  const fee = b.call('fetchFee', [b.field(order.el, 'id')], { name: 'fee' });
+  const cost = b.merge([[rush.yes, b.binary('+', b.field(order.el, 'price'), fee)], [rush.no, b.field(order.el, 'price')]], { name: 'cost' });
+  const total = b.sum(b.collect(order.flow, cost, { name: 'costs' }), { name: 'total' });
+  const both = b.finish({ result: b.collect(order.flow, b.merge([[gift.yes, b.binary('/', fee, total)], [gift.no, b.binary('/', b.field(order.el, 'price'), total)]])) });
+  assert.deepEqual(compileDetails(both).eager, []);
+  assert.match(compile(both), /result\.push\(order\.gift \? fee\(\) \/ total : order\.price \/ total\);/);
+
+  // Read for gifts only, the total may be added up for nothing (no gifts), and every rush order's fee with it. That is said.
+  const c = new Builder('giftShares');
+  const order2 = c.uncollect(c.input('orders'));
+  const rush2 = c.yesNo(c.field(order2.el, 'rush'));
+  const gift2 = c.yesNo(c.field(order2.el, 'gift'));
+  const fee2 = c.call('fetchFee', [c.field(order2.el, 'id')], { name: 'fee' });
+  const cost2 = c.merge([[rush2.yes, c.binary('+', c.field(order2.el, 'price'), fee2)], [rush2.no, c.field(order2.el, 'price')]], { name: 'cost' });
+  const total2 = c.sum(c.collect(order2.flow, cost2, { name: 'costs' }), { name: 'total' });
+  const one = c.finish({ result: c.collect(order2.flow, c.merge([[gift2.yes, c.binary('/', fee2, total2)], [gift2.no, 0]])) });
+  assert.deepEqual(compileDetails(one).eager, [total2.node]);
+});
+
 test('a split inside a case', () => {
   const b = new Builder('nested');
   const shape = b.input('shape');
