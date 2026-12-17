@@ -1083,3 +1083,246 @@ function tipShares(orders) {
 ```
 
 Sample run: `tipShares([{ id: 1, tip: 2 }, { id: 2 }, { id: 3, tip: 6 }])` gives `[0.25, 0.75]`.
+
+## A loop that stops early: an option flow taken out of an iter flow
+
+A quote is the price of every item, and there is no quote if any item has no price. Inside the loop over the items, the price is opened into an option flow. The commute takes that option flow out of the loop: outside, it takes its step only if it took one on every step of the loop. Inside it the loop is the same loop, collected as usual. In the code that is a `for` with a `break`. The first item with no price settles the answer, and no item after it is looked at. The `break` is allowed because `prices` is only read where `complete` stayed true, and then the loop ran to its end.
+
+![priceList](diagrams/priceList.svg)
+
+```
+priceList(items):
+  complete (every), prices <- loop item in items:
+      price = item.price
+      yield complete: price != null
+      loop price in maybe price:
+          yield prices: price
+  quote (maybe) <- loop when complete:
+      yield quote: prices
+  return quote
+```
+
+```js
+function priceList(items) {
+  let complete = true;
+  const prices = [];
+  for (const item of items) {
+    const price = item.price;
+    if (price == null) {
+      complete = false;
+      break;
+    }
+    prices.push(price);
+  }
+  return complete ? prices : null;
+}
+```
+
+Sample run: `priceList([{ name: 'kettle', price: 30 }, { name: 'lamp' }, { name: 'scarf', price: 5 }])` gives `null`.
+
+## The same flow collected whole, beside the loop that stops
+
+The commute does not use the loop up. Its flow wire is still there, and here it is collected as well: every item's name, priced or not. That list must not be cut short, so it does not share a `for` with the `break`. There are two loops: one that runs to the end, and one that may stop. A loop that breaks never shares a `for` with one that has to finish. (The total is a sum, so the second loop keeps a running total instead of a list. `priced` is the name the program gave the commute.)
+
+![stockReport](diagrams/stockReport.svg)
+
+```
+stockReport(items):
+  priced (every), names, list, total (sum) <- loop item in items:
+      price = item.price
+      yield priced: price != null
+      yield names: item.name
+      loop price in maybe price:
+          yield list: price
+          yield total: price
+  total2 (maybe) <- loop when priced:
+      yield total2: total
+  return { names, total: total2 }
+```
+
+After the back end gives loops of their own to what cannot share one:
+
+```
+stockReport(items):
+  names <- loop item in items:
+      yield names: item.name
+  priced (every), total (sum) <- loop item in items:
+      price = item.price
+      yield priced: price != null
+      loop price in maybe price:
+          yield total: price
+  total2 (maybe) <- loop when priced:
+      yield total2: total
+  return { names, total: total2 }
+```
+
+```js
+function stockReport(items) {
+  const names = [];
+  for (const item of items) {
+    names.push(item.name);
+  }
+  let priced = true;
+  let total = 0;
+  for (const item of items) {
+    const price = item.price;
+    if (price == null) {
+      priced = false;
+      break;
+    }
+    total += price;
+  }
+  const total2 = priced ? total : null;
+  return { names, total: total2 };
+}
+```
+
+Sample run: `stockReport([{ name: 'kettle', price: 30 }, { name: 'lamp' }, { name: 'scarf', price: 5 }])` gives `{ names: ['kettle', 'lamp', 'scarf'], total: null }`.
+
+## Costly work waits until every step is known to pass
+
+Each parcel's fee is looked up with a call, and the fees are only wanted if every parcel has a region. The diagram cannot say that the lookups come before or after the test: the commute is drawn beside the values, not above or below them. So the rule that a node runs only if its value is needed decides. No fee is needed unless every parcel has a region, so no fee is looked up until that is known. The first loop only tests, and saves the regions it saw. The second, inside `if (complete)`, looks up the fees. (With nothing costly in the loop, as in the first example, the two are one loop.)
+
+![deliveryQuote](diagrams/deliveryQuote.svg)
+
+```
+deliveryQuote(parcels):
+  complete (every), fees <- loop parcel in parcels:
+      region = parcel.region
+      yield complete: region != null
+      loop region in maybe region:
+          yield fees: courierFee(region)
+  quote (maybe) <- loop when complete:
+      yield quote: fees
+  return quote
+```
+
+After the back end gives loops of their own to what cannot share one:
+
+```
+deliveryQuote(parcels):
+  complete (every), regions <- loop parcel in parcels:
+      region = parcel.region
+      yield complete: region != null
+      yield regions: region
+  quote (maybe) <- loop when complete:
+      yield quote: fees
+  fees <- loop region in regions:
+      loop region in maybe region:
+          yield fees: courierFee(region)
+  return quote
+```
+
+```js
+function deliveryQuote(parcels) {
+  let complete = true;
+  const regions = [];
+  for (const parcel of parcels) {
+    const region = parcel.region;
+    if (region == null) {
+      complete = false;
+      break;
+    }
+    regions.push(region);
+  }
+  let quote = null;
+  if (complete) {
+    const fees = [];
+    for (const region of regions) {
+      fees.push(courierFee(region));
+    }
+    quote = fees;
+  }
+  return quote;
+}
+```
+
+Sample run: `deliveryQuote([{ region: 'north' }, { region: 'south' }])` gives `[6, 4]`.
+
+## Keeping the rows with nothing missing
+
+What the commute hands back is an option flow like any other. Joined into the loop over the rows, it is a filter: a row is kept if every cell in it is there. The inner loop stops at the first gap in a row, and the row is dropped.
+
+![fullRows](diagrams/fullRows.svg)
+
+```
+fullRows(rows):
+  full <- loop row in rows:
+      complete (every), cells <- loop cell in row:
+          yield complete: cell != null
+          loop cell in maybe cell:
+              yield cells: cell
+      loop when complete:
+          yield full: cells
+  return full
+```
+
+```js
+function fullRows(rows) {
+  const full = [];
+  for (const row of rows) {
+    let complete = true;
+    const cells = [];
+    for (const cell of row) {
+      if (cell == null) {
+        complete = false;
+        break;
+      }
+      cells.push(cell);
+    }
+    if (complete) {
+      full.push(cells);
+    }
+  }
+  return full;
+}
+```
+
+Sample run: `fullRows([[1, 2], [3, null, 4], []])` gives `[[1, 2], []]`.
+
+## One commute after another: the whole table, or nothing
+
+Or it can be taken out again. The first commute takes "this cell is there" out of the loop over a row: "this row is complete". The second takes that out of the loop over the rows: "every row is complete". One gap anywhere, and both loops stop. After the outer `break` test, the row is known to be complete, so `table.push(cells)` needs no `if` of its own.
+
+![wholeTable](diagrams/wholeTable.svg)
+
+```
+wholeTable(rows):
+  allComplete (every), table <- loop row in rows:
+      rowComplete (every), cells <- loop cell in row:
+          yield rowComplete: cell != null
+          loop cell in maybe cell:
+              yield cells: cell
+      yield allComplete: rowComplete
+      loop when rowComplete:
+          yield table: cells
+  result (maybe) <- loop when allComplete:
+      yield result: table
+  return result
+```
+
+```js
+function wholeTable(rows) {
+  let allComplete = true;
+  const table = [];
+  for (const row of rows) {
+    let rowComplete = true;
+    const cells = [];
+    for (const cell of row) {
+      if (cell == null) {
+        rowComplete = false;
+        break;
+      }
+      cells.push(cell);
+    }
+    if (!rowComplete) {
+      allComplete = false;
+      break;
+    }
+    table.push(cells);
+  }
+  return allComplete ? table : null;
+}
+```
+
+Sample run: `wholeTable([[1, 2], [3], []])` gives `[[1, 2], [3], []]`.

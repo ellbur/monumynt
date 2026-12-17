@@ -133,3 +133,68 @@ test('a split needs at least two cases, with different names', () => {
   const one = b.tagged(b.input('shape'), 'kind', ['circle']);
   assert.match(messages(b.finish({ result: b.merge([[one.circle.case, 1]]) }))[0], /split1: a split needs at least two cases/);
 });
+
+test('so far a commute takes one option flow out of the one iter flow it was opened in', () => {
+  const only = /commute1: so far a commute takes one option flow out of the one iter flow it was opened in/;
+  // (an iter flow out of an iter flow)
+  const a = new Builder('p');
+  const row = a.uncollect(a.input('rows')), cell = a.uncollect(row.el);
+  const turned = a.commute(row.flow, cell.flow);
+  assert.match(messages(a.finish({ out: a.collect(turned.outside, a.collect(turned.inside, cell.el)) }))[0], only);
+  // (an option flow out of an option flow)
+  const b = new Builder('p');
+  const order = b.uncollectNullable(b.input('order')), coupon = b.uncollectNullable(b.field(order.el, 'coupon'));
+  const swapped = b.commute(order.flow, coupon.flow);
+  assert.match(messages(b.finish({ out: b.collectNullable(swapped.outside, b.collectNullable(swapped.inside, coupon.el)) }))[0], only);
+  // (an option flow that was not opened inside the iter flow)
+  const c = new Builder('p');
+  const item = c.uncollect(c.input('items')), other = c.uncollectNullable(c.input('other'));
+  const apart = c.commute(item.flow, other.flow);
+  assert.match(messages(c.finish({ out: c.collectNullable(apart.outside, c.collect(apart.inside, item.el)) }))[0], /commute1: the inner flow must be opened directly inside the outer flow/);
+});
+
+test('what a commute does not do yet: the flow it moved inside can only be collected', () => {
+  const start = () => {
+    const b = new Builder('p');
+    const item = b.uncollect(b.input('items'));
+    const price = b.uncollectNullable(b.field(item.el, 'price'));
+    return { b, item, price, every: b.commute(item.flow, price.flow) };
+  };
+  {
+    // a second commute of the flow that was moved inside
+    const { b, price, every } = start();
+    const tax = b.uncollectNullable(b.field(price.el, 'tax'));
+    const again = b.commute(every.inside, tax.flow);
+    const program = b.finish({ out: b.collectNullable(every.outside, b.collectNullable(again.outside, b.collect(again.inside, tax.el))) });
+    assert.match(messages(program)[0], /commute2: a commute of the flow another commute moved inside is not built yet/);
+  }
+  {
+    // a join with it
+    const { b, price, every } = start();
+    const tax = b.uncollectNullable(b.field(price.el, 'tax'));
+    const program = b.finish({ out: b.collectNullable(every.outside, b.collect(b.join(every.inside, tax.flow), tax.el)) });
+    assert.match(messages(program)[0], /join1: joining the flow a commute moved inside is not built yet/);
+  }
+  {
+    // a value from after the commute used on each step before it: the loop would need its own result
+    const { b, price, every } = start();
+    const total = b.sum(b.collect(every.inside, price.el));
+    const program = b.finish({ out: b.collectNullable(every.outside, b.collect(every.inside, b.binary('/', price.el, total))) });
+    assert.match(messages(program)[0], /combines a value inside the flow commute1 took out with one from a step of uncollect1\. That is not built yet/);
+    assert.throws(() => compile(program), ProgramError);
+  }
+});
+
+test('the two flows a commute gives are closed inside first, then outside', () => {
+  const b = new Builder('p');
+  const item = b.uncollect(b.input('items'));
+  const price = b.uncollectNullable(b.field(item.el, 'price'));
+  const every = b.commute(item.flow, price.flow);
+  assert.deepEqual(messages(b.finish({ out: b.collect(every.inside, price.el) })), ['output out is still inside commute1: collect it first']);
+
+  const c = new Builder('q');
+  const item2 = c.uncollect(c.input('items'));
+  const price2 = c.uncollectNullable(c.field(item2.el, 'price'));
+  const every2 = c.commute(item2.flow, price2.flow);
+  assert.match(messages(c.finish({ out: c.collect(every2.inside, c.collectNullable(every2.outside, price2.el)) }))[0], /collect1: its value is not in the flow being collected/);
+});

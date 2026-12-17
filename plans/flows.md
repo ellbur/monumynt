@@ -144,7 +144,56 @@ c.outer' -> "list flow"
 Notice the contrast with join on the exact same pair of flows (`list` with a nested `option`):
 
 - `join(list, option)` **filters** the list, keeping only the defined elements (result: a list).
-- `commute(list, option)` **sequences** the option out of the list, stopping on the first undefined element (result: an option of a list).
+- `commute(list, option)` **sequences** the option out of the list, stopping on the first undefined element (result: the whole list inside one option flow, which takes its step only if every element was defined).
+
+A concrete case: a quote is the price of every item, and there is no quote if any item has no price. Each price is opened into an option flow inside the list flow of the items. The commute takes the option flow out; inside it the list flow is collected as usual, and the option flow is collected last.
+
+```diagram priceList
+uncollect1 uncollect
+op1 ".price" (a) -> (out)
+uncollect2 uncollect "uncollect nullable"
+commute1 commute
+collect1 collect
+collect2 collect "collect nullable"
+"items" -> uncollect1.in
+uncollect1.flow -> commute1.outer
+uncollect1.el -> op1.a
+op1.out -> uncollect2.in
+uncollect2.flow -> commute1.inner
+uncollect2.el -> collect1.el
+commute1.inner' -> collect2.flow
+commute1.outer' -> collect1.flow
+collect1.out -> collect2.el
+collect2.out -> "quote"
+order wire uncollect1.flow < op1
+order wire uncollect1.flow < wire uncollect2.flow
+```
+
+![diagram priceList](diagrams/priceList.svg)
+
+Compiled, this is a `for` with a `break`. Nothing in the diagram says "stop": the first item with no price settles the answer, so nothing asks about the items after it.
+
+<!-- compiled: priceList -->
+```js
+function priceList(items) {
+  let complete = true;
+  const prices = [];
+  for (const item of items) {
+    const price = item.price;
+    if (price == null) {
+      complete = false;
+      break;
+    }
+    prices.push(price);
+  }
+  return complete ? prices : null;
+}
+```
+
+Two things follow from flow wires being ordinary wires that can be used more than once.
+
+- **The commute does not use the list flow up.** The same flow wire can also be collected as it was, beside the commute, and that collect sees every element. Compiled, the two are separate loops: one that runs to the end, and one that may stop.
+- **Work inside the commuted flow waits for the answer** (decided 2026-12-17). Suppose each price is looked up with a slow call, and the lookups are collected through the commute. Should the lookups run as the loop goes, and be thrown away if a later item turns out to have no price? The diagram cannot say: the commute is drawn to the side of the value operations, so neither comes first or second. And an option flow is explicit, so the program may well expect a missing element. So the general rule decides (a node runs only if its value is needed): no lookup runs until every element is known to be there. Compiled, a first loop only tests, and a second loop does the work if the first found nothing missing. Work that costs nothing stays in the one loop, as above.
 
 ### No dangling flow operations
 

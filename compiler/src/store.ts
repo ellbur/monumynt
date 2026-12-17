@@ -630,7 +630,8 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
     const within = latePath(u.in);
     const over = shape.kind === 'again' ? late(u.over) : p ? late({ ref: shape.list }) : { ref: shape.list };
     // (a `maybe` loop walked again asks again whether its value is there, or whether anything was saved)
-    add({ kind: 'loop', id, over, ...(u.maybe ? { maybe: true as const } : {}), in: within });
+    // (and one that runs `when` a yes/no is true asks that again; over a saved record it asks whether the record is there)
+    add({ kind: 'loop', id, over, ...(u.maybe ? { maybe: true as const } : {}), ...(u.when && shape.kind === 'again' ? { when: true as const } : {}), in: within });
     if (shape.kind === 'saved' || made.reads.has(h)) made.reads.add(id);
     if (made.cells.has(h) && shape.kind === 'again') made.cells.add(id);
     if (shape.kind === 'again') made.aliasOf.set(id, h); // the same entry, under the same name

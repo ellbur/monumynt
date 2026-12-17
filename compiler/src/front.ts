@@ -12,6 +12,13 @@
 //                  list; a nullable collect, the one value or `null`
 //   a sum          the same, kept as a running total instead of a list
 //   a join         nothing of its own: it only decided where a yield is written
+//   a commute      (an option flow taken out of an iter flow) an `every`
+//                  fill of the iter flow's loop, which asks on each step
+//                  whether the option flow took its step there; and a loop
+//                  that takes one step `when` that came out true, for the
+//                  option flow that comes out. What is collected through
+//                  the iter flow inside it is an ordinary fill of the iter
+//                  flow's loop: only ever read inside the `when` loop
 //   a split        an `as` definition for each case that hands on a value
 //   a merge        a `choose` definition
 //
@@ -56,6 +63,32 @@ export function toIL(program: Program): Fn {
     const loop = { at: Infinity, entry: { kind: 'loop' as const, id: n.id, ...named(n.name), over: val(n.source), ...(n.from === 'nullable' ? { maybe: true as const } : {}), fills: [], body: [] } };
     loops.set(n.id, loop);
     entries(blockOf({ node: n.id, port: 'el' }).slice(0, -1)).push(loop);
+  }
+
+  // A commute: the option flow it takes out is a loop of one step, taken when every step of the
+  // iter flow had its own. Nothing here says the iter flow's loop stops early. It may, because an
+  // `every` fill asks no further than the first step that went without, and everything else is
+  // read only inside the `when` loop.
+  /** Whether a flow took a step, as a value in the block around it. */
+  const stepped = (flow: string): Val => {
+    const c = a.commute(flow);
+    if (c) return { ref: `${flow}:every` }; // a commuted flow steps when its `every` came out true
+    return { ref: `${flow}:there` };
+  };
+  for (const n of program.nodes) {
+    if (n.kind !== 'commute') continue;
+    const { outer, inner } = a.commute(n.id)!, at = a.position(n.id);
+    const around = a.flows(a.flowWire({ node: n.id, port: 'outside' }).stack).slice(0, -1);
+    const loop = { at: Infinity, entry: { kind: 'loop' as const, id: n.id, over: { ref: `${n.id}:every` }, maybe: true as const, when: true as const, fills: [], body: [] } };
+    loops.set(n.id, loop);
+    entries(around).push(loop);
+    // the question, asked on each step of the iter flow
+    const opened = a.commute(inner) ? undefined : a.uncollect(inner);
+    if (opened && !entries([...around, outer]).some((e) => e.entry.kind === 'def' && e.entry.id === `${inner}:there`))
+      entries([...around, outer]).push({ at, entry: { kind: 'def', id: `${inner}:there`, op: { kind: 'there' }, args: [val(opened.source)] } });
+    loops.get(outer)!.entry.fills.push({ id: `${n.id}:every`, name: n.name ?? 'complete', how: 'every' });
+    entries([...around, outer]).push({ at, entry: { kind: 'yield', to: `${n.id}:every`, value: stepped(inner) } });
+    loops.get(outer)!.at = Math.min(loops.get(outer)!.at, at);
   }
 
   /** A fill of the outermost loop a flow wire covers, with its yield in the body of the innermost. */

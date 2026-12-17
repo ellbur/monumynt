@@ -108,7 +108,7 @@ export class Builder {
   /** Gives the node behind a value a name, which the compiled code uses for its variable. */
   named(name: string, value: Value): Value {
     const node = this.nodes.find((n) => n.id === value.node)!;
-    if (node.kind === 'input' || node.kind === 'join' || node.kind === 'split') throw new Error(`${node.id} cannot be renamed`);
+    if (node.kind === 'input' || node.kind === 'join' || node.kind === 'split' || node.kind === 'commute') throw new Error(`${node.id} cannot be renamed`);
     node.name = name;
     return value;
   }
@@ -165,6 +165,24 @@ export class Builder {
     const id = this.id('join');
     this.nodes.push({ id, kind: 'join', outer: plain(outer), inner: plain(inner) });
     return { node: id, port: 'out', kind: 'flow' };
+  }
+
+  /**
+   * Takes an option flow out of the iter flow it was opened in. `outside`
+   * is the option flow, now around the other: it takes its step when every
+   * step of the iter flow had one. `inside` is the iter flow, now within
+   * it, with the same steps and the same values as before.
+   *
+   *   const line = b.uncollect(lines), number = b.uncollectNullable(b.field(line.el, 'number'));
+   *   const every = b.commute(line.flow, number.flow);
+   *   const numbers = b.collectNullable(every.outside, b.collect(every.inside, number.el));
+   *
+   * `name` names the yes/no the compiled code keeps for "every step had one".
+   */
+  commute(outer: Flow, inner: Flow, opts: { name?: string } = {}): { outside: Flow; inside: Flow } {
+    const id = this.id('commute');
+    this.nodes.push({ id, kind: 'commute', outer: plain(outer), inner: plain(inner), ...opts });
+    return { outside: { node: id, port: 'outside', kind: 'flow' }, inside: { node: id, port: 'inside', kind: 'flow' } };
   }
 
   /**

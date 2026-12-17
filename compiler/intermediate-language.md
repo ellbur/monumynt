@@ -63,8 +63,8 @@ There are few of them.
 
 - **A block** is a set of entries with no order among them. The function body is a block, and so is the body of each loop.
 - **A definition** `name = expression` gives a name to the result of one op or one call. In the data, every op node of the diagram is its own definition. The listings write an unnamed, single-use one in place to stay readable; whether a value ends up with a name in the JavaScript is decided at the very end.
-- **A loop** `loop x in list:` has a block as its body, which is run once per entry of the list. A loop can also be over one value that may be missing, `loop x in maybe value:`, and then takes one step if the value is there and none if it is not (see "A value that may be missing").
-- **A fill** is something a loop builds up. `names <-` in front of a loop declares its fills, and puts them in the block where the loop is written. There are three kinds: a **list** keeps every value yielded to it, in order; a **sum** keeps a running total, starting from 0; a **maybe** is the one value yielded to it, or `null` if none was (only loops of one step at most fill it).
+- **A loop** `loop x in list:` has a block as its body, which is run once per entry of the list. A loop can also be over one value that may be missing, `loop x in maybe value:`, and then takes one step if the value is there and none if it is not (see "A value that may be missing"). `loop when test:` is the same with a test in place of a value: one step if the test is true (see "A loop that stops early").
+- **A fill** is something a loop builds up. `names <-` in front of a loop declares its fills, and puts them in the block where the loop is written. There are four kinds: a **list** keeps every value yielded to it, in order; a **sum** keeps a running total, starting from 0; a **maybe** is the one value yielded to it, or `null` if none was (only loops of one step at most fill it); an **every** is true if every value yielded to it was true, asked in order and no further than the first that was not (see "A loop that stops early").
 - **A yield** `yield name: value` adds the value to a fill, once per step. A yield can add to a fill that belongs further out than its own loop. That is how a join shows up: the inner loop yields straight to the outer loop's list.
 - **A case split** is two special kinds of definition (see "Case splits" below). `shape as circle` is the shape, known to be a circle; it may only be asked for when it is one. `choose(shape, circle: a, square: b)` is `a` or `b`, whichever the shape's case calls for.
 
@@ -296,13 +296,89 @@ The same is meant for the iter flow: a list is one opener and one collect of it,
 
 *Wanted, not built* (2026-12-17). A collect of an option flow that takes a default value. Any case turned into an option flow, and a filter made straight from a case: both are sugar for merging to "there" and "missing" and opening that, which works today. How the intermediate language should say "a loop that takes its step when a case comes up" is not worked out; a `maybe` loop over the merged value is right but reads badly in the JavaScript. Calls with a flow output port (a function that can fail gives an option flow and a value): today only an uncollect opens a flow.
 
+## A loop that stops early
+
+*The problem, in plain terms.* A quote is the price of every item, and there is no quote if any item has no price. A person writes a `for` with a `break`: the first item without a price settles it. In the diagram each price is opened into an option flow inside the iter flow of the items, and a **commute** takes the option flow out of the iter flow: outside, it takes its step only if it took one on every step. How should the intermediate language say that, when it has no order and no "stop"?
+
+*What is done* (built 2026-12-17, for this one commute: an option flow out of the iter flow it was opened in).
+
+```
+priceList(items):
+  complete (every), prices <- loop item in items:
+      price = item.price
+      yield complete: price != null
+      loop price in maybe price:
+          yield prices: price
+  quote (maybe) <- loop when complete:
+      yield quote: prices
+  return quote
+```
+
+Three small things are new, and none of them is about flows.
+
+- **An `every` fill** is true if every value yielded to it was true. It is asked in order, and no further than the first that is not. Its yield sits in the body of the loop that declares it, so it has one value per step.
+- **`x != null` as a value**: "is it there". (A `maybe` loop asks the same thing to decide its step. Here the answer is yielded.)
+- **`loop when test:`** takes one step if the test is true and none if not. It is the option flow that came out of the commute.
+
+`prices` is the filter's list, exactly as a join would write it. Nothing marks it as "the list when all were there". It becomes that by where it is read: inside `loop when complete`, and there nothing was left out. So the commuted iter flow needs no loop of its own, and a collect through the commute is an ordinary fill of the ordinary loop.
+
+*The stop is rule 2.* Nothing says "stop". `complete` is needed; by the meaning of `every` it needs the tests in order up to the first false one; nothing needs the steps after that. `il-interpret.ts` says it in one line (`steps.every(...)`), and the interpreter that reads the diagram does the same thing by giving the outer option flow no step as soon as one inner step is missing. This is what a lazy language does with `sequence` over `Maybe`, or with `all`.
+
+There is one thing rule 3 would get wrong if it were read carelessly: `prices` is "needed whole", and the whole list has every step's price in it. It is only *read* where `complete` is true, and there the whole list is what a loop that ran to its end made. That is the fact the back end uses.
+
+*What the back end does with it.* Four things, all in `compile.ts` under "A loop that stops early".
+
+1. **An `every` fill is a flag and a guard.** `let complete = true;`, and first in the loop's body `if (price == null) { complete = false; break; }`.
+2. **The `break` is written only if the `for` fills nothing else that anyone reads where the flag may be false** (`stops`, `gated`). Every place each other fill is used has to be inside a `loop when` on this very fill. If not, the flag is still set, with no `break`, and the loop runs on. After the next point that should not arise (it did not in any random program); it is kept as the safe reading.
+3. **A loop that breaks never shares a `for` with one that has to finish.** Before any other judging of what rides along, a loop with an `every` fill that cannot stop is split: the `every` fill and everything read only where it is true go to one loop, the rest to another (`rider`, with the same `replay` rewrite as any split). They are never put back together (`together`), and a loop that breaks is never taken to "take the same steps" as another loop over its list.
+4. **After the guard, the value is there.** A `maybe` loop on the tested value, later in the same body, is written without its `if` (`prices.push(price)`). So is one in a second loop over what the first saved, since only values that passed were saved and the second loop only runs when all passed. And a `loop when` on an `every` fill of an inner loop, after the outer guard on that same flag, drops its `if` too.
+
+*The faithful rule* (the user's ruling, 2026-12-17). Costly work on the values, inside the commuted flow, could be done as the loop goes and thrown away if a later step turns out to be missing. Or it could wait until every step is known to have passed. The diagram does not choose: "the commute is drawn to the side of the value operations so neither comes first or second". And an option flow is explicit, "so we have to assume the user may expect it to be null sometimes". So the need rule decides, and it says wait: the work is needed only if `complete` is true.
+
+Nothing new was built for this. A fill that takes work of its own and may not be wanted when its loop runs already gets a loop of its own (see "A list that may not be wanted"). Here the first loop tests and saves, the second works:
+
+```
+deliveryQuote(parcels):
+  complete (every), regions <- loop parcel in parcels:
+      region = parcel.region
+      yield complete: region != null
+      yield regions: region
+  quote (maybe) <- loop when complete:
+      yield quote: fees
+  fees <- loop region in regions:
+      loop region in maybe region:
+          yield fees: courierFee(region)
+  return quote
+```
+
+and in the JavaScript the second loop sits in `if (complete)`. Work that costs nothing (a field read, arithmetic, the `push`) stays with the test, in the loop that breaks.
+
+*The choice of two loops.* Four ways to write "one collect stops, another of the same flow does not" were considered: one loop with an `if` around the part that has stopped; a loop that breaks and a second that picks up where the first left off; one loop that builds a list a second loop reads; a lazy stream, where finding the gap simply stops asking. The fourth is the general one, and is what the meaning above is. What is written is the plainest: two loops over one list, one running to the end and one that may stop. If the flow is ever opened from something that cannot be walked twice (a stream), the first loop will have to save what it saw; that is the third way, and the rewrite for it exists.
+
+*Commuting again.* The `when` loop is a loop of one step at most, like any `maybe` loop. A filter by it is a yield from inside it to an outer list. A second commute, of the outer option flow out of a loop around it, is an `every` fill of that outer loop whose test is the inner flag:
+
+```
+      yield allComplete: rowComplete
+      loop when rowComplete:
+          yield table: cells
+```
+
+*Not done.*
+
+- `return null` from inside the `for`. The flag and `break` are always written. This is open question 8 in a new place: whether code after a choice should be pulled into its branches.
+- A costly value from outside the loop that only the waiting work reads is put in a `once` cell, since the second loop is still a loop that may take no step. Writing it in the `if (complete)` block, before that loop, would read better.
+- A value from inside the outer option flow used on each step of the commuted flow (a total of the prices, read per price). That is a loop that needs its own result, through a commute; the front end refuses it for now.
+- Several loops that may stop, reading what one first loop saved (two or three commutes of one flow that share a value). A plain value is saved held, so a step no loop reaches costs nothing. The result of an inner loop is saved worked out, since a fill cannot be held yet (open question 7), and loops that stop early do not read all of it: that is reported as `eager`.
+- A join or a second commute of the flow that was moved inside. The front end refuses both. The second is the design's election rule: two stops stacked on one flow have to say how they combine.
+- Other commutes (iter out of iter, option out of option, a case out of a flow), and other ways of stopping early.
+
 ## What each side does
 
 ### The front end (knows about flows)
 
 - Works out which flows each wire is inside (`analyze.ts`). That decides which block each definition is written in and which loop is inside which.
 - Refuses programs that do not make sense: two unrelated flows combined, a flow closed in the wrong order, an output still inside a flow or a case, a value in two cases at once.
-- Writes each node as one piece: an op as a definition, an uncollect as a loop (of an option flow: a `maybe` loop), a collect as a fill and a yield, a sum as a fill that keeps a total, a split as an `as` per case, a merge as a `choose`. A join writes nothing of its own; it only decided where a yield goes.
+- Writes each node as one piece: an op as a definition, an uncollect as a loop (of an option flow: a `maybe` loop), a collect as a fill and a yield, a sum as a fill that keeps a total, a split as an `as` per case, a merge as a `choose`. A join writes nothing of its own; it only decided where a yield goes. A commute writes an `every` fill of the iter flow's loop, a yield to it of "is the value there", and a `when` loop on the fill.
 
 That is all. Later work on the visual language lands here too, and stays out of the back end: accepting time-travel programs (choosing the nesting), and new kinds of flow, each of which needs only a way to be written in the middle language.
 
@@ -551,11 +627,11 @@ The six in the reports all come from one fact: saving a case's value makes the f
 3. **One `for`, several fills, not all wanted.** *Answered 2026-12-16:* a fill that takes work of its own and may not be wanted gets a loop of its own, which waits (see "A list that may not be wanted"). Loops that can share a `for` again after the splits are put back together (step 12). What is left is tidiness, not correctness. A loop over a saved list is never folded back into the loop that fills the list, even where nothing stands between them. A split-off loop that shares a value with its old loop reads a saved list where walking the original list again would often read better. And two splits of one loop can save nearly the same thing in two lists (`savedOrders`, `savedOrders2`).
 4. **Is a yield to an outer list the right way to write a join?** It is direct, and it means a join costs nothing: no flattening step to undo. The alternative, inner lists flattened afterwards, would reintroduce the bottleneck the visual language exists to avoid.
 5. **Which other kinds of fill?** See "What the rule does not reach yet". A general fold would cover sum, count, maximum and the rest, and is also what state from the previous step will need.
-6. **Does it leave room for what is coming?** The option flow was the first test of this, and it held: an option flow is a loop that takes at most one step, the same `loop`, written as an `if` (see "A value that may be missing"; built 2026-12-16). The rest is still a sketch, not a plan. Two aligned flows are one loop over two lists in step. State from the previous step is a fill whose current value can be read inside the loop (a running total is the simplest one, read only at the end). Early termination is natural in a lazy language, since nothing past the stopping point is ever asked for; whether it prints as a clean `break` is the back end's problem. Each of these should be tried on paper before the language grows.
+6. **Does it leave room for what is coming?** The option flow was the first test of this, and it held: an option flow is a loop that takes at most one step, the same `loop`, written as an `if` (see "A value that may be missing"; built 2026-12-16). The rest is still a sketch, not a plan. Two aligned flows are one loop over two lists in step. State from the previous step is a fill whose current value can be read inside the loop (a running total is the simplest one, read only at the end). Early termination was the second test: natural in a lazy language, since nothing past the stopping point is ever asked for, and the first kind of it (an option flow commuted out of a loop) does print as a clean `break` (see "A loop that stops early"; built 2026-12-17). It took one new kind of fill and one new way for a loop of one step to be decided. The others should each be tried on paper before the language grows.
 
 7. **Saving a value that only exists in a case: what is left.** The plain shape is handled by a record per case (see "The second loop and a split"). Where no record can carry a value (the second loop needs it in more cases than the first had it in; it is needed in two cases of three; it sits outside an inner loop and is needed only in a case inside it), the value is held: see "Held values" below. What is left is the same for a whole *list*: an inner loop whose list both loops need, where no step of the first is sure to make it. A list cannot be held yet, so it is made twice, and reported (`compileDetails(program).twice`).
    (A total that rode along in a first loop and was worked out for nothing used to be noted here as a price; it now gets a loop of its own, question 3.)
-8. **Should a merge pull the code after it into the branches?** Today `let x; if (...) { x = a; } else { x = b; }` and then the use of `x`. A person often writes the use in each branch, or returns from each. That is a different program shape (the continuation copied into every case), and it matters most for early termination, which is deliberately not started.
+8. **Should a merge pull the code after it into the branches?** Today `let x; if (...) { x = a; } else { x = b; }` and then the use of `x`. A person often writes the use in each branch, or returns from each. That is a different program shape (the continuation copied into every case), and it matters most for early termination: a loop that stops is written with a flag and a `break` today, where a person would often `return` from inside the loop.
 9. **A choice inside a case of its own split.** Nothing stops a diagram from merging a split's cases inside one of that split's own cases, and random programs do it often. The inner choice can only ever pick one way, but it is written out in full: `y ? n : f(y ? y : total())`. Worse, the value in the arm that can never be picked may be what makes a flow "need its own result", so a second loop and a saved record are made for a value nobody can ask for (the compiler reports the wasted work as `eager`). Replacing such a choice by the one value it can have, before anything else looks at the function, would fix both. Not done; a person is unlikely to draw it.
 10. **The reports are cautious about saved lists.** In the sweep built for saved records (20,000 programs), 7,200 are reported as possibly doing work nothing needed, and the count shows such work in 14 of them on the inputs tried. The report is safe, not sharp. What is named is a saved list every time (in a sample of 600): the compiler could not show that everything the first loop worked out, to save, is then read by the loop that walks the list. Why it cannot is not yet looked into; the place to start is the check on a saved list, which has grown rule by rule. Also still blunt: uses two loops down are "no telling", even when every step of both loops reads the value.
 

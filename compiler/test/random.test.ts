@@ -64,7 +64,7 @@ const inputs = {
 };
 const TAGS = { kind: ['a', 'b', 'c'], side: ['l', 'r'] };
 
-function randomProgram(seed: number, size: number, cases: boolean | 'feedback' = false, options = false): Program {
+function randomProgram(seed: number, size: number, cases: boolean | 'feedback' = false, options = false, commutes = false): Program {
   const rand = rng(seed);
   const pick = <T>(xs: T[]): T => xs[Math.floor(rand() * xs.length)];
   const out = (node: string, port = 'out'): Ref => ({ node, port });
@@ -94,6 +94,8 @@ function randomProgram(seed: number, size: number, cases: boolean | 'feedback' =
     }
   }
   const flows: Ref[] = [];
+  /** The iter flows that commutes handed back, now inside the option flow taken out: only ever collected. */
+  const insides: Ref[] = [];
   if (options && cases) flows.push(out('maybeEach', 'flow'));
   /** The kind of flow on a flow wire made so far. */
   const kindOf = (f: Ref) => flowKind(f, (id) => nodes.find((n) => n.id === id));
@@ -126,7 +128,7 @@ function randomProgram(seed: number, size: number, cases: boolean | 'feedback' =
   for (let i = 0; nodes.length < size + given && i < size * 20; i++) {
     const id = `n${nodes.length}`;
     const a = analyze({ name: 'p', nodes, outputs: [] });
-    let node!: Node, made: Typed | undefined, flow: Ref | undefined, loose = false;
+    let node!: Node, made: Typed | undefined, flow: Ref | undefined, inside: Ref | undefined, loose = false;
     const before: Array<{ node: Node; made?: Typed }> = [];
     const also: Typed[] = [];
     // (a list or a record that may be missing is not one yet: only an option flow may open it)
@@ -138,6 +140,7 @@ function randomProgram(seed: number, size: number, cases: boolean | 'feedback' =
     if (cases === 'feedback') kinds.push('uncollect', 'tagged', 'field', 'field', ...Array(6).fill('caseFeedback'));
     // (more of them where there is more else to pick from, so that they still turn up)
     if (options) for (let n = cases === 'feedback' ? 4 : cases ? 2 : 1; n > 0; n--) kinds.push(...Array(5).fill('option'), 'collect', 'collect', 'join', 'join', 'join', 'feedback');
+    if (commutes) for (let n = cases === 'feedback' ? 4 : cases ? 2 : 1; n > 0; n--) kinds.push(...Array(3).fill('commute'), ...Array(4).fill('gather'), ...Array(5).fill('allThere'), 'option', 'collect', 'join');
     switch (pick(kinds)) {
       case 'op': {
         const left = recent(numbers);
@@ -174,6 +177,69 @@ function randomProgram(seed: number, size: number, cases: boolean | 'feedback' =
         const value = deepest.length && rand() < 0.8 ? recent(deepest) : recent(inside);
         node = { id, kind: 'collect', how: closerOf(f), flow: f, value: value.ref };
         made = kindOf(f) === 'option' ? { ref: out(id), depth: value.depth, record: value.record, maybe: true } : { ref: out(id), depth: value.depth + 1, record: value.record };
+        break;
+      }
+      case 'commute': {
+        // an option flow, out of the iter flow it was opened directly inside
+        const covers = (f: Ref) => a.flowWire(f).stack.length - a.flowWire(f).outside;
+        const inner = flows.filter((f) => kindOf(f) === 'option' && covers(f) === 1 && a.flowWire(f).outside > 0);
+        if (!inner.length) continue;
+        const f = recent(inner), wire = a.flowWire(f);
+        const outer = flows.filter((g) => kindOf(g) === 'iter' && covers(g) === 1 && a.flowWire(g).stack.length === wire.outside && isPrefix(a.flowWire(g).stack, wire.stack));
+        if (!outer.length) continue;
+        node = { id, kind: 'commute', outer: pick(outer), inner: f };
+        flow = out(id, 'outside');
+        inside = out(id, 'inside');
+        break;
+      }
+      case 'allThere': {
+        // The whole shape at once: inside an iter flow, a value that may be missing is opened; the
+        // option flow is taken out; something per step is collected through the iter flow inside;
+        // and that list (or something made of it) comes out of the option flow, or nothing does.
+        const iters = flows.filter((g) => kindOf(g) === 'iter' && a.flowWire(g).stack.length - a.flowWire(g).outside === 1);
+        if (!iters.length) continue;
+        const g = recent(iters), stack = a.flowWire(g).stack;
+        const inFlow = values.filter((v) => isPrefix(a.stack(v.ref), stack));
+        const here = inFlow.filter((v) => a.stack(v.ref).length === stack.length);
+        const missing = (here.length && rand() < 0.8 ? here : inFlow).filter((v) => v.maybe || (v.depth === 0 && !v.record));
+        if (!missing.length) continue;
+        const source = recent(missing.some((v) => v.maybe) && rand() < 0.85 ? missing.filter((v) => v.maybe) : missing);
+        const opened: Node = { id: `${id}a`, kind: 'uncollect', from: 'nullable', source: source.ref, within: g };
+        const el: Typed = { ref: out(opened.id, 'el'), depth: source.depth, record: source.record };
+        const taken: Node = { id: `${id}b`, kind: 'commute', outer: g, inner: out(opened.id, 'flow') };
+        // what is gathered: the value that was there, or a number worked out on the step
+        const numbers = [...inFlow, el].filter((v) => v.depth === 0 && !v.record);
+        let each = el.depth === 0 && !el.record && rand() < 0.5 ? el : numbers.length ? recent(numbers) : el;
+        if (each.depth === 0 && !each.record && rand() < 0.6) {
+          const step: Node = { id: `${id}c`, kind: 'op', op: { kind: 'binary', operator: pick(['+', '-', '*'] as const) }, args: [each.ref, recent(numbers).ref] };
+          before.push({ node: opened, made: el }, { node: taken }, { node: step, made: { ref: out(step.id), depth: 0 } });
+          each = { ref: out(step.id), depth: 0 };
+        } else before.push({ node: opened, made: el }, { node: taken });
+        const list: Node = { id: `${id}d`, kind: 'collect', how: 'list', flow: out(taken.id, 'inside'), value: each.ref };
+        before.push({ node: list, made: { ref: out(list.id), depth: each.depth + 1, record: each.record } });
+        let result: Ref = out(list.id), depth = each.depth + 1;
+        if (depth === 1 && !each.record && rand() < 0.4) {
+          const total: Node = { id: `${id}e`, kind: 'op', op: { kind: 'sum' }, args: [out(list.id)] };
+          before.push({ node: total, made: { ref: out(total.id), depth: 0 } });
+          [result, depth] = [out(total.id), 0];
+        }
+        flow = out(taken.id, 'outside');
+        inside = out(taken.id, 'inside');
+        node = { id, kind: 'collect', how: 'nullable', flow: out(taken.id, 'outside'), value: result };
+        made = { ref: out(id), depth, record: each.record && depth > 0, maybe: true };
+        loose = true;
+        break;
+      }
+      case 'gather': {
+        // a collect through the iter flow a commute handed back: only good inside the option flow taken out
+        if (!insides.length) continue;
+        const f = recent(insides), stack = a.flowWire(f).stack;
+        const within = values.filter((v) => isPrefix(a.stack(v.ref), stack) && (!v.maybe || (v.depth === 0 && !v.record)));
+        if (!within.length) continue;
+        const deepest = within.filter((v) => a.stack(v.ref).length === stack.length);
+        const value = deepest.length && rand() < 0.8 ? recent(deepest) : recent(within);
+        node = { id, kind: 'collect', how: 'list', flow: f, value: value.ref };
+        made = { ref: out(id), depth: value.depth + 1, record: value.record };
         break;
       }
       case 'join': {
@@ -311,6 +377,7 @@ function randomProgram(seed: number, size: number, cases: boolean | 'feedback' =
     if (made) values.push(made);
     values.push(...also);
     if (flow) flows.push(flow);
+    if (inside) insides.push(inside);
   }
 
   // Outputs: the values outside every flow that have the most behind them.
@@ -370,10 +437,12 @@ function steps(program: Program): Map<string, number> {
     }
     const key = stack.join(' ');
     if (!outputOf.has(key)) {
-      let flow: Ref = { node: stack[0], port: 'flow' };
+      /** The flow wire of one entry of a stack: an uncollect's flow, or the flow a commute took out. */
+      const wireOf = (entry: string): Ref => ({ node: entry, port: a.commute(entry) ? 'outside' : 'flow' });
+      let flow: Ref = wireOf(stack[0]);
       for (const inner of stack.slice(1)) {
         const id = `steps${nodes.length}`;
-        nodes.push({ id, kind: 'join', outer: flow, inner: { node: inner, port: 'flow' } });
+        nodes.push({ id, kind: 'join', outer: flow, inner: wireOf(inner) });
         flow = { node: id, port: 'out' };
       }
       const id = `steps${nodes.length}`;
@@ -391,10 +460,10 @@ function steps(program: Program): Map<string, number> {
 }
 
 /** Compiles and checks `count` random programs, with or without case splits, and counts what they exercised. */
-function sweep(count: number, cases: boolean | 'feedback', options = false) {
-  let loops = 0, passes = 0, nested = 0, saved = 0, guards = 0, cells = 0, exact = 0, eager = 0, cautious = 0, twice = 0, choices = 0, branches = 0, merged = 0, records = 0, recordsExact = 0, rejoined = 0, tests = 0, filters = 0;
-  for (let seed = 1; seed <= count; seed++) {
-    const program = randomProgram(seed, 6 + (seed % 20) + (seed > 1000 ? seed % 37 : 0), cases, options);
+function sweep(count: number, cases: boolean | 'feedback', options = false, commutes = false) {
+  let loops = 0, passes = 0, nested = 0, saved = 0, guards = 0, cells = 0, exact = 0, eager = 0, cautious = 0, twice = 0, choices = 0, branches = 0, merged = 0, records = 0, recordsExact = 0, rejoined = 0, tests = 0, filters = 0, commuted = 0, breaks = 0, plain = 0;
+  for (let seed = Number(process.env.FROM ?? 1); seed <= count; seed++) {
+    const program = randomProgram(seed, 6 + (seed % 20) + (seed > 1000 ? seed % 37 : 0), cases, options, commutes);
     const asked = new Set<string>(), askedIL = new Set<string>();
     const meaning = interpret(program, inputs, externs, (node, step) => asked.add(`${node}@${step}`));
     const expected = program.outputs.length === 1 ? meaning[program.outputs[0].name] : meaning;
@@ -444,6 +513,10 @@ function sweep(count: number, cases: boolean | 'feedback', options = false) {
       source = compile(program);
       if (source.includes(' ? ')) choices++;
       if (source.includes(' != null')) tests++;
+      // a commute the outputs depend on; a `for` that leaves early; a test that could not leave (written without the `break`)
+      if (program.outputs.some((o) => reaches(program, o.value, 'commute'))) commuted++;
+      if (/^\s*break;$/m.test(source)) breaks++;
+      if (/ = false;\n\s*\}/.test(source)) plain++;
       if (program.nodes.some((n) => n.kind === 'collect' && n.how === 'list' && reachesOption(program, n.flow)) && source.includes(' != null')) filters++;
       if (source.includes('} else ')) branches++;
       if (JSON.stringify(lower(program).fn).includes('"closed":true')) records++;
@@ -458,8 +531,8 @@ function sweep(count: number, cases: boolean | 'feedback', options = false) {
     const headers = source.split('\n').filter((l) => l.trim().startsWith('for ('));
     if (headers.some((l) => l.startsWith('    '))) nested++;
   }
-  if (process.env.STATS) console.log({ cases, options, loops, passes, nested, saved, guards, cells, exact, eager, cautious, twice, choices, branches, merged, records, recordsExact, rejoined, tests, filters });
-  return { loops, passes, nested, saved, guards, cells, exact, eager, cautious, twice, choices, branches, merged, records, recordsExact, rejoined, tests, filters };
+  if (process.env.STATS) console.log({ cases, options, commutes, loops, passes, nested, saved, guards, cells, exact, eager, cautious, twice, choices, branches, merged, records, recordsExact, rejoined, tests, filters, commuted, breaks, plain });
+  return { loops, passes, nested, saved, guards, cells, exact, eager, cautious, twice, choices, branches, merged, records, recordsExact, rejoined, tests, filters, commuted, breaks, plain };
 }
 
 /** Whether a flow wire covers an option flow: collected into a list, that is a filter. */
@@ -533,5 +606,28 @@ test('1000 random programs with option flows, and a split inside a flow that nee
   const count = Number(process.env.COUNT ?? 1000);
   const { tests, passes } = sweep(count, 'feedback', true);
   assert.ok(tests > count * 0.12, `only ${tests} programs that ask whether a value is there`);
+  assert.ok(passes > count * 0.2, `only ${passes} programs with a flow walked in more than one pass`);
+});
+
+test('1000 random programs with commutes: an option flow taken out of an iter flow is a loop that leaves early', () => {
+  const count = Number(process.env.COUNT ?? 1000);
+  const { commuted, breaks, exact } = sweep(count, false, true, true);
+  assert.ok(commuted > count * 0.2, `only ${commuted} programs whose result depends on a commute`);
+  assert.ok(breaks > count * 0.15, `only ${breaks} programs with a \`for\` that leaves early`);
+  assert.ok(exact > count * 0.6, `only ${exact} programs where every node runs exactly when needed`);
+});
+
+test('1000 random programs with commutes and case splits', () => {
+  const count = Number(process.env.COUNT ?? 1000);
+  const { commuted, breaks, exact } = sweep(count, true, true, true);
+  assert.ok(commuted > count * 0.08, `only ${commuted} programs whose result depends on a commute`);
+  assert.ok(breaks > count * 0.05, `only ${breaks} programs with a \`for\` that leaves early`);
+  assert.ok(exact > count * 0.6, `only ${exact} programs where every node runs exactly when needed`);
+});
+
+test('1000 random programs with commutes, and a split inside a flow that needs its own result', () => {
+  const count = Number(process.env.COUNT ?? 1000);
+  const { commuted, passes } = sweep(count, 'feedback', true, true);
+  assert.ok(commuted > count * 0.05, `only ${commuted} programs whose result depends on a commute`);
   assert.ok(passes > count * 0.2, `only ${passes} programs with a flow walked in more than one pass`);
 });

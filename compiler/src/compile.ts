@@ -11,7 +11,10 @@
 //                  null` when the step only settles what the loop hands back
 //   a fill         is a list declared before the loop and a `push` inside it
 //                  (or, for a sum, a `let` and a `+=`; for a `maybe` fill,
-//                  a `let` that starts as `null` and an assignment)
+//                  a `let` that starts as `null` and an assignment; for an
+//                  `every` fill, a `let` that starts as `true` and, at the
+//                  first step that says otherwise, `= false` and a `break`)
+//   a `when` loop  (one step if a yes/no is true) is `if (complete) { ... }`
 //   a definition   is an expression: written where it is used if it is used
 //                  once, otherwise a `const`
 //   a choice       between the cases of a split is `test ? a : b`, or an
@@ -49,6 +52,13 @@
 //    goes in an `if (list.length > 0)` block with the loop, or, where one
 //    `if` cannot say it, in a `once` cell that works the value out the
 //    first time it is asked for. A whole loop can wait in either, too.
+//
+// 4. A loop that may stop early. An `every` fill asks its steps in order and
+//    no further than the first that says no, so its `for` may `break`
+//    there, as long as everything else that `for` fills is read only where
+//    the fill came out true (then the loop ran to its end after all). A
+//    loop that breaks never shares a `for` with one that has to finish.
+//    See "A loop that stops early".
 //
 // A `maybe` loop goes through all of the above as any loop does. What is
 // particular to it: its entry is the value it tested (`entriesAsValues`);
@@ -400,6 +410,19 @@ class Compiler {
     // 4. Emit, each thing straight after what it depends on. A statement that
     //    waits for a loop to take a step goes in that loop's `if` block.
     const out: js.Stmt[] = [];
+    /** Tests this block has left its `for` over (`break`) where they came out false: true from then on, on this step. */
+    const passed: Val[] = [];
+    /** Whether a loop of one step at most is sure to take it: the block has already left where its test was false. */
+    const sureStep = (h: Id): boolean => {
+      const u = t.loop(h);
+      const here = passed.some((test) => {
+        if (u.when) return sameVal(test, u.over);
+        const asked = 'ref' in test ? t.item(test.ref) : undefined;
+        return asked?.kind === 'def' && asked.op.kind === 'there' && sameVal(asked.args[0], u.over);
+      });
+      // (or the value was saved by a loop that left at the first one missing, and is read back here)
+      return here || (!u.when && this.passedThere(u.over));
+    };
     const done = new Set<string>();
     /** The blocks being written (`if:<loop>`, `cell:<loop>`), each with its statements so far. */
     const open = new Map<string, js.Stmt[]>();
@@ -425,7 +448,12 @@ class Compiler {
       if (u.kind === 'push') {
         const k = u.item as Fill;
         if (k.how === 'sum') into.push({ t: 'add', name: this.nameOf(k), value: value(k.value) });
-        else if (k.how === 'maybe') into.push({ t: 'assign', name: this.nameOf(k), value: value(k.value) });
+        else if (k.how === 'every') {
+          // `if (number == null) { complete = false; break; }`: past this line, on this step, the test came out true
+          const stop = this.stops(k);
+          into.push({ t: 'if', test: js.not(value(k.value)), body: [{ t: 'assign', name: this.nameOf(k), value: js.lit(false) }, ...(stop ? [{ t: 'break' } as js.Stmt] : [])] });
+          if (stop) passed.push(k.value);
+        } else if (k.how === 'maybe') into.push({ t: 'assign', name: this.nameOf(k), value: value(k.value) });
         else into.push({ t: 'expr', expr: { t: 'call', callee: { t: 'member', object: js.id(this.nameOf(k)), name: 'push' }, args: [value(k.value)] } });
       } else if (!inline(u) && !this.inPlace(u.item.id)) {
         const init = this.expression(u.item as Def, value);
@@ -506,18 +534,23 @@ class Compiler {
           ? { t: 'let', name: this.nameOf(k), init: js.lit(0) }
           : k.how === 'maybe'
             ? { t: 'let', name: this.nameOf(k), init: js.lit(null) }
-            : { t: 'const', name: this.nameOf(k), init: { t: 'array', items: [] } };
+            : k.how === 'every'
+              ? { t: 'let', name: this.nameOf(k), init: js.lit(true) }
+              : { t: 'const', name: this.nameOf(k), init: { t: 'array', items: [] } };
       if (t.loop(l.loop).maybe) {
         // A loop that takes one step at most is an `if`: `if (coupon != null) { the step }`. What only
         // the step needs goes in that same `if`: nothing has to be worked out before the body, since
         // the body runs once.
         const step = this.body([...path, l.loop], inner(l));
-        const test: js.Expr = { t: 'there', arg: value(l.source) };
+        // (a loop `when` a yes/no is true tests that: `if (complete) { the step }`)
+        const test: js.Expr = t.loop(l.loop).when ? value(l.source) : { t: 'there', arg: value(l.source) };
+        // (no test at all where this block has already left its `for` over the same question)
+        const sure = sureStep(l.loop);
         const settled = new Map(step.flatMap((s) => (s.t === 'assign' ? [[s.name, s.value] as [string, js.Expr]] : [])));
         const waiting = guard ? inside : [];
         if (!waiting.length && step.length === fills.length && fills.every((k) => k.how === 'maybe' && settled.has(this.nameOf(k)))) {
           // all the step does is settle what the loop hands back: `const code = coupon != null ? coupon.code : null;`
-          const choice = (k: Fill): js.Expr => ({ t: 'cond', test, then: settled.get(this.nameOf(k))!, otherwise: js.lit(null) });
+          const choice = (k: Fill): js.Expr => (sure ? settled.get(this.nameOf(k))! : { t: 'cond', test, then: settled.get(this.nameOf(k))!, otherwise: js.lit(null) });
           // One value with no name of its own, used once, in this block: written at that use, as any such expression is.
           const only = fills.length === 1 && !celled && !fills[0].name ? `target:${fills[0].id}` : undefined;
           if (only !== undefined && !pinned.has(only) && usedHere.get(only) === 1) {
@@ -528,7 +561,8 @@ class Compiler {
         } else {
           for (const k of fills) cell.push(declare(k));
           if (guard) open.delete(`if:${l.loop}`);
-          cell.push({ t: 'if', test, body: [...waiting, ...step] });
+          if (sure) cell.push(...waiting, ...step);
+          else cell.push({ t: 'if', test, body: [...waiting, ...step] });
         }
       } else {
         for (const k of fills) cell.push(declare(k));
@@ -561,6 +595,8 @@ class Compiler {
       const p = producer(v);
       if (p) emit(p);
     }
+    // (a test the `for` stops at comes first: what follows it then knows how it came out)
+    sinks.filter((u) => u.kind === 'push' && (u.item as Fill).how === 'every').forEach(emit);
     sinks.forEach(emit);
     if (finish) out.push(...finish(value));
     return out;
@@ -655,12 +691,16 @@ class Compiler {
         if (need.startsWith('in:')) this.guarded.add(need.slice(3));
         // What cannot be said yet: one `for` serves all of a loop's lists, wanted or not.
         for (const k of this.riding(n.id)) this.eager.push(k.id);
+        // (nor: a test that should stop its `for` and cannot, so that it is put again on steps nobody asked about)
+        for (const k of this.filling.get(n.id) ?? []) if (k.how === 'every' && k.outside === n.in.length && !this.stops(k) && !this.costsNothingMore(k, n.id) && !this.eager.includes(k.id)) this.eager.push(k.id);
         if (this.made.reads.has(n.id) && 'ref' in n.over) walked.set(n.over.ref, [...(walked.get(n.over.ref) ?? []), n]);
       }
     }
     // A loop over saved values makes the first loop work all of them out. That is only right
     // if, whenever the first loop runs, some second loop runs too and uses each saved value
     // on every step. Otherwise the first loop may have worked them out for nothing.
+    /** Saved lists no reader vouches for. One of them cannot vouch for another: "that work is done anyway, for the other list". */
+    const doubtful = new Map<Id, Fill>();
     for (const [list, readers] of walked) {
       const usesAll = (r: ItemOf<'loop'>) => {
         // (the entry of a list the program gave is there whether it is saved or not: saving it worked nothing out)
@@ -687,7 +727,8 @@ class Compiler {
         exact = (this.users.get(list) ?? []).every((u) => u.kind === 'loop' && readers.includes(u) && usesAll(u));
       } else {
         const good = (r: ItemOf<'loop'>) => {
-          if (!usesAll(r)) return false;
+          // (a loop that may stop early does not read every saved value)
+          if (!usesAll(r) || this.breaks(r.id)) return false;
           const runs = this.loopNeed(r.id);
           if (runs === 'always') return true;
           if (first === undefined || t.loop(first).in.length !== r.in.length) return false;
@@ -698,10 +739,14 @@ class Compiler {
         // for its own share: all of them have to. (Plain saved values the first loop works out anyway.)
         exact = readers.some((r) => this.made.caseReads.has(r.id)) ? readers.every(good) : readers.some(good);
       }
-      // Still fine if saving took no costly work beyond what the first loop's other wanted lists take anyway.
-      if (!exact && saved.kind === 'fill' && first !== undefined && this.costsNothingMore(saved, first)) exact = true;
-      if (!exact) this.eager.push(list);
+      // Still fine if the list is the program's own, handed back whole whoever else walks it.
+      if (!exact && this.fn.results.some((r) => sameVal(r.value, { ref: list }))) exact = true;
+      if (exact) continue;
+      if (saved.kind === 'fill' && first !== undefined) doubtful.set(list, saved);
+      else this.eager.push(list);
     }
+    // Or if saving took no costly work beyond what the first loop's other wanted lists take anyway.
+    for (const [list, saved] of doubtful) if (!this.costsNothingMore(saved, saved.site[saved.outside], undefined, doubtful)) this.eager.push(list);
     // (and the lists that save a value nobody is sure to want, worked out all the same, where `settle` had to say so)
     for (const list of this.forced) if (!this.eager.includes(list)) this.eager.push(list);
   }
@@ -779,12 +824,25 @@ class Compiler {
   }
 
   /** Whether filling `k` takes no costly work that the wanted fills of the same loop do not take too, in the same cases. */
-  private costsNothingMore(k: Fill, loop: Id, orElse: (ctx: string[]) => boolean = () => false): boolean {
+  private costsNothingMore(k: Fill, loop: Id, orElse: (ctx: string[]) => boolean = () => false, doubtful?: Map<Id, Fill>): boolean {
     const loose = this.loose(loop);
     const wanted = new Map<Id, string[][]>(), seen = new Set<string>();
     // (wanted: asked for whenever the loop runs, by something that reads all of it)
-    for (const other of this.filling.get(loop) ?? []) if (other !== k && !loose.includes(other) && this.pull(loop, other) === 'always') this.costOf(other, loop, wanted, seen);
-    const covered = (id: Id, ctx: string[]) => (wanted.get(id) ?? []).some((had) => had.length <= ctx.length && had.every((one, i) => one === ctx[i]));
+    // (or: a test the `for` stops at, where `k` is only read if it never said stop. The test is put
+    // on every step the `for` takes, whoever it runs for.)
+    // (not wanted, for this: a saved list that nothing is known to read all of)
+    const wants = (other: Fill) => !doubtful?.has(other.id) && ((!loose.includes(other) && this.pull(loop, other) === 'always') || (other.how === 'every' && this.gated(k, other)));
+    for (const other of this.filling.get(loop) ?? []) if (other !== k && wants(other)) this.costOf(other, loop, wanted, seen);
+    const starts = (had: string[], ctx: string[]) => had.length <= ctx.length && had.every((one, i) => one === ctx[i]);
+    // (A loop taking its steps is one piece of work wherever its list is asked for from. Each place
+    // ends with the loops that fill the list, `@rows @cells`: those are set aside, and what is left
+    // is where the asking is done.)
+    const asked = (had: string[], ctx: string[]) => {
+      let n = 0;
+      while (n < had.length && n < ctx.length && had[had.length - 1 - n].startsWith('@') && had[had.length - 1 - n] === ctx[ctx.length - 1 - n]) n++;
+      return n > 0 && starts(had.slice(0, had.length - n), ctx.slice(0, ctx.length - n));
+    };
+    const covered = (id: Id, ctx: string[]) => (wanted.get(id) ?? []).some((had) => starts(had, ctx) || (ctx[ctx.length - 1] === `@${id}` && asked(had, ctx)));
     return [...this.costOf(k, loop)].every(([id, ctxs]) => ctxs.every((ctx) => covered(id, ctx) || orElse(ctx)));
   }
 
@@ -926,6 +984,7 @@ class Compiler {
    */
   private walksAll(r: Id, first: Id, strictly: boolean): boolean {
     if (this.runsWith(r, first)) return true;
+    if (this.breaks(r)) return false;
     const depth = this.t.loop(first).in.length;
     if (depth === 0 || this.t.loop(r).in.length !== depth || this.stepsOf(r) !== first) return false;
     const where = this.savedWhere([...this.sources(this.t.loop(r).over)][0]), runs = this.inCases(this.loopNeed(first));
@@ -1596,6 +1655,7 @@ class Compiler {
     if (op.kind === 'as') return value(n.args[0]);
     if (op.kind === 'hold') return this.cellOf(n.args[0], value);
     if (op.kind === 'ask') return { t: 'call', callee: value(n.args[0]), args: [] };
+    if (op.kind === 'there') return { t: 'there', arg: value(n.args[0]) };
     if (op.kind === 'choose') {
       // Yes/no: `test ? a : b`. A tagged record: `test1 ? a : test2 ? b : unknownCase(...)`, every case
       // tested, and a call that stops the program for a tag that is none of them.
@@ -1870,11 +1930,122 @@ class Compiler {
   /** Whether loop `r` takes the same steps as `first`, and runs whenever `first` does. */
   private runsWith(r: Id, first: Id): boolean {
     if (r === first) return true;
+    // (a loop that may stop early does not take every step)
+    if (this.breaks(r)) return false;
     if (this.t.loop(first).in.length !== this.t.loop(r).in.length || this.sameSteps(r) !== this.sameSteps(first)) return false;
     const runs = this.loopNeed(r);
     if (runs === 'always') return true;
     const firstRuns = this.loopNeed(first);
     return (runs === firstRuns && runs !== 'lazy') || firstRuns === `cell:${r}`;
+  }
+
+  // -- A loop that stops early ---------------------------------------------------
+  //
+  // "Every line has a number: the list of them. Any line without: nothing."
+  //
+  //   complete (every), numbers <- loop line in lines:
+  //       yield complete: line.number != null
+  //       loop number in maybe line.number:
+  //           yield numbers: number
+  //   result (maybe) <- loop when complete:
+  //       yield result: numbers
+  //
+  // An `every` fill asks its steps in order, and none after the first that
+  // says no. Nothing else here is read unless `complete` came out true, and
+  // then the loop ran to its end. So the `for` may leave at the first no:
+  //
+  //   const numbers = [];
+  //   let complete = true;
+  //   for (const line of lines) {
+  //     const number = line.number;
+  //     if (number == null) {
+  //       complete = false;
+  //       break;
+  //     }
+  //     numbers.push(number);
+  //   }
+  //   return complete ? numbers : null;
+  //
+  // The `break` is right exactly when everything else the `for` fills is
+  // read only inside a loop `when` this fill is true (`gated`): the lists
+  // may then be cut short, and nobody sees a short one. A list that is read
+  // anyway (the lengths of all the lines, say) must not be cut short, so it
+  // does not share the `for`: the test, with what is only read when it
+  // holds, gets a loop of its own (`rider`), made the way a second pass is.
+  // A loop that breaks never shares a `for` with one that has to finish.
+  //
+  // What is costly and only wanted when the test holds for every step does
+  // not ride along either, as no costly list does that may not be wanted
+  // (see the next section): it gets a second loop, over what the first one
+  // saved, and that loop waits in the `if (complete)`. So the costly work
+  // is not begun before it is known that every step passed.
+  //
+  // Should a `for` end up with an `every` fill beside something that must
+  // run to the end all the same, the test is written without the `break`
+  // (`if (number == null) complete = false`): right, if not the least work.
+
+  /** Whether a loop declares an `every` fill: its `for` may stop before the end of its list. */
+  private breaks(loop: Id): boolean {
+    const depth = this.t.loop(loop).in.length;
+    return this.fn.items.some((k) => k.kind === 'fill' && k.how === 'every' && k.outside === depth && k.site[depth] === loop && (!this.planned || this.live.has(k.id)));
+  }
+
+  /**
+   * Whether a fill is read only where an `every` fill of the same loop came
+   * out true: every place it is used is inside a loop `when` that fill is
+   * true, or in something written with such a loop.
+   */
+  private gated(k: Fill, every: Fill): boolean {
+    if (k.outside !== every.outside || k.site[k.outside] !== every.site[every.outside]) return false;
+    const places = this.places(k.id);
+    return places.size > 0 && [...places].every((one) => this.chain(one).some((up) => this.gate(up, every)));
+  }
+
+  /** Whether a need is "when a loop takes its step that only does so if this `every` fill is true". */
+  private gate(one: Need, every: Fill): boolean {
+    if (!one.startsWith('in:')) return false;
+    const w = this.t.loop(one.slice(3));
+    return w.when === true && sameVal(w.over, { ref: every.id });
+  }
+
+  /**
+   * Whether a value is known to be there because of where it came from: it
+   * is (or was saved from) a value that a `for` tests on every step, and
+   * leaves at the first one missing. The test is the first thing in that
+   * `for`, so whatever else gets hold of the value, on that step or out of
+   * a list saved there, has one that passed.
+   */
+  private passedThere(v: Val): boolean {
+    const from = [...this.sources(v)];
+    /** The test a loop stops at, if it asks whether `x`, a value of its step, is there. */
+    const stopsAt = (loop: Id, x: Id) =>
+      (this.filling.get(loop) ?? []).find((k) => {
+        const test = 'ref' in k.value ? this.t.item(k.value.ref) : undefined;
+        return k.how === 'every' && k.site[k.site.length - 1] === loop && test?.kind === 'def' && test.op.kind === 'there' && sameVal(test.args[0], { ref: x }) && this.stops(k);
+      });
+    return (
+      from.length > 0 &&
+      from.every((x) => {
+        const path = this.t.path({ ref: x });
+        if (!path.length) return false;
+        if (stopsAt(path[path.length - 1], x)) return true;
+        // Or: the entry of a loop that walks a list again, after a loop over the same list tested
+        // every entry and left at the first one missing, and that only runs if none was.
+        const again = this.t.item(x);
+        if (again.kind !== 'loop' || again.maybe) return false;
+        return this.fn.items.some((first) => {
+          if (first.kind !== 'loop' || first.maybe || first.id === x || first.in.join(' ') !== again.in.join(' ') || !sameVal(first.over, again.over)) return false;
+          const every = stopsAt(first.id, first.id);
+          return every !== undefined && this.chain(this.runs(x)).some((one) => this.gate(one, every));
+        });
+      })
+    );
+  }
+
+  /** Whether the `for` of an `every` fill may stop at the first step where it turns false: all else that `for` fills is read only where it stayed true. */
+  private stops(every: Fill): boolean {
+    const loop = every.site[every.outside];
+    return (this.filling.get(loop) ?? []).every((k) => k.id === every.id || this.gated(k, every));
   }
 
   // -- A list that may not be wanted gets a loop of its own ----------------------
@@ -1928,9 +2099,16 @@ class Compiler {
       if (n.kind !== 'loop' || !judge.live.has(n.id)) continue;
       const fills = judge.filling.get(n.id) ?? [];
       if (fills.length < 2) continue; // alone already
+      const mine = (x: Fill) => this.t.item(x.id) as Fill;
+      // A test that stops its `for`, beside something that has to run to the end: the test goes to
+      // a loop of its own, with what is only read where it holds.
+      const every = fills.find((k) => k.how === 'every' && k.outside === n.in.length && !judge.stops(k));
+      if (every) {
+        const late = fills.filter((k) => k === every || judge.gated(k, every));
+        return { depth: n.in.length, loop: n.id, early: fills.filter((k) => !late.includes(k)).map(mine), late: late.map(mine) };
+      }
       // (a list the compiler saves values in is never split off: what is costly in it is held)
       const k = judge.riding(n.id).find((k) => !this.made.saved.has(k.id));
-      const mine = (x: Fill) => this.t.item(x.id) as Fill;
       if (k) return { depth: n.in.length, loop: n.id, early: fills.filter((x) => x.id !== k.id).map(mine), late: [mine(k)] };
     }
     return undefined;
@@ -1968,6 +2146,27 @@ class Compiler {
       if (this.made.saved.has(p.id) && t.position(p.id) > t.position(s.id)) sub.set(p.id, s.id);
       else sub.set(s.id, p.id);
     }
+    // Where a `for` leaves at the first value missing, the program's list of the values that were
+    // there holds every value the `for` saw. A list saved beside it, of each step's value, is that
+    // list wherever it is read: both are read only where none was missing.
+    let judge: Compiler | undefined;
+    for (const s of this.fn.items) {
+      if (s.kind !== 'fill' || s.how !== 'list' || !this.made.saved.has(s.id) || sub.has(s.id) || s.site.length !== s.outside + 1) continue;
+      const loop = s.site[s.outside], v = s.value;
+      const p = this.fn.items.find((n): n is Fill => {
+        if (n.kind !== 'fill' || n.how !== 'list' || sub.has(n.id) || this.made.saved.has(n.id) || n.outside !== s.outside || n.site.length !== s.site.length + 1 || n.site[n.outside] !== loop) return false;
+        const m = t.loop(n.site[n.site.length - 1]);
+        return m.maybe === true && !m.when && sameVal(m.over, v) && (sameVal(n.value, v) || sameVal(n.value, { ref: m.id }));
+      });
+      const every = this.fn.items.find((n): n is Fill => {
+        if (n.kind !== 'fill' || n.how !== 'every' || n.outside !== s.outside || n.site.length !== s.site.length || n.site[n.outside] !== loop || !('ref' in n.value)) return false;
+        const test = t.item(n.value.ref);
+        return test.kind === 'def' && test.op.kind === 'there' && sameVal(test.args[0], v);
+      });
+      if (!p || !every) continue;
+      judge ??= this.planOf(this.fn, copyMade(this.made), new Set(this.sure), new Set(this.forced));
+      if (judge.stops(judge.t.item(every.id) as Fill)) sub.set(s.id, p.id);
+    }
     if (!sub.size) return;
     const fix = (v: Val): Val => {
       while ('ref' in v && sub.has(v.ref)) v = { ref: sub.get(v.ref)! };
@@ -2003,7 +2202,14 @@ class Compiler {
   private apartNames() {
     const live = this.reachable(), made = this.made;
     const root = (id: Id): Id => {
-      for (let up = made.aliasOf.get(id) ?? made.elementIs.get(id); up !== undefined; up = made.aliasOf.get(id) ?? made.elementIs.get(id)) id = up;
+      // (a value held for later, and what asking for it gives, go by the value's own name: names.ts)
+      const named = (id: Id): Id | undefined => {
+        const up = made.aliasOf.get(id) ?? made.elementIs.get(id);
+        if (up !== undefined) return up;
+        const n = this.names.find(id);
+        return n.kind === 'def' && (n.op.kind === 'hold' || n.op.kind === 'ask') && 'ref' in n.args[0] ? n.args[0].ref : undefined;
+      };
+      for (let up = named(id); up !== undefined; up = named(id)) id = up;
       return id;
     };
     const seen = new Map<Id, Path[]>();
@@ -2038,7 +2244,8 @@ class Compiler {
   //
   //   - they came from one loop of the function as it was given (two loops
   //     the program wrote stay two loops, as in the diagram);
-  //   - they are in one block and walk the same list;
+  //   - they are in one block and walk the same list, and neither may stop
+  //     early;
   //   - neither reads, however indirectly, a list the other fills (one
   //     `for` cannot read its own finished list);
   //   - nothing would then be worked out that is not sure to be wanted:
@@ -2168,7 +2375,8 @@ class Compiler {
       const pairs = loops.flatMap((a, i) =>
         loops
           .slice(i + 1)
-          .filter((b) => a.in.join(' ') === b.in.join(' ') && sameVal(a.over, b.over) && (origin(a.id) === origin(b.id) || (made.reads.has(a.id) && made.reads.has(b.id))))
+          // (never one that may stop early with another: see "A loop that stops early")
+          .filter((b) => a.in.join(' ') === b.in.join(' ') && sameVal(a.over, b.over) && (origin(a.id) === origin(b.id) || (made.reads.has(a.id) && made.reads.has(b.id))) && !this.breaks(a.id) && !this.breaks(b.id))
           .map((b) => [a, b] as const),
       );
       let before: Set<Id> | undefined;
@@ -2313,7 +2521,7 @@ export function compileILDetails(fn: Fn): { source: string; eager: Id[]; twice: 
   const c = new Compiler(fn);
   const ast = c.compile();
   const helpers = c.helpers();
-  return { source: (helpers ? `${helpers}\n` : '') + js.print(ast), eager: c.eager, twice: c.twice };
+  return { source: (helpers ? `${helpers}\n` : '') + js.print(ast), eager: [...new Set(c.eager)], twice: c.twice };
 }
 
 /**

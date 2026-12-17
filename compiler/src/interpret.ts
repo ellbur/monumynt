@@ -3,7 +3,9 @@
 //
 // It reads a value by walking back along its wires. A collect runs its own
 // loops over the flows it covers, every time it is asked. (An option flow is
-// walked like a list of one entry, or of none.) Nothing is shared
+// walked like a list of one entry, or of none. The option flow a commute
+// takes out of an iter flow has its one entry when every step of the iter
+// flow had one.) Nothing is shared
 // or placed, which is the point: the compiler makes all its choices about
 // where statements go, and this makes none.
 
@@ -43,7 +45,8 @@ export function interpret(
       case 'collect':
         return collect(n, elements);
       case 'join':
-        throw new Error('a join has no value');
+      case 'commute':
+        throw new Error(`a ${n.kind} has no value`);
       case 'split': {
         // the value itself, which only exists on this wire when it is in the wire's case
         const whole = value(n.source, elements);
@@ -59,8 +62,24 @@ export function interpret(
     }
   };
 
+  /** The same elements with one more flow at one of its steps. */
+  const inStep = (elements: Map<FlowId, any>, flow: FlowId, el: any, at: number) => {
+    const inner = new Map(elements).set(flow, el);
+    positions.set(inner, new Map(positions.get(elements)).set(flow, at));
+    return inner;
+  };
+
   /** The steps a flow takes, as the elements they are for: a list's entries, or the one value of an option if it is there. */
   const steps = (flow: FlowId, elements: Map<FlowId, any>): any[] => {
+    const c = a.commute(flow);
+    if (c) {
+      // The option flow a commute took out: one step if the option flow it was took a step on every
+      // step of the iter flow, none otherwise. The iter flow's steps are asked in order, and none
+      // after the first that went without: this is where a loop stops early.
+      let at = 0;
+      for (const el of steps(c.outer, elements)) if (!steps(c.inner, inStep(elements, c.outer, el, at++)).length) return [];
+      return [true];
+    }
     const u = a.uncollect(flow), source = value(u.source, elements);
     return u.from === 'nullable' ? (isThere(source) ? [source] : []) : source;
   };
@@ -73,11 +92,7 @@ export function interpret(
       if (i === wire.stack.length) return void out.push(value(k.value, els));
       const flow = wire.stack[i];
       let at = 0;
-      for (const el of steps(flow, els)) {
-        const inner = new Map(els).set(flow, el);
-        positions.set(inner, new Map(positions.get(els)).set(flow, at++));
-        walk(i + 1, inner);
-      }
+      for (const el of steps(flow, els)) walk(i + 1, inStep(els, flow, el, at++));
     };
     walk(wire.outside, elements);
     // an option flow takes one step at most: the value of that step, or nothing

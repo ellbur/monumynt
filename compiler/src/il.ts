@@ -80,10 +80,17 @@ export type Val = { ref: Id } | { lit: Json };
  *
  * Only the back end writes these: a first loop holds a value for a second
  * loop when it cannot tell whether either of them will need it.
+ *
+ * And one that asks a question:
+ *
+ *   there    `order.coupon != null`: whether the one argument is there
+ *            (neither `null` nor `undefined`). The test a `maybe` loop
+ *            makes, as a value, for an `every` fill to gather.
  */
 export type Work =
   | Op
   | { kind: 'const'; value: Json }
+  | { kind: 'there' }
   | { kind: 'as'; split: Id; how: SplitKind; case: string; at?: string }
   | { kind: 'choose'; split: Id; how: SplitKind; closed?: true }
   | { kind: 'hold' }
@@ -142,6 +149,13 @@ export interface Def {
  * that value. Everything else about it is as for any loop, which is the
  * point: a list loop with such a loop inside it, both filling one list, is
  * a filter, and nothing more has to be said.
+ *
+ * With `when` as well, the one step is taken if `over` is true (as
+ * JavaScript's `if` takes it) and not if it is false: `loop when
+ * complete:`. The entry is of no use and nothing reads it. This is how a
+ * loop that may stop early hands on what it made: an `every` fill says
+ * whether it ran to the end, and what is only good in that case is read
+ * inside a loop `when` it did.
  */
 export interface Loop {
   kind: 'loop';
@@ -149,6 +163,8 @@ export interface Loop {
   name?: string;
   over: Val;
   maybe?: true;
+  /** Only with `maybe`. */
+  when?: true;
   fills: Fill[];
   body: Block;
 }
@@ -161,8 +177,14 @@ export interface Loop {
  *           that gets one value at most: every loop that fills it is a
  *           `maybe` loop (or walks a list the back end made that has one
  *           entry at most).
+ *   every   whether every value yielded was true: `true` if none was
+ *           yielded at all. The values are asked for in order, and none
+ *           after the first that is false. So rule 3 does not hold for
+ *           this one: needing it needs the yields up to that one and no
+ *           further, which is what lets the loop stop there. Its yield is
+ *           written in the body of the loop that declares it.
  */
-export type How = 'list' | 'sum' | 'maybe';
+export type How = 'list' | 'sum' | 'maybe' | 'every';
 
 export interface Fill {
   id: Id;
@@ -193,7 +215,7 @@ export type Path = Id[];
 export type Item =
   | { kind: 'param'; id: Id; name: string }
   | { kind: 'def'; id: Id; name?: string; op: Work; args: Val[]; in: Path }
-  | { kind: 'loop'; id: Id; name?: string; over: Val; maybe?: true; in: Path }
+  | { kind: 'loop'; id: Id; name?: string; over: Val; maybe?: true; when?: true; in: Path }
   /**
    * A fill together with its yield. `site` is the block the yield is written
    * in; the loop that declares the fill is `site[outside]`, so the fill
@@ -212,7 +234,7 @@ export interface Flat {
 }
 
 const named = (name: string | undefined) => (name === undefined ? {} : { name });
-const maybe = (is: true | undefined) => (is ? { maybe: is } : {});
+const maybe = (n: { maybe?: true; when?: true }) => ({ ...(n.maybe ? { maybe: n.maybe } : {}), ...(n.when ? { when: n.when } : {}) });
 
 export function flatten(fn: Fn): Flat {
   const fills = new Map<Id, { fill: Fill; loop: Id; outside: number }>();
@@ -234,13 +256,14 @@ export function flatten(fn: Fn): Flat {
     for (const e of block) {
       if (e.kind === 'def') items.push({ kind: 'def', id: e.id, ...named(e.name), op: e.op, args: e.args, in: path });
       else if (e.kind === 'loop') {
-        items.push({ kind: 'loop', id: e.id, ...named(e.name), over: e.over, ...maybe(e.maybe), in: path });
+        items.push({ kind: 'loop', id: e.id, ...named(e.name), over: e.over, ...maybe(e), in: path });
         walk(e.body, [...path, e.id]);
       } else {
         const to = fills.get(e.to);
         if (!to) throw new Error(`a yield names ${e.to}, which no loop declares`);
         if (path[to.outside] !== to.loop) throw new Error(`the yield to ${e.to} is not inside the loop that declares it`);
         if (yielded.has(e.to)) throw new Error(`${e.to} has two yields`);
+        if (to.fill.how === 'every' && path.length !== to.outside + 1) throw new Error(`the yield to ${e.to} is not in the body of the loop that declares it`);
         yielded.add(e.to);
         items.push({ kind: 'fill', id: e.to, ...named(to.fill.name), how: to.fill.how, site: path, outside: to.outside, value: e.value });
       }
@@ -259,7 +282,7 @@ export function nest(flat: Flat): Fn {
     return blocks.get(key)!;
   };
   const loops = new Map<Id, Loop>();
-  for (const i of flat.items) if (i.kind === 'loop') loops.set(i.id, { kind: 'loop', id: i.id, ...named(i.name), over: i.over, ...maybe(i.maybe), fills: [], body: block([...i.in, i.id]) });
+  for (const i of flat.items) if (i.kind === 'loop') loops.set(i.id, { kind: 'loop', id: i.id, ...named(i.name), over: i.over, ...maybe(i), fills: [], body: block([...i.in, i.id]) });
   const params: Param[] = [];
   for (const i of flat.items) {
     if (i.kind === 'param') params.push({ id: i.id, name: i.name });

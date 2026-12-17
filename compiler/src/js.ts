@@ -16,6 +16,8 @@ export type Expr =
   | { t: 'object'; props: Array<[string, Expr]> }
   /** `arg != null`: the value is there, neither `null` nor `undefined` */
   | { t: 'there'; arg: Expr }
+  /** `arg == null`: the value is missing */
+  | { t: 'missing'; arg: Expr }
   /** `test ? then : otherwise` */
   | { t: 'cond'; test: Expr; then: Expr; otherwise: Expr }
   /** `` `unknown kind: ${shape.kind}` `` */
@@ -39,12 +41,16 @@ export type Stmt =
   | { t: 'cell'; name: string; wrap: string; body: Stmt[] }
   | { t: 'expr'; expr: Expr }
   | { t: 'return'; expr: Expr }
+  /** `break;`: leaves the `for` around it */
+  | { t: 'break' }
   /** `throw new Error(message);` */
   | { t: 'throw'; message: Expr }
   | { t: 'function'; name: string; params: string[]; body: Stmt[] };
 
 export const id = (name: string): Expr => ({ t: 'id', name });
 export const lit = (value: Json): Expr => ({ t: 'lit', value });
+/** The opposite of a test: `x == null` for `x != null`, otherwise `!test`. */
+export const not = (e: Expr): Expr => (e.t === 'there' ? { t: 'missing', arg: e.arg } : e.t === 'missing' ? { t: 'there', arg: e.arg } : e.t === 'unary' && e.op === '!' ? e.arg : { t: 'unary', op: '!', arg: e });
 /** `a.b.c` from the dotted path "a.b.c". */
 export const path = (dotted: string): Expr => {
   const [first, ...rest] = dotted.split('.');
@@ -94,6 +100,7 @@ function precedence(e: Expr): number {
     case 'unary':
       return UNARY;
     case 'there':
+    case 'missing':
       return BINARY['!=='];
     case 'call':
     case 'member':
@@ -155,6 +162,8 @@ export function expr(e: Expr): string {
     }
     case 'there':
       return `${at(e.arg, BINARY['!=='])} != null`;
+    case 'missing':
+      return `${at(e.arg, BINARY['!=='])} == null`;
     case 'call':
       return `${at(e.callee, POSTFIX)}(${e.args.map(expr).join(', ')})`;
     case 'member':
@@ -208,6 +217,9 @@ function statement(s: Stmt, indent: string, out: string[]) {
       break;
     case 'throw':
       out.push(`${indent}throw new Error(${expr(s.message)});`);
+      break;
+    case 'break':
+      out.push(`${indent}break;`);
       break;
     case 'forOf':
       out.push(`${indent}for (const ${s.binding} of ${expr(s.iterable)}) {`);

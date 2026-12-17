@@ -7,6 +7,11 @@
 // flows. In the compiled code the stack is exactly the nest of loops a
 // statement sits in.
 //
+// A commute opens a flow as well: the option flow it takes out of an iter
+// flow is a new flow around that one, written as the id of the commute
+// node. What sits in it is what was collected through the iter flow inside
+// it, and anything worked out from that.
+//
 // A case split adds to the stack too. What is worked out from a case's value
 // is inside that case, just as an element is inside its flow, so a stack is
 // really "everything this value is inside": flows and cases, outermost
@@ -20,7 +25,7 @@
 import { casesOf, isIdentifier } from './ops.js';
 import { caseOfPort, casePort, flowKind, inputRefs, outputPorts, refKey, type Node, type NodeId, type NodeOf, type Program, type Ref } from './program.js';
 
-/** A flow is named by the uncollect node that opened it. (Stacks hold cases as well: see `isCase`.) */
+/** A flow is named by the uncollect node that opened it, or the commute node that took it out. (Stacks hold cases as well: see `isCase`.) */
 export type FlowId = NodeId;
 
 /** A case in a stack: `split1:circle`. Node ids from the builder never hold a colon. */
@@ -36,6 +41,13 @@ const caseEntry = (split: NodeId, name: string) => `${split}:${name}`;
 export interface FlowWire {
   stack: FlowId[];
   outside: number;
+  /**
+   * Only on the iter flow a commute hands back, now inside the option flow
+   * it took out: the stack of what a collect of it gives, which is inside
+   * that option flow. (`stack` and `outside` are as they were before the
+   * commute: the same value wires are collected.)
+   */
+  gives?: FlowId[];
 }
 
 export interface Problem {
@@ -62,6 +74,8 @@ export interface Analysis {
   /** The stack of a value directly in the case a case wire stands for. */
   caseWire(ref: Ref): FlowId[];
   uncollect(flow: FlowId): NodeOf<'uncollect'>;
+  /** For a flow a commute took out: the commute, the iter flow it was taken out of, and the option flow it was. Nothing for any other flow. */
+  commute(flow: FlowId): { node: NodeOf<'commute'>; outer: FlowId; inner: FlowId } | undefined;
   /** Whether an entry of a stack is a case rather than a flow. */
   isCase(entry: FlowId): boolean;
   /** The split and the case an entry of a stack stands for. */
@@ -93,6 +107,7 @@ function run(program: Program): Result {
   const inputNames = new Set<string>();
   for (const n of program.nodes) {
     const name = n.kind === 'join' || n.kind === 'split' ? undefined : n.name;
+    if (n.kind === 'commute' && n.id.includes(':')) problems.push({ node: n.id, message: `${n.id}: the id of a commute may not hold a colon` });
     if (name !== undefined && !isIdentifier(name)) problems.push({ node: n.id, message: `${n.id}: the name "${name}" is not a JavaScript identifier` });
     if (n.kind === 'input') {
       if (n.name === program.name) problems.push({ node: n.id, message: `the input ${n.name} has the program's own name` });
@@ -138,11 +153,12 @@ function run(program: Program): Result {
   const flows = new Map<string, FlowWire>();
   const cases = new Map<string, FlowId[]>();
   const caseEntries = new Map<FlowId, { split: NodeOf<'split'>; name: string }>();
+  const commutes = new Map<FlowId, { node: NodeOf<'commute'>; outer: FlowId; inner: FlowId }>();
   const state = new Map<NodeId, 'visiting' | 'done' | 'failed'>();
   const flowName = (f: FlowId) => {
     const c = caseEntries.get(f);
     if (c) return `the ${c.name} case of ${c.split.id}`;
-    const u = nodes.get(f) as NodeOf<'uncollect'>;
+    const u = nodes.get(f) as NodeOf<'uncollect'> | NodeOf<'commute'>;
     return u.name ? `${f} (${u.name})` : f;
   };
   /** How to get a value out of the innermost thing it is inside. */
@@ -184,6 +200,12 @@ function run(program: Program): Result {
       while (x[i] === y[i]) i++;
       const cx = caseEntries.get(x[i]), cy = caseEntries.get(y[i]);
       if (cx && cy && cx.split === cy.split) return `a value in the ${cx.name} case of ${cx.split.id} with one in the ${cy.name} case: no value is in both. Merge them first.`;
+      const moved = [x[i], y[i]].find((f, at) => commutes.get(f)?.outer === [y[i], x[i]][at]);
+      if (moved)
+        return (
+          `a value inside the flow ${flowName(moved)} took out with one from a step of ${flowName(commutes.get(moved)!.outer)}. ` +
+          `That is not built yet: collect the per-step value through the commute first.`
+        );
       return (
         `values from two flows with no nesting between them (${fork(x, y)}). ` +
         `Say which is inside the other by opening one \`within\` the other.`
@@ -245,6 +267,8 @@ function run(program: Program): Result {
       }
       case 'collect': {
         const wire = f(n.flow), stack = v(n.value);
+        if (wire.gives && isPrefix(wire.gives, stack))
+          return fail(`${id}: its value is inside the flow ${flowName(wire.gives[wire.gives.length - 1])} took out, not in a step of the flow being collected. Collecting such a value once per step is not built yet.`);
         if (!isPrefix(stack, wire.stack)) {
           if (isPrefix(wire.stack, stack))
             return fail(
@@ -261,14 +285,30 @@ function run(program: Program): Result {
               ? `${id} is a list collect, which closes an iter flow, and this is an option flow`
               : `${id} is a nullable collect, which closes an option flow, and this is an iter flow`,
           );
-        values.set(`${id}.out`, wire.stack.slice(0, wire.outside));
+        values.set(`${id}.out`, wire.gives ?? wire.stack.slice(0, wire.outside));
         break;
       }
       case 'join': {
         const outer = f(n.outer), inner = f(n.inner);
+        if (outer.gives || inner.gives) return fail(`${id}: joining the flow a commute moved inside is not built yet`);
         if (!isPrefix(outer.stack, inner.stack) || inner.outside !== outer.stack.length)
           return fail(`${id}: the inner flow must be opened directly inside the outer flow`);
         flows.set(`${id}.out`, { stack: inner.stack, outside: outer.outside });
+        break;
+      }
+      case 'commute': {
+        const outer = f(n.outer), inner = f(n.inner);
+        if (outer.gives || inner.gives) return fail(`${id}: a commute of the flow another commute moved inside is not built yet`);
+        if (!isPrefix(outer.stack, inner.stack) || inner.outside !== outer.stack.length)
+          return fail(`${id}: the inner flow must be opened directly inside the outer flow`);
+        // (what is built so far, not a law of the language: one option flow, out of one iter flow)
+        const kind = (r: Ref) => flowKind(r, (node) => nodes.get(node));
+        if (kind(n.outer) !== 'iter' || kind(n.inner) !== 'option' || outer.stack.length - outer.outside !== 1 || inner.stack.length - inner.outside !== 1)
+          return fail(`${id}: so far a commute takes one option flow out of the one iter flow it was opened in`);
+        const around = outer.stack.slice(0, outer.outside);
+        commutes.set(id, { node: n, outer: outer.stack[outer.outside], inner: inner.stack[inner.outside] });
+        flows.set(`${id}.outside`, { stack: [...around, id], outside: around.length });
+        flows.set(`${id}.inside`, { stack: inner.stack, outside: around.length, gives: [...around, id] });
         break;
       }
     }
@@ -294,6 +334,7 @@ function run(program: Program): Result {
       flowWire: (ref) => flows.get(refKey(ref)) ?? missing(`flow wire ${refKey(ref)}`),
       caseWire: (ref) => cases.get(refKey(ref)) ?? missing(`case wire ${refKey(ref)}`),
       uncollect: (flow) => nodes.get(flow) as NodeOf<'uncollect'>,
+      commute: (flow) => commutes.get(flow),
       isCase: (entry) => caseEntries.has(entry),
       caseOf: (entry) => caseEntries.get(entry) ?? missing(`case ${entry}`),
       flows: (stack) => stack.filter((entry) => !caseEntries.has(entry)),

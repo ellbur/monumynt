@@ -106,6 +106,25 @@ export type Node =
    */
   | { id: NodeId; kind: 'join'; outer: Ref; inner: Ref }
   /**
+   * Two nested flows change places: the inner one comes out as the outer.
+   * No values take part. Ports: `outside` (the flow that came in as the
+   * inner one, now around the other) and `inside` (the flow that came in
+   * as the outer one, now within it).
+   *
+   * So far one commute is built: an option flow taken out of the iter flow
+   * it was opened in. The option flow that comes out takes its step when
+   * the inner one took a step on every step of the iter flow, and none if
+   * any step went without. Inside it the iter flow is the one that went
+   * in, steps and values unchanged: a wire that was in both flows is in
+   * both still, and is collected through `inside`. "Every line has a
+   * number: the list of them. Any line without: nothing."
+   *
+   * The steps after the first one that went without are never looked at:
+   * this is a loop that stops early. `name` names the yes/no the compiled
+   * code keeps for "every step had one".
+   */
+  | { id: NodeId; kind: 'commute'; outer: Ref; inner: Ref; name?: string }
+  /**
    * Splits a value into cases. The value itself says which case it is in
    * (`how`): no test is wired in. Ports, per case: a case port
    * (`casePort(name)`), and for a tagged split a value port (`name`) that
@@ -153,6 +172,8 @@ export function outputPorts(node: Node): Array<{ port: string; kind: PortKind }>
       return [{ port: 'flow', kind: 'flow' }, { port: 'el', kind: 'value' }];
     case 'join':
       return [{ port: 'out', kind: 'flow' }];
+    case 'commute':
+      return [{ port: 'outside', kind: 'flow' }, { port: 'inside', kind: 'flow' }];
     case 'split':
       return casesOf(node.how).flatMap((name) => [
         ...(node.how.kind === 'tagged' ? [{ port: name, kind: 'value' as const }] : []),
@@ -189,17 +210,20 @@ export function inputRefs(node: Node): Array<{ name: string; ref: Ref; kind: Por
     case 'collect':
       return [{ name: 'flow', ref: node.flow, kind: 'flow' }, { name: 'el', ref: node.value, kind: 'value' }];
     case 'join':
+    case 'commute':
       return [{ name: 'outer', ref: node.outer, kind: 'flow' }, { name: 'inner', ref: node.inner, kind: 'flow' }];
   }
 }
 
 /**
  * The kind of flow on a flow wire: what the uncollect opened, and for a
- * join an iter flow unless both sides are option flows.
+ * join an iter flow unless both sides are option flows. A commute hands
+ * its two flows on as the kinds they were.
  */
 export function flowKind(ref: Ref, node: (id: NodeId) => Node | undefined): FlowKind {
   const n = node(ref.node);
   if (n?.kind === 'uncollect') return n.from === 'nullable' ? 'option' : 'iter';
+  if (n?.kind === 'commute') return flowKind(ref.port === 'outside' ? n.inner : n.outer, node);
   if (n?.kind === 'join') return flowKind(n.outer, node) === 'option' && flowKind(n.inner, node) === 'option' ? 'option' : 'iter';
   return 'iter';
 }

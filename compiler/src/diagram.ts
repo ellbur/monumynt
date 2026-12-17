@@ -17,6 +17,8 @@
 //               in the name beside them: how an option flow should look
 //               different from an iter flow is not settled)
 //   join        the join symbol
+//   commute     the commute symbol: the two flows cross over. It sits beside
+//               the values, which do not pass through it
 //   split       a box naming the cases, left to right. Under it each case
 //               has its case wire, with the case's value (if it has one)
 //               just left of it
@@ -70,6 +72,8 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
   /** A split's output port as the diagram names it: `v0`, `c0` for the first case's value and case. */
   const port = (r: Ref): string => {
     const n = a.node(r.node);
+    // (a commute's outputs go by the input they carry on: `inner'` is the flow that came in as `inner`, now outside)
+    if (n.kind === 'commute') return r.port === 'outside' ? "inner'" : "outer'";
     if (n.kind !== 'split') return r.port;
     const names = casesOf(n.how);
     return r.port.endsWith('.case') && names.includes(caseOfPort(r.port)) ? `c${names.indexOf(caseOfPort(r.port))}` : `v${names.indexOf(r.port)}`;
@@ -133,6 +137,9 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
       case 'join':
         lines.push(`${id(n.id)} join`);
         break;
+      case 'commute':
+        lines.push(`${id(n.id)} commute`);
+        break;
       case 'split': {
         const names = casesOf(n.how);
         const label = n.how.kind === 'tagged' ? `${n.how.field}: ${names.join(' | ')}` : names.join(' | ');
@@ -181,6 +188,7 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
         case 'uncollect':
           return a.flowWire({ node: n.id, port: 'flow' }).stack.slice(0, -1);
         case 'join':
+        case 'commute':
           return a.flowWire(n.outer).stack;
         case 'split':
           return a.caseWire({ node: n.id, port: outputPorts(n).find((p) => p.kind === 'case')!.port }).slice(0, -1);
@@ -196,6 +204,16 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
         if (n === u || !drawn(n) || !isPrefix(stack, home(n))) continue;
         if (n.kind === 'op' || n.kind === 'const' || n.kind === 'split' || n.kind === 'merge') lines.push(`order wire ${id(u.id)}.flow < ${id(n.id)}`);
         if (n.kind === 'uncollect') lines.push(`order wire ${id(u.id)}.flow < wire ${id(n.id)}.flow`);
+      }
+    }
+    // The same for the flow a commute took out: what is inside it stays right of its wire.
+    for (const c of program.nodes) {
+      if (c.kind !== 'commute') continue;
+      const stack = a.flowWire({ node: c.id, port: 'outside' }).stack;
+      for (const n of program.nodes) {
+        if (n === c || !drawn(n) || !isPrefix(stack, home(n))) continue;
+        if (n.kind === 'op' || n.kind === 'const' || n.kind === 'split' || n.kind === 'merge') lines.push(`order wire ${id(c.id)}.inner' < ${id(n.id)}`);
+        if (n.kind === 'uncollect') lines.push(`order wire ${id(c.id)}.inner' < wire ${id(n.id)}.flow`);
       }
     }
     // A case wire sits right of what is inside its case.

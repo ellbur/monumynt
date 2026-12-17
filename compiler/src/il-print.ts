@@ -58,6 +58,7 @@ export function printIL(fn: Fn, options: PrintOptions = {}): string {
   const work = (op: Work, args: Val[]): js.Expr => {
     if (op.kind === 'const') return js.lit(op.value);
     if (op.kind === 'as') return js.id(`(${show(args[0])} as ${op.case})`);
+    if (op.kind === 'there') return { t: 'there', arg: expr(args[0]) };
     if (op.kind === 'hold' || op.kind === 'ask') return js.id(`${op.kind}(${show(args[0])})`);
     if (op.kind === 'choose') return js.id(`choose(${show(args[0])}, ${casesOf(op.how).map((name, i) => `${name}: ${show(args[i + 1])}`).join(', ')})`);
     return js.op(op, args.map(expr));
@@ -89,12 +90,14 @@ export function printIL(fn: Fn, options: PrintOptions = {}): string {
         if (!shownAtUse(e.id) && !inHeader.has(e.id)) out.push(`${indent}${names.of(t.item(e.id))} = ${js.expr(work(e.op, e.args)).replace(/^\((.* as .*)\)$/, '$1')}`);
       } else if (e.kind === 'yield') out.push(`${indent}yield ${names.of(t.item(e.to))}: ${show(e.value)}`);
       else {
-        const fills = e.fills.map((f) => names.of(t.item(f.id)) + (f.how === 'sum' ? ' (sum)' : f.how === 'maybe' ? ' (maybe)' : ''));
+        const fills = e.fills.map((f) => names.of(t.item(f.id)) + (f.how === 'sum' ? ' (sum)' : f.how === 'maybe' ? ' (maybe)' : f.how === 'every' ? ' (every)' : ''));
         const fields = unpacked.get(e.id);
         const entry = fields
           ? `{ ${fields.map((f) => [f.key, names.of(t.item(f.def))]).map(([key, name]) => (key === name ? key : `${key}: ${name}`)).join(', ')} }`
           : names.of(t.item(e.id));
-        out.push(`${indent}${fills.length ? `${fills.join(', ')} <- ` : ''}loop ${entry} in ${e.maybe ? 'maybe ' : ''}${show(e.over)}:`);
+        // (a loop `when` something is true has no entry to name)
+        const head = e.when ? `loop when ${show(e.over)}:` : `loop ${entry} in ${e.maybe ? 'maybe ' : ''}${show(e.over)}:`;
+        out.push(`${indent}${fills.length ? `${fills.join(', ')} <- ` : ''}${head}`);
         block(e.body, indent + '    ');
       }
     };

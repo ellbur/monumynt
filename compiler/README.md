@@ -6,9 +6,9 @@ A program in the core language is a diagram: nodes joined by value wires, flow w
 - a transform from a program to a **diagram** (drawn by [`render/`](../render/README.md)),
 - a transform from a program to **JavaScript**, in two halves with a small **intermediate language** between them.
 
-So far it covers the **iter flow** (opened from a list, collected into a list or a total), the **option flow** (one step or none; opened so far from a value that may be `null`; joined into an iter flow, it filters), **case splits** (a value split into cases and merged again), and pure operations on values. No commute, no early stop, no threads.
+So far it covers the **iter flow** (opened from a list, collected into a list or a total), the **option flow** (one step or none; opened so far from a value that may be `null`; joined into an iter flow, it filters), **case splits** (a value split into cases and merged again), one **commute** (an option flow taken out of an iter flow: "every step had its value", a loop that stops at the first one missing), and pure operations on values. No other way of stopping early, no threads.
 
-[`EXAMPLES.md`](EXAMPLES.md) shows twenty-eight programs, each as its diagram, in the intermediate language, and as its compiled code. It is the quickest way to see what this does.
+[`EXAMPLES.md`](EXAMPLES.md) shows thirty-three programs, each as its diagram, in the intermediate language, and as its compiled code. It is the quickest way to see what this does.
 
 ```
 npm install          # here, and once in ../render (the diagrams are drawn there)
@@ -75,6 +75,7 @@ A program is a list of nodes and a list of named outputs (`src/program.ts`). It 
 | `uncollect` | a value to open; optionally a flow to open it `within` | `flow`, `el` |
 | `collect` | a flow and a value | `out` |
 | `join` | an outer flow and an inner flow | `out` (a flow) |
+| `commute` | an outer flow and an inner flow | `outside` and `inside` (two flows: the inner one, now around the other; and the outer one, now within it) |
 | `split` | a value to split; optionally a flow or case to split it `within` | per case: a case wire, and for a tagged split the value in that case |
 | `merge` | per case of one split: its case wire and a value | `out` |
 
@@ -105,6 +106,7 @@ Programs that do not make sense are reported here, in plain words, as data (`che
 - **Closing the outer flow first.** Collecting the flow of rows while the value is still inside the flow of cells.
 - **An output still inside a flow.** It has to be collected.
 - **A join of flows that are not directly nested.**
+- **A commute that is not built**: so far a commute takes one option flow out of the one iter flow it was opened in. The flow it hands back inside can be collected, and not yet joined or commuted again. (See "A commute: a loop that stops early".)
 - **A collect that does not fit its flow**: a list collect on an option flow, or a nullable collect on an iter flow. (Neither is built. Nothing in the language rules them out.)
 - **A value in two cases at once.** Adding a circle's radius to a square's side: no shape is both.
 - **A value still inside a case** where it has to be out of it: an output, or a value collected by a flow from outside the case. It has to be merged first.
@@ -116,6 +118,8 @@ Programs that do not make sense are reported here, in plain words, as data (`che
 `toDiagram` writes the program in `render/`'s diagram syntax, one drawn node per program node and one wire per output port. The text can be pasted into a design doc as a ```` ```diagram ```` block; `scripts/examples.ts` shows how to turn it straight into SVG. Inputs and outputs are labels on wire ends. A plain constant that feeds a single op is written into that op's label (`× 9`) instead of being drawn as a box. The transform also asks the layout to keep each flow wire to the left of the boxes inside it.
 
 An option flow is drawn with the same two brackets as an iter flow, with "uncollect nullable" and "collect nullable" written beside them. How an option flow *should* look different from an iter flow is not settled.
+
+A commute is `render/`'s commute node: the two flow wires cross, and each comes out on the other side of the other.
 
 A split is a box that names its cases, left to right. Under it each case has its case wire, with the case's value (if it has one) just left of it. A merge is drawn as the cases' values running into one, with each case wire ending beside its value. How these *should* look is not settled; this is a first drawing that keeps the rule that a case wire sits right of its values.
 
@@ -521,7 +525,7 @@ Here only a gift reads the total. With no gift among the orders nothing is fetch
 
 Work done for nothing is now rare. In those same 20,000 hard programs the compiler names something it is not sure about in 7,200, and the count of what actually ran finds real waste in 15 of them (before lists that may not be wanted got loops of their own, it was about 1,700). What the compiler names is a saved list every time: it could not show that everything the first loop worked out, to save, is then read. That report is cautious, not sharp.
 
-Not built: early loop termination (a case wire stopping a flow), and a "may be missing" kind of split. The option flow (next section) now covers a value that may be missing; whether a split kind is wanted as well waits for a look at how cases and the option flow meet.
+Not built: a case wire stopping a flow (the one early stop that is built is an option flow commuted out of a loop; see "A commute: a loop that stops early"), and a "may be missing" kind of split. The option flow (next section) now covers a value that may be missing; whether a split kind is wanted as well waits for a look at how cases and the option flow meet.
 
 ## An option flow
 
@@ -614,6 +618,141 @@ function couponPrices(coupon, orders) {
 - **Calls with a flow output port**: the function that can fail, above. Today only an uncollect opens a flow; an uncollect would then be the built-in one.
 - **Other openers and collects of the iter flow**: a stream, only the last result.
 
+## A commute: a loop that stops early
+
+A quote is the price of every item, and there is no quote if any item has no price:
+
+```js
+function priceList(items) {
+  let complete = true;
+  const prices = [];
+  for (const item of items) {
+    const price = item.price;
+    if (price == null) {
+      complete = false;
+      break;
+    }
+    prices.push(price);
+  }
+  return complete ? prices : null;
+}
+```
+
+In the diagram each item's price is opened into an option flow, inside the iter flow of the items. A join of those two flows would be a filter. A **commute** turns them inside out instead: the option flow comes out *around* the iter flow. That one option flow takes its step only if the inner one took its step on every step of the loop. Inside it, the iter flow is the same loop as before, and it is collected in the usual way. Closing the option flow then gives the list of prices, or `null`.
+
+One commute is built: an option flow taken out of the iter flow it was opened in (built 2026-12-17). It is the simplest way a loop can stop early, and it was chosen to go first for that reason.
+
+**The stop is never said. It follows from "only if needed".** Nothing in the diagram says "stop here". The outer option flow needs to know whether every step had its value. The first step without one settles that, and nothing asks about the steps after it. Both interpreters do exactly this, and the compiled code has to match: a costly test (`parseNumber(text)`) is not run on any item after the first that fails.
+
+**In the intermediate language** it is three small things, none of them about flows:
+
+```
+priceList(items):
+  complete (every), prices <- loop item in items:
+      price = item.price
+      yield complete: price != null
+      loop price in maybe price:
+          yield prices: price
+  quote (maybe) <- loop when complete:
+      yield quote: prices
+  return quote
+```
+
+- An **`every`** fill is true if every value yielded to it was true. It is asked in order and no further than the first that is not.
+- **`x != null`** as a value of its own: "is it there".
+- **`loop when complete:`** takes one step if `complete` is true, and none if not. It is the option flow that came out.
+
+The list of prices is the filter's list, written just as a join writes it. What makes it the commute's list is where it is read: only inside `loop when complete`, where nothing was left out.
+
+**The back end writes the `break`.** An `every` fill is `let complete = true;` and, as the first thing in the loop's body, `if (price == null) { complete = false; break; }`. The `break` is allowed when everything else that `for` fills is read only where `complete` stayed true. A list cut short is then a list nobody reads. After the test the value is known to be there, so `prices.push(price)` needs no `if` of its own.
+
+**A loop that breaks never shares a `for` with one that has to finish.** The commute does not use the iter flow up. Its wire is still there and can be collected as it was, beside the commute. That collect needs every step, so it gets a loop of its own:
+
+```js
+function stockReport(items) {
+  const names = [];
+  for (const item of items) {
+    names.push(item.name);
+  }
+  let priced = true;
+  let total = 0;
+  for (const item of items) {
+    const price = item.price;
+    if (price == null) {
+      priced = false;
+      break;
+    }
+    total += price;
+  }
+  const total2 = priced ? total : null;
+  return { names, total: total2 };
+}
+```
+
+Four ways to write this were on the table: one loop with an `if` around the part that stops, a loop that breaks and a second loop that picks up where it left off, one loop that builds a list for a second loop, or a lazy stream. What is built is the plainest: two loops over the same list, one that runs to the end and one that may stop. It reuses what the back end already had for a list that cannot ride along in another's `for`.
+
+**Costly work inside waits until the answer is known** (the user's ruling, 2026-12-17: "we need to go with the faithful one"). Each parcel's courier fee is a call, and the fees are only wanted if every parcel has a region. Should the fees be looked up as the loop goes, and thrown away if a later parcel has no region? The diagram cannot say: the commute is drawn beside the values, so neither comes first. An option flow is explicit, so the program may well expect a missing value. So the rule that a node runs only if it is needed decides, and no fee is needed unless every parcel has a region:
+
+```js
+function deliveryQuote(parcels) {
+  let complete = true;
+  const regions = [];
+  for (const parcel of parcels) {
+    const region = parcel.region;
+    if (region == null) {
+      complete = false;
+      break;
+    }
+    regions.push(region);
+  }
+  let quote = null;
+  if (complete) {
+    const fees = [];
+    for (const region of regions) {
+      fees.push(courierFee(region));
+    }
+    quote = fees;
+  }
+  return quote;
+}
+```
+
+The first loop only tests, and saves what it saw. The second loop, inside `if (complete)`, does the work. This is the same machinery as a list that may not be wanted: the fees take work of their own and may not be wanted when the loop runs, so they get a loop of their own, and that loop waits. Cheap work (a field read, arithmetic, a `push`) stays in the loop that breaks, as in `priceList`.
+
+**What comes out is an option flow like any other.** Joined into a loop around it, it is a filter: keep the rows with no cell missing.
+
+```js
+  for (const row of rows) {
+    let complete = true;
+    const cells = [];
+    for (const cell of row) {
+      if (cell == null) {
+        complete = false;
+        break;
+      }
+      cells.push(cell);
+    }
+    if (complete) {
+      full.push(cells);
+    }
+  }
+```
+
+Or it can be commuted out again, of the loop around it: "every row is complete". Then one gap anywhere stops both loops (`wholeTable` in EXAMPLES.md). Collected with a nullable collect inside the outer loop, each row gets its own answer, the cells or `null`.
+
+**Rough spots** (tidiness, not correctness):
+
+- `return null` from inside the loop is not written; the flag and the `break` always are. A person would often write the early `return`. It is the same question as whether a merge should pull the code after it into its branches.
+- A costly value from outside the loop that only the waiting work reads sits in a `once` cell (`const rate = once(() => loadRate())`), though it could be written inside the `if (complete)` block, before the second loop.
+- When the loop that stops walks records another loop saved, it can ask again whether a value is there that the other loop already tested.
+- Several commutes of one loop that share a costly value get a first loop that only saves, and a loop each that may stop. A shared value is saved as a `once` cell, so nothing is worked out for a step no loop reaches. The result of an *inner loop* cannot be saved that way yet: it is worked out on every step, which can be work for nothing, and the compiler says so (`compileDetails(program).eager`).
+
+**Not built**, and refused with a message that says so:
+
+- Joining the flow that the commute moved inside, or commuting it again. (Commuting the flow that came *out*, out of a loop around it, is built.) The design's election rule already says that a second shortening commute of a shortened flow must not be allowed without saying how the two stops combine. Two separate commutes of the same flow wire are fine: each is its own loop, and each stops at its own first gap.
+- Using a value from inside the outer option flow (the total of the prices, say) back on each step of the loop. That is the loop needing its own result, through the commute. Collecting first and opening the list again works today.
+- Every other commute: an iter flow out of an iter flow, an option flow out of an option flow, a case out of a flow.
+
 ## Choices worth a second look
 
 These are decisions the code had to make that the design docs do not settle.
@@ -645,7 +784,8 @@ These are decisions the code had to make that the design docs do not settle.
 - A second set of 1000 random programs has case splits in it: yes/no splits of numbers, tagged splits of records, field reads, merges, and lists opened inside cases. The same four things are required. The records are made so that reading a case's value outside its case would stop the program, not just waste work. Where the compiler reports `twice` nodes, "never more than once per step" is not required of that program.
 - A third set of 1000 is built to have a split inside a flow that needs its own result, the shape where a case's values are saved in a record. The general sets reach that shape in fewer than one program in a thousand, which is too few to trust. The same four things are required, and the sample is checked to contain saved records, most of them without anything worked out twice.
 - Three more sets of 1000 are the same three kinds of program with option flows added: values that may be missing (some there, some not), option flows opened inside iter flows and inside each other, joins both ways round, and the feedback shape over an option flow. The same four things are required of each.
-- `test/cases.test.ts` fixes the JavaScript for the shapes of case split the examples do not show, and counts the costly calls each one makes. `test/options.test.ts` does the same for option flows.
+- Three more sets of 1000 add commutes to the same three kinds of program: an option flow taken out of the iter flow it was opened in, collected through the commute, beside collects of the flow as it was, joined or commuted again into a loop around it, and under the feedback shape. The same four things are required, and the sample is checked to contain loops that leave early.
+- `test/cases.test.ts` fixes the JavaScript for the shapes of case split the examples do not show, and counts the costly calls each one makes. `test/options.test.ts` does the same for option flows, and `test/commute.test.ts` for commutes.
 
 ## Layout of the code
 
@@ -676,5 +816,5 @@ src/examples.ts    the example programs
 src/figures.ts     the programs shown in the design docs, beyond the examples
 scripts/examples.ts  writes EXAMPLES.md
 scripts/compiled.ts  writes the compiled code (and matching diagrams) into plans/*.md
-test/              examples, the intermediate language, placement cases, case splits, option flows, checker messages, random programs
+test/              examples, the intermediate language, placement cases, case splits, option flows, commutes, checker messages, random programs
 ```

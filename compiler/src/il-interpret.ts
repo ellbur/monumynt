@@ -70,8 +70,8 @@ export function interpretIL(
     let steps = frame.steps.get(loop.id);
     if (!steps) {
       const over = value(loop.over, frame);
-      // a `maybe` loop: one step if the value is there, none if it is missing
-      steps = (loop.maybe ? (over === null || over === undefined ? [] : [over]) : [...over]).map((entry: any, at: number) => ({ parent: frame, depth: frame.depth + 1, entry, at, values: new Map(), steps: new Map() }));
+      // a `maybe` loop: one step if the value is there, none if it is missing (with `when`: if it is true, if it is false)
+      steps = (loop.maybe ? ((loop.when ? !over : over === null || over === undefined) ? [] : [over]) : [...over]).map((entry: any, at: number) => ({ parent: frame, depth: frame.depth + 1, entry, at, values: new Map(), steps: new Map() }));
       frame.steps.set(loop.id, steps);
     }
     return steps;
@@ -107,10 +107,16 @@ export function interpretIL(
         result = () => value(args[0], frame);
       } else if (op.kind === 'ask') {
         result = (value(args[0], frame) as () => unknown)();
+      } else if (op.kind === 'there') {
+        const asked = value(args[0], frame);
+        result = asked !== null && asked !== undefined;
       } else {
         watch?.(v.ref, stepOf(frame));
         result = apply(op, args.map((a) => value(a, frame)), externs);
       }
+    } else if (w.fill.how === 'every') {
+      // asked in order, and no further than the first that is false
+      result = stepsOf(w.loops[0], frame).every((step) => value(w.value, step));
     } else {
       const list: any[] = [];
       const walk = (i: number, f: Frame) => {
