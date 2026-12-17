@@ -15,6 +15,17 @@ The four basic ("natural") flow operations are:
 - **Uncollect** creates a new flow from a value. Different kinds of uncollect create different kinds of flows — a list uncollect opens a list into a list flow and an element wire; an option uncollect opens an optional value into an option flow and an inner value wire; an async uncollect opens a promise into an async flow; and so on.
 - **Collect** closes a flow once all the steps inside it have been wired up. There can be multiple kinds of collect for the same flow: for example, collecting a list flow back into a list, versus collecting only the final value reached (such as a sum). Some flows, like I/O, have no collect operation at all.
 
+**A flow is control, not data** (thinking of 2026-12-17; the rest of this document still says "list flow" and has not been reworked). Take a lookup that can fail. Draw it as a function with two output ports: an option flow, and the value. The caller wires the value on and closes the flow however suits. No "optional value" was ever made, so nothing had to be decided about how one is encoded.
+
+- A kind of flow does not come with a type of value. We were importing the Haskell idea that the type *is* the control behaviour (the list type is the list monad). This language has no types so far, and its control works without them.
+- A flow has no encoding of its own. An uncollect and a collect together are a rule for how to build the program between them.
+- So there is no one collect that belongs to a flow. An option flow can be closed into a nullable value, joined into the flow around it, closed with a default value (the same as turning it into cases and merging), or, if the language gets an option value one day, closed into one.
+- A JavaScript value that may be `null` gets into an option flow by a case split on it and then turning the case into an option flow, or by a shortcut straight from the nullable value. (The compiler has the shortcut: a nullable uncollect.)
+- Function ports that give a flow are wanted: they say what the function means. A function with an option flow output port reads as "this can fail".
+- The option flow stays a kind of its own. It steps like an iter flow of at most one step, but nobody reads an iter flow as "this can fail".
+- Perhaps there is no list flow either, only an **iter flow**, with the list uncollect as one way of making it and the list collect as one way of closing it (a collect that keeps only the last result would be another). Then the list flow and the stream flow may not be different flows, only different uncollects and collects of the iter flow.
+- None of this rules out a standard option encoding, or static analysis, later. They are just not needed to build flows.
+
 ### Join (pure flow operation)
 
 **Join** is monadic `join`. It takes two nested flow wires — an outer flow and an inner flow — and produces a single combined flow wire. Crucially, **no value wires participate**: the values keep flowing untouched to the right.
@@ -76,7 +87,7 @@ And here is the cross-kind join, the filter: the addresses of the people who hav
 ```diagram replyTo
 uncollect1 uncollect
 op1 ".email" (a) -> (out)
-uncollect2 uncollect "uncollect option"
+uncollect2 uncollect "uncollect nullable"
 join1 join
 op2 ".toLowerCase()" (a) -> (out)
 collect1 collect

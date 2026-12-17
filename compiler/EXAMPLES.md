@@ -892,7 +892,7 @@ Sample run: `giftPostage([{ name: 'kettle', gift: false, region: 'north', price:
 
 ## A value that may be missing
 
-An order may or may not have a coupon. The option uncollect opens the value that may be missing into an option flow and the value known to be there. What is worked out from that value is only worked out when the coupon is there, and the collect closes the flow again: the line, or nothing. "Missing" is JavaScript's `null` or `undefined`, so the test is `!= null`, and a collect that got nothing gives `null`. An option flow takes one step at most, so its loop is an `if`. Here all the step does is settle one value, and the `if` is written as `? :`. The value the option flow hands on is the very value that was tested, so the two share one variable.
+An order may or may not have a coupon. A nullable uncollect opens the value that may be missing into an option flow and the value known to be there. What is worked out from that value is only worked out when the coupon is there, and a nullable collect closes the flow again: the line, or `null`. To both, "missing" is JavaScript's `null` or `undefined`, so the test is `!= null`. An option flow takes one step at most, so its loop is an `if`. Here all the step does is settle one value, and the `if` is written as `? :`. The value the option flow hands on is the very value that was tested, so the two share one variable.
 
 ![couponLine](diagrams/couponLine.svg)
 
@@ -912,9 +912,9 @@ function couponLine(order) {
 
 Sample run: `couponLine({ id: 7, coupon: { code: 'SPRING', amount: 5 } })` gives `'SPRING: -5'`.
 
-## Filtering: a list flow with an option flow inside it
+## Filtering: an iter flow with an option flow inside it
 
-The addresses of the people who have one. There is no filter node: each person's email is opened as an option flow inside the list flow, and the join makes one flow of the two. That flow takes a step only for a person whose email is there, so the one collect gathers only those. In the code the list is declared outside both, and the push sits inside the `if` inside the `for`.
+The addresses of the people who have one. There is no filter node: each person's email is opened as an option flow inside the iter flow, and the join makes one flow of the two. That flow takes a step only for a person whose email is there, so the one collect gathers only those. In the code the list is declared outside both, and the push sits inside the `if` inside the `for`.
 
 ![replyTo](diagrams/replyTo.svg)
 
@@ -941,9 +941,9 @@ function replyTo(people) {
 
 Sample run: `replyTo([{ name: 'Ada', email: 'Ada@Example.org' }, { name: 'Bo' }, { name: 'Cy', email: null }, { name: 'Di', email: 'DI@example.org' }])` gives `['ada@example.org', 'di@example.org']`.
 
-## An option inside an option
+## An option flow inside an option flow
 
-The user may be missing, and a user that is there may have no address. Two option flows, one inside the other, joined into one option flow: it takes its step only when both values are there. The collect gives the city, or nothing if either was missing.
+The user may be missing, and a user that is there may have no address. Two option flows, one inside the other, joined into one option flow: it takes its step only when both values are there. The nullable collect gives the city, or `null` if either was missing.
 
 ![homeCity](diagrams/homeCity.svg)
 
@@ -972,7 +972,7 @@ Sample run: `homeCity({ name: 'Ada', address: { city: 'Lyon' } })` gives `'Lyon'
 
 ## A list inside an option
 
-The other way round: a list flow inside an option flow. Joined, they are a list flow again, so the collect gives a list. With no team it is the empty list: the option flow takes no step, so nothing is ever pushed.
+The other way round: an iter flow inside an option flow. Joined, they are an iter flow again, so the collect gives a list. With no team it is the empty list: the option flow takes no step, so nothing is ever pushed.
 
 ![memberNames](diagrams/memberNames.svg)
 

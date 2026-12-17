@@ -55,7 +55,7 @@ test('wiring mistakes in hand-written program data', () => {
     name: 'p',
     nodes: [
       { id: 'xs', kind: 'input', name: 'xs' },
-      { id: 'u', kind: 'uncollect', flow: 'list', source: { node: 'xs', port: 'out' } },
+      { id: 'u', kind: 'uncollect', from: 'list', source: { node: 'xs', port: 'out' } },
       { id: 'k', kind: 'collect', how: 'list', flow: { node: 'u', port: 'el' }, value: { node: 'u', port: 'flow' } },
       { id: 'a', kind: 'op', op: { kind: 'binary', operator: '+' }, args: [{ node: 'b', port: 'out' }, { node: 'nowhere', port: 'out' }] },
       { id: 'b', kind: 'op', op: { kind: 'unary', operator: '-' }, args: [{ node: 'c', port: 'out' }] },

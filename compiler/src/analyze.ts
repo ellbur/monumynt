@@ -254,11 +254,12 @@ function run(program: Program): Result {
           return fail(`${id}: its value is not in the flow being collected (${fork(stack, wire.stack)} have no nesting between them)`);
         }
         const kind = flowKind(n.flow, (node) => nodes.get(node));
-        if (n.how !== kind)
+        // (which collects close which flows; not a law of the language, only what is built so far)
+        if ((n.how === 'list') !== (kind === 'iter'))
           return fail(
-            kind === 'option'
-              ? `${id} collects an option flow, which gives a value that may be missing, not a list`
-              : `${id} collects a list flow, which gives a list, not a value that may be missing`,
+            n.how === 'list'
+              ? `${id} is a list collect, which closes an iter flow, and this is an option flow`
+              : `${id} is a nullable collect, which closes an option flow, and this is an iter flow`,
           );
         values.set(`${id}.out`, wire.stack.slice(0, wire.outside));
         break;

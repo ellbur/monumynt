@@ -16,8 +16,8 @@ function expect(program: Program, js: string, inputs: Record<string, any>, more:
 
 test('missing is null or undefined, and nothing else: 0, an empty string and false are there', () => {
   const b = new Builder('present');
-  const v = b.option(b.input('value'));
-  const program = b.finish({ seen: b.collect(v.flow, b.array([v.el])) });
+  const v = b.uncollectNullable(b.input('value'));
+  const program = b.finish({ seen: b.collectNullable(v.flow, b.array([v.el])) });
   for (const value of [0, '', false, [], 'x']) {
     assert.deepEqual(run(program, { value }, {}), [value]);
     assert.deepEqual(interpret(program, { value }).seen, [value]);
@@ -29,12 +29,12 @@ test('missing is null or undefined, and nothing else: 0, an empty string and fal
   assert.equal(interpret(program, {}).seen, null);
 });
 
-test('collected on its own an option keeps its gap; joined into the list flow it is left out', () => {
+test('closed on its own with a nullable collect an option flow keeps its gap; joined into the iter flow it is left out', () => {
   const b = new Builder('greetings');
   const person = b.uncollect(b.input('people'), { name: 'person' });
-  const nick = b.option(b.field(person.el, 'nick'), { name: 'nick' });
+  const nick = b.uncollectNullable(b.field(person.el, 'nick'), { name: 'nick' });
   const hello = b.binary('+', 'Hi ', nick.el);
-  const program = b.finish({ each: b.collect(person.flow, b.collect(nick.flow, hello)), given: b.collect(b.join(person.flow, nick.flow), hello) });
+  const program = b.finish({ each: b.collect(person.flow, b.collectNullable(nick.flow, hello)), given: b.collect(b.join(person.flow, nick.flow), hello) });
   expect(
     program,
     `
@@ -61,8 +61,8 @@ function greetings(people) {
 
 test('an option with nothing costly in it does not wait, even when only a loop reads it', () => {
   const b = new Builder('reduced');
-  const coupon = b.option(b.input('coupon'));
-  const discount = b.collect(coupon.flow, b.field(coupon.el, 'amount'), { name: 'discount' });
+  const coupon = b.uncollectNullable(b.input('coupon'));
+  const discount = b.collectNullable(coupon.flow, b.field(coupon.el, 'amount'), { name: 'discount' });
   const order = b.uncollect(b.input('orders'), { name: 'order' });
   expect(
     b.finish({ prices: b.collect(order.flow, b.binary('-', b.field(order.el, 'price'), b.binary('??', discount, 0))) }),
@@ -84,8 +84,8 @@ function reduced(coupon, orders) {
 test('a costly option wanted in one case of a split is worked out in that case only', () => {
   const b = new Builder('rateFor');
   const order = b.input('order');
-  const coupon = b.option(b.field(order, 'coupon'), { name: 'coupon' });
-  const rate = b.collect(coupon.flow, b.call('couponRate', [b.field(coupon.el, 'code')]));
+  const coupon = b.uncollectNullable(b.field(order, 'coupon'), { name: 'coupon' });
+  const rate = b.collectNullable(coupon.flow, b.call('couponRate', [b.field(coupon.el, 'code')]));
   const member = b.yesNo(b.field(order, 'member'));
   const program = b.finish({ rate: b.merge([[member.yes, rate], [member.no, 0]]) });
   expect(
@@ -116,8 +116,8 @@ function rateFor(order) {
 test('an option opened on a value that only one case has stays in that case, cheap as it is', () => {
   const b = new Builder('caption');
   const kind = b.tagged(b.input('shape'), 'kind', ['circle', 'square']);
-  const label = b.option(b.field(b.field(kind.circle.value, 'style'), 'label'), { name: 'label' });
-  const text = b.collect(label.flow, b.method(label.el, 'toUpperCase'));
+  const label = b.uncollectNullable(b.field(b.field(kind.circle.value, 'style'), 'label'), { name: 'label' });
+  const text = b.collectNullable(label.flow, b.method(label.el, 'toUpperCase'));
   const program = b.finish({ caption: b.merge([[kind.circle.case, text], [kind.square.case, 'square']]) });
   expect(
     program,
@@ -144,10 +144,10 @@ function caption(shape) {
 
 test('a second pass over an option reads one saved record, not a list', () => {
   const b = new Builder('profileCard');
-  const user = b.option(b.call('findUser', [b.input('id')]), { name: 'user' });
+  const user = b.uncollectNullable(b.call('findUser', [b.input('id')]), { name: 'user' });
   const profile = b.call('fetchProfile', [user.el], { name: 'profile' });
-  const name = b.collect(user.flow, b.field(profile, 'name'), { name: 'name' });
-  const badge = b.collect(user.flow, b.call('renderBadge', [profile]));
+  const name = b.collectNullable(user.flow, b.field(profile, 'name'), { name: 'name' });
+  const badge = b.collectNullable(user.flow, b.call('renderBadge', [profile]));
   const wants = b.yesNo(b.input('withBadge'));
   const program = b.finish({ name, badge: b.merge([[wants.yes, badge], [wants.no, null]]) });
   const calls: string[] = [];
@@ -198,10 +198,10 @@ test('two results of one option flow, each wanted in a different case: the costl
   // The second result is yielded from inside an option flow of its own (was the lookup's answer there?).
   const b = new Builder('contacts');
   const person = b.uncollect(b.input('people'), { name: 'person' });
-  const email = b.option(b.field(person.el, 'email'), { name: 'email' });
-  const given = b.collect(email.flow, email.el);
-  const owner = b.option(b.call('lookupOwner', [email.el]), { name: 'owner' });
-  const registered = b.collect(b.join(email.flow, owner.flow), b.field(owner.el, 'name'));
+  const email = b.uncollectNullable(b.field(person.el, 'email'), { name: 'email' });
+  const given = b.collectNullable(email.flow, email.el);
+  const owner = b.uncollectNullable(b.call('lookupOwner', [email.el]), { name: 'owner' });
+  const registered = b.collectNullable(b.join(email.flow, owner.flow), b.field(owner.el, 'name'));
   const verified = b.yesNo(b.field(person.el, 'verified'));
   const program = b.finish({ contacts: b.collect(person.flow, b.merge([[verified.yes, given], [verified.no, registered]])) });
   let calls = 0;
@@ -244,7 +244,7 @@ function contacts(people) {
 test('a total and a count over a filter: one loop, both kept inside the `if`', () => {
   const b = new Builder('tally');
   const order = b.uncollect(b.input('orders'), { name: 'order' });
-  const tip = b.option(b.field(order.el, 'tip'), { name: 'tip' });
+  const tip = b.uncollectNullable(b.field(order.el, 'tip'), { name: 'tip' });
   const tipped = b.join(order.flow, tip.flow);
   expect(
     b.finish({ tips: b.sum(b.collect(tipped, tip.el)), count: b.field(b.collect(tipped, 1), 'length') }),
@@ -269,10 +269,10 @@ function tally(orders) {
 
 test('an option collected inside another option flow is one value of that flow\'s step', () => {
   const b = new Builder('firstLine');
-  const user = b.option(b.input('user'));
-  const address = b.option(b.field(user.el, 'address'), { name: 'address' });
-  const street = b.collect(address.flow, b.field(address.el, 'street'), { name: 'street' });
-  const program = b.finish({ line: b.collect(user.flow, b.binary('+', b.binary('+', b.field(user.el, 'name'), ', '), b.binary('??', street, 'no address'))) });
+  const user = b.uncollectNullable(b.input('user'));
+  const address = b.uncollectNullable(b.field(user.el, 'address'), { name: 'address' });
+  const street = b.collectNullable(address.flow, b.field(address.el, 'street'), { name: 'street' });
+  const program = b.finish({ line: b.collectNullable(user.flow, b.binary('+', b.binary('+', b.field(user.el, 'name'), ', '), b.binary('??', street, 'no address'))) });
   expect(
     program,
     `
@@ -292,20 +292,37 @@ function firstLine(user) {
   assert.equal(run(program, { user: { name: 'Bo', address: { street: 'Rue 1' } } }, {}), 'Bo, Rue 1');
 });
 
-test('the kind of a collect has to agree with its flow', () => {
-  const b = new Builder('p');
-  const v = b.option(b.input('value'));
-  const x = b.uncollect(b.input('xs'));
-  const asList = b.finish({ result: b.collect(v.flow, v.el) });
-  const node = asList.nodes.find((n) => n.kind === 'collect')!;
-  assert.equal(node.kind === 'collect' && node.how, 'option'); // the builder reads the kind off the flow
-  const wrong: Program = { ...asList, nodes: asList.nodes.map((n) => (n.kind === 'collect' ? { ...n, how: 'list' as const } : n)) };
-  assert.match(check(wrong)[0].message, /collect1 collects an option flow, which gives a value that may be missing, not a list/);
-  // a list flow with an option flow inside it, joined, is a list flow; two option flows joined are an option flow
-  const y = b.option(x.el, { name: 'y' });
-  const z = b.option(y.el, { name: 'z' });
-  const filtered = b.collect(b.join(x.flow, y.flow), y.el);
-  const both = b.collect(b.join(y.flow, z.flow), z.el);
-  const kinds = b.finish({ filtered, both: b.collect(x.flow, both) }).nodes.flatMap((n) => (n.kind === 'collect' ? [n.how] : []));
-  assert.deepEqual(kinds, ['option', 'list', 'option', 'list']);
+test('a collect says its own kind, and so far each kind closes one kind of flow', () => {
+  // The program picks the collect; nothing reads it off the flow. A list collect of an option flow
+  // and a nullable collect of an iter flow are not built, and are turned down by name.
+  const one = (build: (b: Builder) => Parameters<Builder['finish']>[0]) => {
+    const b = new Builder('p');
+    return b.finish(build(b));
+  };
+  const listOfOption = one((b) => {
+    const v = b.uncollectNullable(b.input('value'));
+    return { result: b.collect(v.flow, v.el) };
+  });
+  assert.match(check(listOfOption)[0].message, /collect1 is a list collect, which closes an iter flow, and this is an option flow/);
+  const nullableOfIter = one((b) => {
+    const x = b.uncollect(b.input('xs'));
+    return { result: b.collectNullable(x.flow, x.el) };
+  });
+  assert.match(check(nullableOfIter)[0].message, /collect1 is a nullable collect, which closes an option flow, and this is an iter flow/);
+  // an iter flow with an option flow inside it, joined, is an iter flow; two option flows joined are an option flow
+  const joined = one((b) => {
+    const x = b.uncollect(b.input('xs'));
+    const y = b.uncollectNullable(x.el, { name: 'y' });
+    const z = b.uncollectNullable(y.el, { name: 'z' });
+    const filtered = b.collect(b.join(x.flow, y.flow), y.el);
+    const both = b.collectNullable(b.join(y.flow, z.flow), z.el);
+    return { filtered, both: b.collect(x.flow, both) };
+  });
+  assert.deepEqual(check(joined), []);
+  const mixed = one((b) => {
+    const x = b.uncollect(b.input('xs'));
+    const y = b.uncollectNullable(x.el, { name: 'y' });
+    return { result: b.collectNullable(b.join(x.flow, y.flow), y.el) };
+  });
+  assert.match(check(mixed)[0].message, /is a nullable collect, which closes an option flow, and this is an iter flow/);
 });

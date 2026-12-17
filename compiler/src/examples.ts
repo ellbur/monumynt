@@ -820,17 +820,17 @@ function giftPostage(orders) {
 
 function couponLine(): Example {
   const b = new Builder('couponLine');
-  const coupon = b.option(b.field(b.input('order'), 'coupon'), { name: 'coupon' });
+  const coupon = b.uncollectNullable(b.field(b.input('order'), 'coupon'), { name: 'coupon' });
   const line = b.binary('+', b.binary('+', b.field(coupon.el, 'code'), ': -'), b.field(coupon.el, 'amount'));
   return {
     title: 'A value that may be missing',
     about:
-      'An order may or may not have a coupon. The option uncollect opens the value that may be missing into an option flow and the value known to be there. ' +
-      'What is worked out from that value is only worked out when the coupon is there, and the collect closes the flow again: the line, or nothing. ' +
-      '"Missing" is JavaScript\'s `null` or `undefined`, so the test is `!= null`, and a collect that got nothing gives `null`. ' +
+      'An order may or may not have a coupon. A nullable uncollect opens the value that may be missing into an option flow and the value known to be there. ' +
+      'What is worked out from that value is only worked out when the coupon is there, and a nullable collect closes the flow again: the line, or `null`. ' +
+      'To both, "missing" is JavaScript\'s `null` or `undefined`, so the test is `!= null`. ' +
       'An option flow takes one step at most, so its loop is an `if`. Here all the step does is settle one value, and the `if` is written as `? :`. ' +
       'The value the option flow hands on is the very value that was tested, so the two share one variable.',
-    program: b.finish({ line: b.collect(coupon.flow, line) }),
+    program: b.finish({ line: b.collectNullable(coupon.flow, line) }),
     inputs: { order: { id: 7, coupon: { code: 'SPRING', amount: 5 } } },
     result: 'SPRING: -5',
     js: `
@@ -845,11 +845,11 @@ function couponLine(order) {
 function replyTo(): Example {
   const b = new Builder('replyTo');
   const person = b.uncollect(b.input('people'), { name: 'person' });
-  const email = b.option(b.field(person.el, 'email'), { name: 'email' });
+  const email = b.uncollectNullable(b.field(person.el, 'email'), { name: 'email' });
   return {
-    title: 'Filtering: a list flow with an option flow inside it',
+    title: 'Filtering: an iter flow with an option flow inside it',
     about:
-      'The addresses of the people who have one. There is no filter node: each person\'s email is opened as an option flow inside the list flow, ' +
+      'The addresses of the people who have one. There is no filter node: each person\'s email is opened as an option flow inside the iter flow, ' +
       'and the join makes one flow of the two. That flow takes a step only for a person whose email is there, so the one collect gathers only those. ' +
       'In the code the list is declared outside both, and the push sits inside the `if` inside the `for`.',
     program: b.finish({ addresses: b.collect(b.join(person.flow, email.flow), b.method(email.el, 'toLowerCase')) }),
@@ -872,14 +872,14 @@ function replyTo(people) {
 
 function homeCity(): Example {
   const b = new Builder('homeCity');
-  const user = b.option(b.input('user'));
-  const address = b.option(b.field(user.el, 'address'), { name: 'address' });
+  const user = b.uncollectNullable(b.input('user'));
+  const address = b.uncollectNullable(b.field(user.el, 'address'), { name: 'address' });
   return {
-    title: 'An option inside an option',
+    title: 'An option flow inside an option flow',
     about:
       'The user may be missing, and a user that is there may have no address. Two option flows, one inside the other, joined into one option flow: ' +
-      'it takes its step only when both values are there. The collect gives the city, or nothing if either was missing.',
-    program: b.finish({ city: b.collect(b.join(user.flow, address.flow), b.field(address.el, 'city')) }),
+      'it takes its step only when both values are there. The nullable collect gives the city, or `null` if either was missing.',
+    program: b.finish({ city: b.collectNullable(b.join(user.flow, address.flow), b.field(address.el, 'city')) }),
     inputs: { user: { name: 'Ada', address: { city: 'Lyon' } } },
     result: 'Lyon',
     js: `
@@ -899,12 +899,12 @@ function homeCity(user) {
 
 function memberNames(): Example {
   const b = new Builder('memberNames');
-  const team = b.option(b.input('team'));
+  const team = b.uncollectNullable(b.input('team'));
   const member = b.uncollect(b.field(team.el, 'members'), { name: 'member' });
   return {
     title: 'A list inside an option',
     about:
-      'The other way round: a list flow inside an option flow. Joined, they are a list flow again, so the collect gives a list. ' +
+      'The other way round: an iter flow inside an option flow. Joined, they are an iter flow again, so the collect gives a list. ' +
       'With no team it is the empty list: the option flow takes no step, so nothing is ever pushed.',
     program: b.finish({ names: b.collect(b.join(team.flow, member.flow), b.field(member.el, 'name')) }),
     inputs: { team: { members: [{ name: 'Ada' }, { name: 'Bo' }] } },
@@ -925,8 +925,8 @@ function memberNames(team) {
 
 function couponPrices(): Example {
   const b = new Builder('couponPrices');
-  const coupon = b.option(b.input('coupon'));
-  const rate = b.collect(coupon.flow, b.call('couponRate', [b.field(coupon.el, 'code')]), { name: 'rate' });
+  const coupon = b.uncollectNullable(b.input('coupon'));
+  const rate = b.collectNullable(coupon.flow, b.call('couponRate', [b.field(coupon.el, 'code')]), { name: 'rate' });
   const factor = b.binary('-', 1, b.binary('??', rate, 0), { name: 'factor' });
   const order = b.uncollect(b.input('orders'), { name: 'order' });
   return {
@@ -958,7 +958,7 @@ function couponPrices(coupon, orders) {
 function tipShares(): Example {
   const b = new Builder('tipShares');
   const order = b.uncollect(b.input('orders'), { name: 'order' });
-  const tip = b.option(b.field(order.el, 'tip'), { name: 'tip' });
+  const tip = b.uncollectNullable(b.field(order.el, 'tip'), { name: 'tip' });
   const tipped = b.join(order.flow, tip.flow);
   const total = b.sum(b.collect(tipped, tip.el, { name: 'tips' }), { name: 'total' });
   return {

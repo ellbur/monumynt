@@ -18,7 +18,7 @@
 //
 // Sharing is by handle: use one handle twice and both uses are one wire.
 
-import { casePort, flowKind, type BinaryOperator, type Json, type Node, type NodeId, type NodeOp, type Program, type Ref, type UnaryOperator } from './program.js';
+import { casePort, type BinaryOperator, type Json, type Node, type NodeId, type NodeOp, type Program, type Ref, type UnaryOperator } from './program.js';
 
 export type Value = Ref & { readonly kind: 'value' };
 export type Flow = Ref & { readonly kind: 'flow' };
@@ -114,13 +114,13 @@ export class Builder {
   }
 
   /**
-   * Opens a list into a list flow and an element. `name` names the element;
+   * Opens a list into an iter flow and an element. `name` names the element;
    * `within` nests the new flow inside another flow or a case (see program.ts).
    */
   uncollect(source: Arg, opts: { name?: string; within?: Flow | Case } = {}): { flow: Flow; el: Value } {
     const id = this.id('uncollect');
     this.nodes.push({
-      id, kind: 'uncollect', flow: 'list', source: this.arg(source),
+      id, kind: 'uncollect', from: 'list', source: this.arg(source),
       ...(opts.within ? { within: plain(opts.within) } : {}),
       ...(opts.name ? { name: opts.name } : {}),
     });
@@ -132,28 +132,35 @@ export class Builder {
    * flow, and `el`, the same value known to be there. What is worked out
    * from `el` is only worked out when the value is there.
    */
-  option(source: Arg, opts: { name?: string; within?: Flow | Case } = {}): { flow: Flow; el: Value } {
+  uncollectNullable(source: Arg, opts: { name?: string; within?: Flow | Case } = {}): { flow: Flow; el: Value } {
     const id = this.id('uncollect');
     this.nodes.push({
-      id, kind: 'uncollect', flow: 'option', source: this.arg(source),
+      id, kind: 'uncollect', from: 'nullable', source: this.arg(source),
       ...(opts.within ? { within: plain(opts.within) } : {}),
       ...(opts.name ? { name: opts.name } : {}),
     });
     return { flow: { node: id, port: 'flow', kind: 'flow' }, el: this.value(id, 'el') };
   }
 
-  /**
-   * Closes a flow. A list flow gathers `value` into a list. An option flow
-   * gives `value` if the flow took its step, and `null` if it did not.
-   */
+  /** Closes an iter flow: `value`, once per step, gathered into a list. */
   collect(flow: Flow, value: Arg, opts: { name?: string } = {}): Value {
     const id = this.id('collect');
-    const how = flowKind(flow, (node) => this.nodes.find((n) => n.id === node));
-    this.nodes.push({ id, kind: 'collect', how, flow: plain(flow), value: this.arg(value), ...opts });
+    this.nodes.push({ id, kind: 'collect', how: 'list', flow: plain(flow), value: this.arg(value), ...opts });
     return this.value(id);
   }
 
-  /** Two nested flows become one. A list flow with an option flow inside it keeps only the steps where the value was there. */
+  /**
+   * Closes an option flow into a value that may be `null`: `value` if the
+   * flow took its step, `null` if it did not. One way to close an option
+   * flow among several; joining it into the flow around it is another.
+   */
+  collectNullable(flow: Flow, value: Arg, opts: { name?: string } = {}): Value {
+    const id = this.id('collect');
+    this.nodes.push({ id, kind: 'collect', how: 'nullable', flow: plain(flow), value: this.arg(value), ...opts });
+    return this.value(id);
+  }
+
+  /** Two nested flows become one. An iter flow with an option flow inside it keeps only the steps where the value was there. */
   join(outer: Flow, inner: Flow): Flow {
     const id = this.id('join');
     this.nodes.push({ id, kind: 'join', outer: plain(outer), inner: plain(inner) });

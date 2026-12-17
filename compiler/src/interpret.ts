@@ -62,7 +62,7 @@ export function interpret(
   /** The steps a flow takes, as the elements they are for: a list's entries, or the one value of an option if it is there. */
   const steps = (flow: FlowId, elements: Map<FlowId, any>): any[] => {
     const u = a.uncollect(flow), source = value(u.source, elements);
-    return u.flow === 'option' ? (isThere(source) ? [source] : []) : source;
+    return u.from === 'nullable' ? (isThere(source) ? [source] : []) : source;
   };
 
   const collect = (k: NodeOf<'collect'>, elements: Map<FlowId, any>): any => {
@@ -81,7 +81,7 @@ export function interpret(
     };
     walk(wire.outside, elements);
     // an option flow takes one step at most: the value of that step, or nothing
-    if (k.how === 'option') return out.length ? out[0] : null;
+    if (k.how === 'nullable') return out.length ? out[0] : null;
     return out;
   };
 

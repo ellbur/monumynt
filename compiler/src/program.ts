@@ -7,8 +7,17 @@
 // port may feed any number of inputs: that is one wire, fanned out.
 //
 // Every output port is a value port, a flow port or a case port (see
-// `outputPorts`). There are two kinds of flow so far, the list flow and the
+// `outputPorts`). There are two kinds of flow so far, the iter flow and the
 // option flow, and two kinds of case split.
+//
+// A flow is control, not data. It has no encoding of its own: an uncollect
+// and a collect together say how to build the code between them. So a kind
+// of flow does not come with a type of value. An uncollect says how it
+// gets a flow out of a value (a list, a value that may be null), a collect
+// says what it makes of the flow, and one kind of flow can have several of
+// each. (Decided 2026-12-17: "we don't need an option type to have an
+// option flow"; "there doesn't have to be one default collect for a given
+// flow".)
 
 export type NodeId = string;
 
@@ -35,15 +44,34 @@ export type NodeOp = Op | { kind: 'sum' };
 
 /**
  * The kinds of flow.
- *   list     one step per entry of a list
- *   option   one step if a value is there, none if it is missing
+ *   iter     any number of steps, one after another
+ *   option   one step or none: what something that can fail gives
  *
- * "Missing" is JavaScript's `null` or `undefined`. Any other value is there,
- * `0`, `''` and `false` included.
+ * The two are kept apart although an option flow steps like an iter flow
+ * of one step at most: they mean different things to a reader.
  */
-export type FlowKind = 'list' | 'option';
+export type FlowKind = 'iter' | 'option';
 
-/** Whether a value is there, as an option flow takes it. */
+/**
+ * How an uncollect gets a flow out of a value.
+ *   list       an iter flow, one step per entry of a list
+ *   nullable   an option flow: one step if the value is there, none if it
+ *              is missing. "Missing" is JavaScript's `null` or `undefined`;
+ *              any other value is there, `0`, `''` and `false` included.
+ */
+export type Opener = 'list' | 'nullable';
+
+/**
+ * What a collect makes of a flow.
+ *   list       of an iter flow: the value of every step, in a list
+ *   nullable   of an option flow: the value if the flow took its step, and
+ *              `null` if it did not. If the value is itself `null`, the
+ *              two cannot be told apart afterwards: that is what this
+ *              collect does, and one reason it is not the only one wanted.
+ */
+export type Closer = 'list' | 'nullable';
+
+/** Whether a value is there, as a nullable uncollect takes it. */
 export const isThere = (value: unknown) => value !== null && value !== undefined;
 
 export type Node =
@@ -55,28 +83,25 @@ export type Node =
   | { id: NodeId; kind: 'op'; op: NodeOp; args: Ref[]; name?: string }
   /**
    * Opens a value into a flow. Ports: `flow` (the flow wire) and `el` (the
-   * value wire that stands for each element). A list is opened into a list
-   * flow. A value that may be missing is opened into an option flow, and
-   * `el` is then that same value, known to be there.
+   * value wire that stands for each element). `from` says how: a list is
+   * opened into an iter flow; a value that may be null is opened into an
+   * option flow, and `el` is then that same value, known to be there.
    *
    * `within` names a flow (or a case) this one is nested inside. It is only
    * needed when the source does not already sit there: opening two unrelated
    * lists gives two unrelated flows, and `within` is how the program says
    * which one is the inner loop. `name` names the element.
    */
-  | { id: NodeId; kind: 'uncollect'; flow: FlowKind; source: Ref; within?: Ref; name?: string }
+  | { id: NodeId; kind: 'uncollect'; from: Opener; source: Ref; within?: Ref; name?: string }
   /**
-   * Closes a flow. What comes out is as the flow was (`how` says which, and
-   * has to agree with the flow wire):
-   *   list     `value`, once per step, gathered into a list
-   *   option   `value` if the flow took its step, and `null` if it did not
-   * Port: `out`.
+   * Closes a flow. `how` says what comes out (see `Closer`): a list, of an
+   * iter flow; the value or `null`, of an option flow. Port: `out`.
    */
-  | { id: NodeId; kind: 'collect'; how: FlowKind; flow: Ref; value: Ref; name?: string }
+  | { id: NodeId; kind: 'collect'; how: Closer; flow: Ref; value: Ref; name?: string }
   /**
    * Two nested flows become one. No values take part. Port: `out` (a flow).
-   * Two option flows make an option flow. With a list flow on either side
-   * the result is a list flow: a list flow with an option flow inside it
+   * Two option flows make an option flow. With an iter flow on either side
+   * the result is an iter flow: an iter flow with an option flow inside it
    * keeps only the steps where the value was there, which is filtering.
    */
   | { id: NodeId; kind: 'join'; outer: Ref; inner: Ref }
@@ -169,14 +194,14 @@ export function inputRefs(node: Node): Array<{ name: string; ref: Ref; kind: Por
 }
 
 /**
- * The kind of flow on a flow wire: an uncollect's own kind, and for a join
- * a list flow unless both sides are option flows.
+ * The kind of flow on a flow wire: what the uncollect opened, and for a
+ * join an iter flow unless both sides are option flows.
  */
 export function flowKind(ref: Ref, node: (id: NodeId) => Node | undefined): FlowKind {
   const n = node(ref.node);
-  if (n?.kind === 'uncollect') return n.flow;
-  if (n?.kind === 'join') return flowKind(n.outer, node) === 'option' && flowKind(n.inner, node) === 'option' ? 'option' : 'list';
-  return 'list';
+  if (n?.kind === 'uncollect') return n.from === 'nullable' ? 'option' : 'iter';
+  if (n?.kind === 'join') return flowKind(n.outer, node) === 'option' && flowKind(n.inner, node) === 'option' ? 'option' : 'iter';
+  return 'iter';
 }
 
 /** a, b, c, ... */
