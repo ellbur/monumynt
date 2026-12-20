@@ -1,6 +1,6 @@
 # Open Design Areas
 
-[core-model.md](core-model.md) and [flows.md](flows.md) cover the parts of Monumynt that are settled in outline. This document collects the **four core ideas that still need real design work**, each anchored by the concrete problems it has to solve — followed by a short list of ideas intentionally parked for later.
+[core-model.md](core-model.md) and [flows.md](flows.md) cover the parts of Monumynt that are settled in outline, and [early-termination.md](early-termination.md) develops early termination and error priority in detail. This document collects the **four core ideas that still need real design work**, each anchored by the concrete problems it has to solve — followed by a short list of ideas intentionally parked for later.
 
 ---
 
@@ -15,7 +15,7 @@ Threads are meant to handle two jobs that functional languages normally solve wi
 - **Loop-carried state.** In a list iteration computing a running sum, a thread connects the wire holding the current running sum back to the wire representing the running sum from the *previous* iteration. That lets you start with a plain list iteration and *add* state to it — without rewriting into a `fold` or packing multiple accumulators into a tuple.
 - **Recursion.** In a recursive algorithm (like mergesort), a thread expresses referring to the same piece of a diagram in another context where an input has changed (for example, feeding a smaller half-list back into the same diagram and receiving its sorted result).
 
-Whatever a thread ends up looking like, a running sum has to mean the loop a person would write: one variable, updated on every step, with no tuple and no `fold`. The compiler already writes that loop for the one case it has a stand-in for (a `sum` box on a collected list, used until threads can draw it). The total of the orders' prices:
+Whatever a thread ends up looking like, a running sum must compile to the loop a person would write: one variable, updated on every step, with no tuple and no `fold`. For example, totaling order prices compiles to a plain accumulator loop (currently produced via a temporary `sum` collect until threads can express it directly):
 
 <!-- compiled: orderTotal -->
 ```js
@@ -55,7 +55,7 @@ Sometimes, however, **control flow itself is the real logic of the program**. In
 
 ### What still needs work
 
-- **Exact shapes for early termination and cuts.** [Stopping early](early-termination.md) works through the stop, the prefix and the fresh completion case. Still open: the collect symbols, how to show nested elections, and how to cut off a remainder for another traversal.
+- **Exact shapes for early termination and cuts.** [early-termination.md](early-termination.md) works through the stop crossing, prefix collection, error priority, and the fresh completion case. Still open: the exact collect symbols, how to display nested elections compactly, and how to cut off a remainder for a subsequent traversal.
 - **Explicit control-flow composition.** What visual operations let you specify how control wires interact in something like a backtracking search without turning the diagram into a tangle or losing the left/right wire discipline?
 
 ---

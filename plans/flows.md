@@ -12,19 +12,20 @@ The four basic ("natural") flow operations are:
 
 ### Uncollect and collect (families)
 
-- **Uncollect** creates a new flow from a value. Different kinds of uncollect create different kinds of flows — a list uncollect opens a list into a list flow and an element wire; an option uncollect opens an optional value into an option flow and an inner value wire; an async uncollect opens a promise into an async flow; and so on.
-- **Collect** closes a flow once all the steps inside it have been wired up. There can be multiple kinds of collect for the same flow: for example, collecting a list flow back into a list, versus collecting only the final value reached (such as a sum). Some flows, like I/O, have no collect operation at all.
+- **Uncollect** creates a new flow from a value. Different kinds of uncollect open different kinds of flows — a list uncollect opens a list into an iteration flow (a list flow) and an element wire; a nullable uncollect opens a nullable value into an option flow and an inner value wire; an async uncollect opens a promise into an async flow; and so on.
+- **Collect** closes a flow once all the steps inside it have been wired up. There can be multiple kinds of collect for the same flow: for example, collecting an iteration flow back into a list, versus collecting only the final value reached (such as a sum). Some flows, like I/O, have no collect operation at all.
 
-**A flow is control, not data** (thinking of 2026-12-17; the rest of this document still says "list flow" and has not been reworked). Take a lookup that can fail. Draw it as a function with two output ports: an option flow, and the value. The caller wires the value on and closes the flow however suits. No "optional value" was ever made, so nothing had to be decided about how one is encoded.
+### Flows are control, not data
 
-- A kind of flow does not come with a type of value. We were importing the Haskell idea that the type *is* the control behaviour (the list type is the list monad). This language has no types so far, and its control works without them.
-- A flow has no encoding of its own. An uncollect and a collect together are a rule for how to build the program between them.
-- So there is no one collect that belongs to a flow. An option flow can be closed into a nullable value, joined into the flow around it, closed with a default value (the same as turning it into cases and merging), or, if the language gets an option value one day, closed into one.
-- A JavaScript value that may be `null` gets into an option flow by a case split on it and then turning the case into an option flow, or by a shortcut straight from the nullable value. (The compiler has the shortcut: a nullable uncollect.)
-- Function ports that give a flow are wanted: they say what the function means. A function with an option flow output port reads as "this can fail".
-- The option flow stays a kind of its own. It steps like an iter flow of at most one step, but nobody reads an iter flow as "this can fail".
-- Perhaps there is no list flow either, only an **iter flow**, with the list uncollect as one way of making it and the list collect as one way of closing it (a collect that keeps only the last result would be another). Then the list flow and the stream flow may not be different flows, only different uncollects and collects of the iter flow.
-- None of this rules out a standard option encoding, or static analysis, later. They are just not needed to build flows.
+A flow represents control structure, not a data type or value encoding. Unlike Haskell — where a data type such as `Maybe` or `List` *is* the monad — Monumynt separates control flow from how values are represented.
+
+Consider a lookup that can fail. Rather than returning an "optional value" that has to be encoded and unwrapped, the lookup exposes two output ports: an **option flow** on the left and the **value** on the right. That port pair reads directly as "this can fail," and no wrapper value is ever constructed. The caller wires the value onward and closes the option flow in whatever way fits — turning it into a nullable value, supplying a default (equivalent to converting it to cases and merging), or joining it into an enclosing flow.
+
+Because an uncollect and a collect together simply describe how to build the program between them, no flow kind is tied to a single data representation:
+
+- **No one-to-one pairing with types.** A nullable JavaScript value can enter an option flow either through a case split or via a shortcut nullable uncollect, and an option flow can be closed in multiple ways. Nothing rules out adding standard encodings or static analysis later, but flows do not depend on them.
+- **Meaningful flow kinds.** An option flow remains a distinct kind from an iteration flow. Even though an option flow takes at most one step, it communicates failure rather than iteration.
+- **Shared iteration flows.** Lists and streams can share the same underlying iteration flow, differing only in which uncollect opens them and which collect closes them. Throughout the examples below, "list flow" refers to an iteration flow opened from a list.
 
 ### Join (pure flow operation)
 
@@ -192,8 +193,8 @@ function priceList(items) {
 
 Two things follow from flow wires being ordinary wires that can be used more than once.
 
-- **The commute does not use the list flow up.** The same flow wire can also be collected as it was, beside the commute, and that collect sees every element. Compiled, the two are separate loops: one that runs to the end, and one that may stop.
-- **Work inside the commuted flow waits for the answer** (decided 2026-12-17). Suppose each price is looked up with a slow call, and the lookups are collected through the commute. Should the lookups run as the loop goes, and be thrown away if a later item turns out to have no price? The diagram cannot say: the commute is drawn to the side of the value operations, so neither comes first or second. And an option flow is explicit, so the program may well expect a missing element. So the general rule decides (a node runs only if its value is needed): no lookup runs until every element is known to be there. Compiled, a first loop only tests, and a second loop does the work if the first found nothing missing. Work that costs nothing stays in the one loop, as above.
+- **The commute does not consume the list flow.** The same flow wire can also be collected on its own beside the commute, and that collect sees every element. Compiled, the two become separate loops: one that runs to the end, and one that stops early if an element is missing.
+- **Work inside the commuted flow waits for the answer.** Suppose each item's price requires an expensive lookup, and those lookups are collected through the commute. Because the commute sits off to the side of the value operations, the diagram gives no statement order between testing for missing items and running the lookups. By the general rule that a node runs only when its value is needed, no expensive lookup runs until every item is known to be present: the compiled code tests in a first pass and performs the expensive work in a second pass only if nothing was missing. Cheap operations stay in the single loop, as shown above.
 
 ### No dangling flow operations
 
@@ -203,7 +204,7 @@ Flow operations are pure, just like value operations in a functional language: a
 
 ## The election rule
 
-There is one important design rule for sequencing commutes. [Stopping early](early-termination.md) works through the drawings, how to grow an election while editing, and how to tell the two results apart at a sub-diagram's boundary. The compiler currently refuses the second shortening rather than implementing the choice.
+There is one important design rule for sequencing commutes.
 
 Suppose you are iterating over a list, and each element can fail in two independent ways — say, Error A (from one check) and Error B (from another). What happens if you commute Error A out of the list flow, and then commute Error B out of the list flow?
 
@@ -214,6 +215,8 @@ Because stacking two shortening commutes like that almost never means what a pro
 > Once a flow has been shortened by a sequencing commute, you cannot shorten it with another sequencing commute without being explicit about how the two stop conditions combine.
 
 One way to combine them would be to merge both errors into a single error flow inside the loop, commute it out once, and split them again outside — but forcing you to merge and split creates a bottleneck. The non-bottleneck solution is a **barrier commute** that commutes both error flows out of the list *in parallel* in one step, preserving each error wire's separate identity while stopping at whichever triggers first in iteration order. Better still, if a user writes a time-travel program that simply handles both errors at the end without drawing explicit commutes, the editor can infer the barrier commute automatically so the user does not even have to think about the election rule.
+
+See [early-termination.md](early-termination.md) for how barrier commutes and sequential commutes are drawn, how elections grow while editing, and how error priority is displayed at a diagram's boundary.
 
 ---
 
@@ -372,7 +375,7 @@ function shout(words) {
 }
 ```
 
-Lazy, pull-based streams are a particularly natural fit here — among other conveniences, cancellation comes for free when nothing demands a stream anymore. *(Push-based flows may still be supported later once worked out cleanly.)*
+Lazy, pull-based streams are a particularly natural fit here — among other conveniences, cancellation comes for free when nothing demands a stream anymore. Push-based flows may also be supported later once their design is worked out cleanly.
 
 However, **multi-collect on lazy streams introduces a real garbage-collection constraint** that matters for both the compiler and the language design:
 
@@ -389,4 +392,5 @@ This implementation trick connects directly back to the language model above: wh
 ## Where to go next
 
 - [core-model.md](core-model.md) — wires (value, flow, case), barriers, avoiding first-class functions, and guiding principles.
+- [early-termination.md](early-termination.md) — stopping early, collecting prefixes, making error priority visible, and checking open-wire relationships at diagram boundaries.
 - [open-design.md](open-design.md) — the areas that still need real design work: threads (state and recursion), non-natural operations on flows (early termination, backtracking search), reusable sub-diagrams, and facets.

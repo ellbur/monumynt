@@ -1,12 +1,16 @@
-# Stopping early
+# Stopping Early
 
-Read a list of files and process their lines. File 1 contains a malformed line. File 3 can't be read. **Which error do you get?** Both “the first problem I come to” and “tell me about unreadable files first” are useful programs. Both give you a file error, a line error, or a flat list of results. A reader should be able to tell them apart even with the whole program hidden inside a box.
+Suppose a program reads a list of files and processes their lines. File 1 contains a malformed line, while file 3 cannot be read at all. Which error should the program report?
 
-**Status (2026-12-20):** design direction for the diagrams, not implemented notation. The examples use the existing drawing vocabulary; the proposed marks on wires and between ports are described below. [Flows](flows.md#the-election-rule) gives the election rule. The question here is how to make it easy to draw the intended program and hard to misread the other one.
+Both answers — "report the first problem encountered in order" and "check whether all files are readable before reporting line errors" — are useful programs. Both produce the same three possible outcomes: a file error, a line error, or a flat list of results. Yet they behave differently, and a reader should be able to tell them apart both inside the diagram and from the outside when the program is wrapped in a reusable sub-diagram.
 
-## What crosses out of a loop?
+[flows.md](flows.md#the-election-rule) introduces the election rule that governs multiple stopping conditions on the same flow. This document develops how early termination, prefix collection, error priority, and open-wire relationships at a diagram's boundary should look and behave. (The figures below use the current diagram notation, with labels standing in for the proposed wire and port markings described in the text.)
 
-Start smaller. Read tokens until a line break. Give its spelling, or `"EOF"` if we run out of tokens.
+---
+
+## What crosses out of a loop
+
+To see how early termination works visually, start with a simpler example: read tokens until a line break, and return that break token's spelling — or `"EOF"` if the input runs out of tokens first.
 
 ```diagram first-break
 u uncollect
@@ -29,13 +33,15 @@ m.out -> "result"
 
 ![diagram first-break](diagrams/first-break.svg)
 
-Follow the value wire through the crossing. It was a break token above and it's **that same token** below. The case wire to its right now says “the iteration stopped on a break”. Only a case that can stop the iteration meets the flow from above.
+Follow the break token's value wire through the stop barrier. Above the crossing it represents a break token inside the iteration; below the crossing it is that same token outside the iteration. The case wire to its right now means "the iteration stopped on a break." Only cases that can stop the iteration meet the flow wire from above.
 
-“Ran to completion” is a fresh case at the ultimate iteration collect, even if there's nothing left to gather there. An empty input completes without ever taking the `other` case. And if we split into A, B and C and stop on A, neither B nor C is *the* complement. Don't run a complement case wire into the close. It would look like another stop.
+The "ran to completion" case is a fresh case produced at the close of the iteration, even when nothing is gathered there. An empty input completes without ever taking the `other` branch, and in a three-way split (`A`, `B`, `C`) that stops on `A`, neither `B` nor `C` alone is the complement of `A`. For that reason, complement case wires do not connect into the close — connecting them would make them look like additional stop conditions.
 
-### Add a second stop, then keep the prefix
+### Adding a second stop and keeping the prefix
 
-Stop on a break **or** an invalid token. Extend the same crossing across both value/case pairs. Each value comes out on its own wire; each case can be handled separately. The two stop cases and completion are now three alternatives. To also keep the preceding characters, add a **list before** port on the right.
+To stop on either a break or an invalid token, extend the same crossing across both `(value, case)` pairs. Each stopping value continues out on its own wire, and each case can be handled separately. Together with completion, the crossing now produces three alternatives.
+
+If the program also needs the characters that appeared before the stop, add a **list before** port on the right:
 
 ```diagram first-break-or-invalid
 u uncollect
@@ -61,38 +67,42 @@ k.list -> "characters"
 
 ![diagram first-break-or-invalid](diagrams/first-break-or-invalid.svg)
 
-The crossing and **list before** are parts of the same early termination site. The prefix is available whichever outcome wins. For `a b ↵ c` it's `[a,b]`; for `a b` it's also `[a,b]`. A stop on the first token gives `[]`.
+The crossing and **list before** belong to the same early-termination boundary. The prefix list is produced unconditionally, whichever outcome wins: for `a b ↵ c` it is `[a, b]`; for `a b` it is also `[a, b]`; stopping on the very first token yields `[]`.
 
-**An ordinary collect on the continuing iteration does not give the prefix.** It gives the entire list in the ran-to-completion case. To get the prefix on early exit, gather it alongside the stop. Likewise, after sequencing an option out of an iteration, the iteration inside the option is available only on success. It can still be joined or filtered there.
+Notice the contrast with an ordinary collect on the continuing iteration wire. An ordinary collect only produces the full list in the ran-to-completion case, never a partial prefix on early exit. (The same holds after sequencing an option out of an iteration: the iteration inside the option exists only on success, where it can still be joined or filtered.) To obtain the prefix even when the loop stops early, it must be gathered alongside the stop.
 
-### Which value, which steps, which collect?
+### Which value, which steps, which collect
 
-Fork a wire carrying the position of **every** token. With a break at position 4, one branch can give `4` in the break case, another `[1,2,3]` unconditionally. The source alone can't say which one we want.
+The source wire alone does not determine what a crossing should extract. Suppose a wire carries the position of every token, and we fork it into two ports of the crossing. With a line break at position 4, one port might extract `4` in the break case while another collects `[1, 2, 3]` unconditionally:
 
 | Crossing port | With a break at 4 | With three tokens and no break |
 |---|---|---|
 | At the break | `4` | No break case |
-| List before | `[1,2,3]` | `[1,2,3]` |
-| List through | `[1,2,3,4]` | `[1,2,3]` |
+| List before | `[1, 2, 3]` | `[1, 2, 3]` |
+| List through | `[1, 2, 3, 4]` | `[1, 2, 3]` |
 | Last before | `3` | `3` |
 
-Keep the usual left/right discipline on **both** sides of the crossing:
+The left-to-right wire discipline stays consistent on both sides of the crossing:
 
-- Put the values to take out in a particular case just **left** of its case wire. A plain crossing is a good candidate for “at”.
-- Put unconditional collections **right** of the terminating cases. A value available on every preceding step can be gathered here. Every such step was a character in the example, so the character wire qualifies even though originally it belonged to a case. It wouldn't qualify for “through”: the terminating token isn't a character.
-- Mark each port separately, as for an ordinary collect. A little fan-in and “list before” is one possibility. Which steps (*before, through, at*) and what to make of them (*list, last, sum*) are different questions. The symbols and how to express a missing last value on an empty prefix are open.
+- **Case-specific values** sit immediately to the left of their stopping case wire (a plain crossing naturally extracts the value *at* the stopping step).
+- **Unconditional collections** sit to the right of the terminating cases. Any value available on every preceding step can be gathered there. In the token example above, every non-stopping step is a character, so the character wire qualifies for "before" even though it originated from a case branch — whereas it would not qualify for "through," because the stopping token itself is not a character.
+- **Per-port markings** separate *which steps* are included (`before`, `through`, `at`) from *how they are combined* (`list`, `last`, `sum`). The exact port symbols — and how to represent a missing "last" value on an empty prefix — remain open design details.
 
-Stopping on A rules out A on the prefix; it doesn't rule out C. With A, B and C, a B-only value still needs a way to account for C steps. And nothing here supplies the suffix after a stop.
+A few related boundaries are worth keeping distinct:
 
-Several collects can sit side by side. Equally, draw separate sites in parallel using the same input flow and case wires. Reusing a wire doesn't require its consumers to make the same traversal. **Parallel reuse is different from feeding one shortened iteration into another shortening.**
+- Stopping on `A` rules out `A` on the prefix, but in a three-way split (`A`, `B`, `C`) it does not rule out `C`; gathering a `B`-only value across the prefix still requires deciding how to handle `C` steps.
+- Nothing in this crossing supplies the *suffix* of elements after the stop.
+- Multiple collects can sit side by side on the same crossing, and separate early-termination crossings can also be wired in parallel from the same input flow and case wires. Reusing an input wire does not force its consumers to share a single traversal — parallel reuse is distinct from feeding one shortened iteration into a second shortening.
+
+---
 
 ## Two ways to read the files
 
-The following figures show just the flow wiring. Reading a file gives a read-error flow and lines. Uncollecting those lines gives the inner iteration. Processing a line gives a line-error flow and a result. The same four flow wires enter both pictures, and the same result wire goes into the final list collect.
+Returning to the file-processing problem, the two diagrams below show only the flow wiring. Reading a file produces a read-error flow and a list of lines; uncollecting those lines produces the inner iteration; processing each line produces a line-error flow and a result value. The exact same four flow wires enter both diagrams, and the same result wire enters the final list collect.
 
 ### First problem in file order
 
-Commute the line error out of the lines of **one file**. The two errors can now participate in **one barrier** across the files. Join the surviving iterations. The malformed line in file 1 wins.
+To report whichever problem occurs first as files and lines are read in order, commute the line error out of the lines of a single file. Both the read error and the per-file line error now sit at the file level, so they can enter a single **barrier commute** across the files before the surviving iterations are joined:
 
 ```diagram errors-together
 c commute "within file"
@@ -118,11 +128,11 @@ order wire both.bad' < k
 
 ![diagram errors-together](diagrams/errors-together.svg)
 
-The read error can go straight to the barrier while the line error gets there by way of another commute. The diagram only orders nodes where it has to. No need to pack errors together and split them apart again.
+Here the read error goes straight into the barrier while the line error arrives by way of the inner commute. The diagram imposes ordering only where necessary, without packing the two errors into a union and unpacking them again. With a malformed line in file 1 and an unreadable file 3, the malformed line in file 1 wins.
 
 ### Check readability across all files first
 
-Commute the read error out of the files **on its own**. Join the iterations. Commute the line error out of that joined iteration. The unreadable file 3 wins, even over a bad line in file 1.
+To check whether every file can be read before reporting any line errors, commute the read error out of the files on its own, join the iterations, and then commute the line error out of the joined iteration:
 
 ```diagram errors-in-series
 r commute "all files readable"
@@ -148,62 +158,84 @@ order wire b.inner' < k
 
 ![diagram errors-in-series](diagrams/errors-in-series.svg)
 
-The second commute is **subordinate** to the first. Its iteration is only available if *all* files were readable. On an endless supply of readable files, this policy can't report even a malformed first line. That's a difference in answers, not just in how long the work takes.
+Here the second commute is **subordinate** to the first: its iteration exists only if every file was readable. Unreadable file 3 now wins over the malformed line in file 1. On an infinite stream of readable files, this policy can never report even a malformed first line — a difference in semantics, not merely in performance.
 
-In a joint election, compare **steps first**, then **left-to-right port order within a step** if independent checks can both fail. Cases of one split are mutually exclusive; their order can't break a tie. Don't confuse a tie-break with giving one kind of error priority over *all* steps. An editor mustn't reorder meaningful ports just to tidy the drawing.
+In a joint barrier election (as in the first diagram), iteration steps are compared first. If two independent checks can both fail on the same step, left-to-right port order on the barrier breaks the tie. (Cases of a single split are mutually exclusive and can never tie.) Because port order carries this tie-breaking meaning, an editor must not silently reorder ports just to tidy a drawing — and a within-step tie-break should not be confused with giving one error global priority across all steps.
 
-## Make the difference visible in three places
+---
+
+## Making the difference visible
+
+To make it easy to draw the intended policy and hard to misread the other, the difference between a joint election and a prioritized series should be visible in three places.
 
 ### 1. Along the iteration wire
 
-Make priority visually distinct. In the second figure, a little of the first commute should follow the **iteration** wire through the join and end in an **arrow pointing at the subordinate commute**. This is a derived mark, not another flow input. Only follow the path that leads to a subordinate shortening. No arrow for a lone commute, unrelated parallel uses, or participants in one joint barrier. The figures use labels in place of that proposed mark.
+When one commute is subordinate to an earlier one, a derived visual mark should trace along the iteration wire from the first commute — passing through any intervening `join` — and end in an arrow pointing at the subordinate commute. (In the figures above, text labels stand in for this mark.)
 
-The test is the relationship, not merely counting crossings. In the first figure the line error crosses two levels to reach the joint election. That doesn't give it global priority. In the second, inserting a join between the two shortenings doesn't erase priority.
+This arrow is a derived indicator, not an extra flow input, and it appears only on paths leading to a subordinate shortening. A lone commute, unrelated parallel uses of the same flow, and participants in a single joint barrier carry no arrow. Crucially, the mark reflects the subordination relationship rather than merely counting crossings: in the joint-election diagram, the line error crosses two levels to reach the barrier without gaining global priority, whereas in the serial diagram, inserting a `join` between the two commutes does not erase priority.
 
-### 2. While drawing
+### 2. While editing
 
-Keep three actions distinct:
+The editor should keep three authoring actions distinct:
 
-1. **Ask for a swap.** “I want this error outside the iteration; I'll handle it later.” This is a [time-travel program](flows.md#time-travel-vs-no-time-travel-programs). Specify the desired relative nesting without choosing how to achieve it. Show the inferred wiring faintly. Prefer one joint commute at the shared level where possible, as when only the desired end result was drawn.
-2. **Extend an earlier commute.** Reach back and add a participant. In the files example, lift the line error out of the inner iteration, enlarge the file barrier, and leave the join on the inside. The programmer can do this even if they drew the join before discovering the second error.
-3. **Draw a separate sequencing commute.** This deliberately establishes another condition. Require the precedence to be explicit under the election rule and show the arrow. Don't silently reinterpret an already explicit series as a joint election.
+1. **Requesting a swap (time-travel).** A programmer can wire an error out of an iteration to handle it later without specifying how the nesting is achieved (see [time-travel programs](flows.md#time-travel-vs-no-time-travel-programs)). The editor displays the inferred wiring faintly and prefers a single joint commute at the shared level whenever possible.
+2. **Extending an earlier commute.** A programmer can reach back and add a new participant to an existing commute — for instance, lifting the line error out of the inner iteration, widening the file barrier, and leaving the `join` inside, even if the `join` was drawn before the second error was discovered.
+3. **Drawing a separate sequencing commute.** Explicitly placing a second commute on an already-shortened iteration establishes a subordinate condition. Under the election rule, that precedence must be explicit (with the subordination arrow shown), and the editor must not silently reinterpret an explicit series as a joint election.
 
-A request to swap is weaker than a sequencing commute. Sequencing lists of alternatives makes combinations; sequencing again can make vastly more combinations. Two explicit crossings aren't generally a no-op. We don't need a new error-propagation primitive to express either file program. The effects-style intuition — work on the values and handle errors at the end — is useful for **authoring**; join and sequencing commute already express the choices in the resolved program.
+An abstract swap request is weaker than an explicit sequencing commute. Commuting two flows is not in general its own inverse — for example, sequencing a list of lists produces combinations, and sequencing again produces even more — so two explicit commutes do not cancel out. Neither file-processing policy requires a new error-propagation primitive: thinking in terms of "work on values and handle errors at the end" is helpful during authoring, while `join` and sequencing `commute` already express both resolved programs.
 
-**Fork test.** Say another branch already collects line counts for an inventory. It must still report the unreadable file even if processing reports the malformed line. Keep the original commute for inventory; grow a separate barrier for processing, sharing the input wires. Conversely, if processing each line actually **needs** the total line count across all files, that dependency may require establishing readability first. Inference must respect it.
+Inference must also respect other consumers of the same flow. Suppose another branch of the diagram already collects line counts for an inventory using the read-error commute alone. That inventory branch must still report the unreadable file even if the main processing branch reports the malformed line — so extending the processing branch keeps the original commute for the inventory and grows a separate barrier for processing, sharing the input wires. Conversely, if processing each line genuinely depends on the total line count across all files, that data dependency already requires establishing readability across all files first, and inference must respect it.
 
-An uncollect fixes the elements, order and correspondence between values on a step. It doesn't fix a single traversal for every use. Likewise, later wiring can settle a question an abstract swap left open. A good test for natural inference is whether adding an independent use changes an existing answer, or making an inferred operation explicit accidentally expresses a stronger program.
+An uncollect fixes the elements, their order, and the correspondence between values on each step, without forcing every downstream consumer to share one traversal. A good litmus test for natural inference is that adding an independent consumer never alters an existing answer, and making an inferred operation explicit never accidentally expresses a stronger program.
 
-### 3. Where the wires come together
+### 3. At the diagram boundary
 
-The two programs have isomorphic ordinary result types. Use the **spaces between the ports** to show what that type forgets. Read the same three wire ends in the two figures as:
+Although the two file-processing programs have isomorphic ordinary result types, the **spaces between outgoing ports** can display the priority relationship that a plain type discards:
 
 | Read-error wire | Between | Line-error wire | Between | Result wire |
 |---|:---:|---|:---:|---|
 | file error | **or** | line error | **otherwise** | list |
 | file error | **otherwise** | line error | **otherwise** | list |
 
-The first reads “any of these errors, otherwise the list”. The second reads “any file error, otherwise any line error, otherwise the list”. The names here stand for the actual wires. Try a grouping bracket for **any … or** and a directional separator for **otherwise**, with words where helpful. No need to invent a value that contains the alternatives.
+The first row reads "any of these errors, otherwise the list." The second reads "any file error, otherwise any line error, otherwise the list." Visually, a grouping bracket can express **or** and a directional separator can express **otherwise** (with labels where helpful), without packing the alternatives into a single tagged-union value.
 
-**Check what the programmer asks for against where the wires came from.** Infer and display the relationship when it's left open. If a merge explicitly asks for competing errors but the wires came through successive conditions, it doesn't fit. Say which error has priority and point to the commutes. Changing a separator alone mustn't change the election. Offer to grow the earlier barrier if the wiring admits it.
+The editor can check requested relationships at a merge or boundary against where the wires actually came from:
 
-Show the same relationships at the bottom of an unfinished diagram and on a reusable sub-diagram's interface. A caller shouldn't have to open the box to find out which problem wins. For the joint election:
+- When the relationship is left open, the editor infers and displays it.
+- When a merge explicitly asks for competing errors (**or**) but the wires actually passed through successive commutes (**otherwise**), the editor flags the mismatch, identifies which error has priority, and points to the commutes responsible.
+- Changing a boundary separator alone does not silently alter the election; instead, the editor can offer to enlarge the earlier barrier if the wiring permits it.
 
-| What's still open | What the bottom edge says |
+The same notation applies to the bottom edge of an unfinished diagram and to the interface of a reusable sub-diagram, so a caller never has to open a sub-diagram to discover which error wins. For the joint election:
+
+| What is still open | What the boundary says |
 |---|---|
 | Both errors and the joined iteration | Any file or line error, otherwise the iteration with its per-line value |
-| The list has been collected | Any file or line error, otherwise the list **value** |
-| All alternatives have been handled into one value | Just that value |
+| The list has been collected | Any file or line error, otherwise the list value |
+| All alternatives have been merged into one value | Just that value |
 
-The middle row has no iteration wire. The error wires still have a relationship to one another and to the value. In general a **set of wires can have checkable structure** without becoming a wire carrying a tuple or tagged union. This goes alongside the familiar pairings of a flow with its element and a case with its values.
+Notice that in the middle row, no iteration wire remains, yet the error wires still stand in a well-defined relationship to one another and to the result value. More broadly, a set of open wires can carry checkable structural relationships without ever being bundled into a tuple or tagged union — sitting naturally alongside the pairings of a flow with its elements and a case with its values.
 
-## What the notation still has to distinguish
+---
 
-Add syntax errors and invalid values. A file can be checked line by line, checked for syntax throughout **that file** before validating its values, or checked for syntax across **all files** before validating any values. Assume readable files and put an invalid value on the first line.
+## Open questions for the notation
 
-| Where's the syntax error? | First in reading order | Syntax first per file | Syntax first globally |
+Error priority can also be nested across scopes. Suppose each line can fail with either a syntax error or an invalid value, and all files are readable. A program might check lines in reading order, check syntax throughout *each file* before validating that file's values, or check syntax across *all files* before validating any values. Given an invalid value on the first line of file 1:
+
+| Location of the syntax error | First in reading order | Syntax first per file | Syntax first globally |
 |---|---|---|---|
 | Next line of the same file | Value | Syntax | Syntax |
 | First line of the next file | Value | Value | Syntax |
 
-Numbering the outgoing errors by priority loses the extent of the election. A reusable per-file checker can have an internal “otherwise” and still participate in a first-in-file-order election outside. How much nesting to show at the outer boundary, and how to show it compactly, are open. So is whether ordinary mutually exclusive cases and alternatives that competed need distinct grouping symbols. Keep the distinction available even if they sometimes draw alike.
+A flat priority numbering on outgoing error wires cannot capture the scope of each election. A reusable per-file checker can have an internal **otherwise** (syntax before value within one file) and still participate in a first-in-file-order election across multiple files.
+
+Two notation questions remain open:
+
+- How much election nesting should be shown at an outer boundary, and how can it be drawn compactly?
+- Should ordinary mutually exclusive cases (from a single split) and competing alternatives (from a joint election) use distinct grouping symbols, so the distinction stays available even when they look similar?
+
+---
+
+## Where to go next
+
+- [flows.md](flows.md) — natural flow operations, the election rule, I/O as a flow, and time-travel authoring.
+- [open-design.md](open-design.md) — threads (state and recursion), non-natural flow operations, reusable sub-diagrams, and facets.

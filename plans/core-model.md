@@ -117,7 +117,7 @@ function shapeArea(shape) {
 Why put cases on the right instead of treating them as another flow wire on the left? Two reasons:
 
 1. **Polarity.** With an error flow on the left (`error flow | value`), the flow wire represents the *absence* of the value (error happened, so the value is undefined). With a case branch `A`, the case represents when `A`'s value *is* defined. If you forced case `A` to behave like a left-side flow wire, that wire would actually have to mean "not `A`" (i.e., "`B` or `C`") — the complement of `A`.
-2. **Geometry.** Suppose you are iterating over a list, you split each element into cases `A`, `B`, and `C`, and you want to terminate the list early when case `A` occurs. A terminating node needs to connect the list flow wire and the `A` case wire. Look at what happens to the `A` value wire depending on which side the case wire sits on:
+2. **Geometry.** Suppose you are iterating over a list, you split each element into cases (say, `A` and `B`), and you want to stop the list early when case `A` occurs. A terminating node needs to connect the list flow wire and the `A` case wire. Look at what happens to the `A` value wire depending on which side the case wire sits on:
 
 **Case on the left (broken):** the `A` value dangles off.
 
@@ -162,7 +162,7 @@ k.list -> "preceding Bs"
 
 With the case wire on the right, the `A` value is **sandwiched** between the list flow and the `A` case wire. When those two control wires meet, the `A` value is naturally caught between them and moved out of the list — instead of dangling off to the side as if the list had never stopped.
 
-Here the split is just A or B. The closing part of the stop gathers the Bs **before** the first A, whether or not A occurs. The B case wire needn't go anywhere. “Ran to completion” starts at the close: it can happen even on an empty list. See [Stopping early](early-termination.md) for why an ordinary list collect would mean something different.
+In this diagram, the closing barrier gathers all `B` elements that appeared before the first `A`, regardless of whether `A` ever occurs. The `B` case wire does not need to connect to the close, and the "ran to completion" case originates at the close itself (since an empty list can complete without ever taking the `B` branch). See [early-termination.md](early-termination.md) for the full design of early termination and why an ordinary list collect means something different here.
 
 ### Multiple values per flow or case
 
@@ -287,13 +287,13 @@ In a conventional language, a function like `sort` takes a comparator function a
 
 Specifically, `sort` uncollects a flow that hands you pairs of elements to compare. You wire your comparison directly in the open diagram, and then collect the comparison result back into `sort` to get the sorted list. No function object is ever constructed or passed.
 
-### 3. Threads (dotted lines) — *still in design*
+### 3. Threads (dotted lines)
 
 Some tasks — like accumulating a running sum over a list, or writing a recursive algorithm — need to connect a wire in one iteration or call to the *same* wire in another.
 
-The idea under development for this is a **thread**: a dotted line connecting two wires to say they represent the same wire across stages, iterations, or recursive calls (for example, linking a running sum back to its value from the previous iteration). This avoids `fold` and its tuple bottleneck altogether, though the exact rules for threads still need significant design work.
+The idea under development for this is a **thread**: a dotted line connecting two wires to say they represent the same wire across stages, iterations, or recursive calls (for example, linking a running sum back to its value from the previous iteration). This avoids `fold` and its tuple bottleneck altogether, though the exact rules for threads are still being designed.
 
-*(Note: ordinary code reuse — naming a piece of a diagram and calling it in multiple places — is a separate mechanism, envisioned as cutting out a reusable sub-diagram rather than creating a first-class function value. See `open-design.md`.)*
+Ordinary code reuse — naming a piece of a diagram and calling it in multiple places — is a separate mechanism, envisioned as cutting out a reusable sub-diagram rather than creating a first-class function value (see [open-design.md](open-design.md)).
 
 ---
 
@@ -310,5 +310,6 @@ A few overarching principles tie the model together:
 
 ## Where to go next
 
-- [flows.md](flows.md) — flow operations (`join`, filtering as cross-kind `join`, sequencing `commute`), I/O as a flow, time-travel vs. no-time-travel programs, flow relationships, and stream compilation / GC.
+- [flows.md](flows.md) — flow operations (`join`, filtering as cross-kind `join`, sequencing `commute`), the election rule, I/O as a flow, time-travel vs. no-time-travel programs, flow relationships, and stream compilation / GC.
+- [early-termination.md](early-termination.md) — stopping early, collecting prefixes, making error priority visible, and checking open-wire relationships at diagram boundaries.
 - [open-design.md](open-design.md) — the core areas still being designed: threads (state and recursion), non-natural flow operations (early termination, backtracking search), reusable sub-diagrams, and facets.
