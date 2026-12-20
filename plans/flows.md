@@ -203,7 +203,7 @@ Flow operations are pure, just like value operations in a functional language: a
 
 ## The election rule
 
-There is one important safety check on sequencing commutes.
+There is one important design rule for sequencing commutes. [Stopping early](early-termination.md) works through the drawings, how to grow an election while editing, and how to tell the two results apart at a sub-diagram's boundary. The compiler currently refuses the second shortening rather than implementing the choice.
 
 Suppose you are iterating over a list, and each element can fail in two independent ways — say, Error A (from one check) and Error B (from another). What happens if you commute Error A out of the list flow, and then commute Error B out of the list flow?
 

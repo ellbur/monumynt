@@ -149,19 +149,20 @@ barrier stop "stop at A" (f:flow v c:case) -> (v' c':case f':flow) { f -> f', v 
 u.flow -> stop.f
 split.av -> stop.v
 split.ac -> stop.c
-k collect { c:case -> c':case }
-stop.f' -> k.flow
-split.bv -> k.el
-split.bc -> k.c
+barrier k "list before A" (f:flow b) -> (end:case list) { b -> list }
+stop.f' -> k.f
+split.bv -> k.b
 stop.v' -> "A value"
 stop.c' -> "A case"
-k.out -> "B list value"
-k.c' -> "B case"
+k.end -> "ran to completion"
+k.list -> "preceding Bs"
 ```
 
 ![diagram case-on-right](diagrams/case-on-right.svg)
 
 With the case wire on the right, the `A` value is **sandwiched** between the list flow and the `A` case wire. When those two control wires meet, the `A` value is naturally caught between them and moved out of the list — instead of dangling off to the side as if the list had never stopped.
+
+Here the split is just A or B. The closing part of the stop gathers the Bs **before** the first A, whether or not A occurs. The B case wire needn't go anywhere. “Ran to completion” starts at the close: it can happen even on an empty list. See [Stopping early](early-termination.md) for why an ordinary list collect would mean something different.
 
 ### Multiple values per flow or case
 

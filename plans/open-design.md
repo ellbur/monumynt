@@ -55,7 +55,7 @@ Sometimes, however, **control flow itself is the real logic of the program**. In
 
 ### What still needs work
 
-- **Exact shapes for early termination and cuts.** What wires enter and exit a node that stops a flow early (or splits it into prefix and remainder), including how the "stopped early" case vs. "ran to the end" case are represented?
+- **Exact shapes for early termination and cuts.** [Stopping early](early-termination.md) works through the stop, the prefix and the fresh completion case. Still open: the collect symbols, how to show nested elections, and how to cut off a remainder for another traversal.
 - **Explicit control-flow composition.** What visual operations let you specify how control wires interact in something like a backtracking search without turning the diagram into a tangle or losing the left/right wire discipline?
 
 ---
