@@ -1326,3 +1326,144 @@ function wholeTable(rows) {
 ```
 
 Sample run: `wholeTable([[1, 2], [3], []])` gives `[[1, 2], [3], []]`.
+
+## A stop: the loop ends on a case, and the value of that step leaves with it
+
+Read tokens up to the first line break and give its spelling, or "EOF" if the tokens run out first. The stop takes the flow and the break case. Below it the break token is no longer a value of one step: it is the token the loop stopped on, and its case wire now means "the loop stopped on a break". The other way out is a new case, `done`: the loop ran to its end. No case from inside the loop is the opposite of stopping (an empty list is done without ever being an `other` token), so `done` is made where the flow closes. The merge is over those two cases. In the code the stop is a `for` with a `break`, and what left the loop is a small record that says which way it ended.
+
+![firstBreak](diagrams/firstBreak.svg)
+
+```
+firstBreak(tokens):
+  stopped (first) <- loop token in tokens:
+      yield stopped: choose(token, break: { kind: 'break', token: (token as break) }, other: null)
+  return choose(stopped, break: (stopped as break).token.spelling, done: 'EOF')
+```
+
+```js
+function firstBreak(tokens) {
+  let stopped = { kind: 'done' };
+  for (const token of tokens) {
+    if (token.kind === 'break') {
+      stopped = { kind: 'break', token };
+      break;
+    } else if (token.kind !== 'other') {
+      throw new Error(`unknown kind: ${token.kind}`);
+    }
+  }
+  return stopped.kind === 'break' ? stopped.token.spelling : 'EOF';
+}
+```
+
+Sample run: `firstBreak([{ kind: 'other', spelling: 'let' }, { kind: 'break', spelling: '↵' }, { kind: 'other', spelling: 'x' }, { kind: 'break', spelling: ';' }])` gives `'↵'`.
+
+## Two cases to stop on, and the list of what came before
+
+The same stop with a second case on it: a break or an invalid token ends the loop, whichever comes first. With `done` that makes three ways out, and the merge names each. Beside the stop sits a collect of the steps before it. That list is there whichever way the loop ended: for `a b ↵ c` it is `[a, b]`, and for `a b` it is `[a, b]` too. It may gather the text of a character token although that is a value of one case only: every step before the stop is a character, because any other token stops the loop. (A collect of the steps *through* the stop could not, since the step that stops is not a character.) In the code the push comes after the tests that leave the loop, so it needs no test of its own.
+
+![firstBreakOrInvalid](diagrams/firstBreakOrInvalid.svg)
+
+```
+firstBreakOrInvalid(tokens):
+  stopped (first), characters (before stopped) <- loop token in tokens:
+      yield stopped: choose(token, break: { kind: 'break', token: (token as break) }, invalid: { kind: 'invalid', token: (token as invalid) }, character: null)
+      yield characters: choose(token, break: null, invalid: null, character: (token as character).text)
+  token2 = (stopped as break).token
+  ended = choose(stopped, break: 'break', invalid: 'invalid: ' + (stopped as invalid).token.text, done: 'complete')
+  return { ended, characters }
+```
+
+```js
+function firstBreakOrInvalid(tokens) {
+  let stopped = { kind: 'done' };
+  const characters = [];
+  for (const token of tokens) {
+    if (token.kind === 'break') {
+      stopped = { kind: 'break', token };
+      break;
+    } else if (token.kind === 'invalid') {
+      stopped = { kind: 'invalid', token };
+      break;
+    } else if (token.kind !== 'character') {
+      throw new Error(`unknown kind: ${token.kind}`);
+    }
+    characters.push(token.text);
+  }
+  let ended;
+  if (stopped.kind === 'break') {
+    ended = 'break';
+  } else if (stopped.kind === 'invalid') {
+    ended = 'invalid: ' + stopped.token.text;
+  } else {
+    ended = 'complete';
+  }
+  return { ended, characters };
+}
+```
+
+Sample run: `firstBreakOrInvalid([{ kind: 'character', text: 'a' }, { kind: 'character', text: 'b' }, { kind: 'invalid', text: '#' }, { kind: 'character', text: 'c' }, { kind: 'break' }])` gives `{ ended: 'invalid: #', characters: ['a', 'b'] }`.
+
+## A stop inside a stop: the first problem in file order
+
+Each file is either unreadable or a list of lines, and each line is good or bad. The answer is the first problem met reading in order, or every file's values if there is none. The inner stop ends the lines of one file on a bad line. Its `bad` case is then a case of that file's step, like `unreadable` is, so the outer stop takes both: a file that cannot be read, or one with a bad line, ends the files. Whichever comes first in file order wins, with no union packed and unpacked on the way. The ordinary collects (not "before") exist only when their loop was done: a file's values are there if no line was bad, and the list of them if no file had a problem.
+
+![firstProblem](diagrams/firstProblem.svg)
+
+```
+firstProblem(files):
+  fileStop (first), all (before fileStop) <- loop file in files:
+      lineStop (first), values (before lineStop) <- loop line in (file as ok).lines:
+          yield lineStop: choose(line, bad: { kind: 'bad', line: (line as bad) }, good: null)
+          yield values: choose(line, bad: null, good: (line as good).value)
+      yield fileStop: choose(file, unreadable: { kind: 'unreadable', file: (file as unreadable) }, ok: choose(lineStop, bad: { kind: 'bad', value: (lineStop as bad).line }, done: null))
+      yield all: choose(file, unreadable: null, ok: choose(lineStop, bad: null, done: values))
+  return choose(fileStop, unreadable: 'cannot read ' + (fileStop as unreadable).file.name, bad: 'bad line: ' + (fileStop as bad).value.text, done: all)
+```
+
+```js
+function firstProblem(files) {
+  let fileStop = { kind: 'done' };
+  const all = [];
+  for (const file of files) {
+    let t2;
+    if (file.kind === 'unreadable') {
+      fileStop = { kind: 'unreadable', file };
+      break;
+    } else if (file.kind === 'ok') {
+      let lineStop = { kind: 'done' };
+      const values = [];
+      for (const line of file.lines) {
+        if (line.kind === 'bad') {
+          lineStop = { kind: 'bad', line };
+          break;
+        } else if (line.kind !== 'good') {
+          throw new Error(`unknown kind: ${line.kind}`);
+        }
+        values.push(line.value);
+      }
+      let t5;
+      if (lineStop.kind === 'bad') {
+        fileStop = { kind: 'bad', value: lineStop.line };
+        break;
+      } else {
+        t5 = values;
+      }
+      t2 = t5;
+    } else {
+      throw new Error(`unknown kind: ${file.kind}`);
+    }
+    all.push(t2);
+  }
+  let result;
+  if (fileStop.kind === 'unreadable') {
+    result = 'cannot read ' + fileStop.file.name;
+  } else if (fileStop.kind === 'bad') {
+    result = 'bad line: ' + fileStop.value.text;
+  } else {
+    result = all;
+  }
+  return result;
+}
+```
+
+Sample run: `firstProblem([{ kind: 'ok', lines: [{ kind: 'good', value: 1 }, { kind: 'good', value: 2 }] }, { kind: 'ok', lines: [{ kind: 'good', value: 3 }, { kind: 'bad', text: '4x' }, { kind: 'good', value: 5 }] }, { kind: 'unreadable', name: 'c.txt' }])` gives `'bad line: 4x'`.

@@ -11,7 +11,7 @@
 
 import { analyze, type FlowId } from './analyze.js';
 import { apply, caseOf, type Externs, type Json } from './ops.js';
-import { caseOfPort, isThere, type NodeOf, type Program, type Ref } from './program.js';
+import { caseOfPort, DONE, isThere, type NodeOf, type Program, type Ref } from './program.js';
 
 export type { Externs };
 
@@ -47,6 +47,14 @@ export function interpret(
       case 'join':
       case 'commute':
         throw new Error(`a ${n.kind} has no value`);
+      case 'stop': {
+        // a value that left the loop with a case: the value of the step that stopped the flow, which
+        // only exists on this wire when the flow stopped on that case
+        const [name, i] = [r.port.slice(0, r.port.lastIndexOf('.')), Number(r.port.slice(r.port.lastIndexOf('.') + 1))];
+        const ended = outcome(n, elements);
+        if (ended.name !== name) throw new Error(`${n.id}.${r.port} was asked for, but the flow ended on ${ended.name}`);
+        return value(n.stops.find((s) => s.name === name)!.values[i], ended.step!);
+      }
       case 'split': {
         // the value itself, which only exists on this wire when it is in the wire's case
         const whole = value(n.source, elements);
@@ -55,8 +63,8 @@ export function interpret(
       }
       case 'merge': {
         // only the arm of the case the value is in is ever looked at
-        const split = a.node(n.arms[0].case.node) as NodeOf<'split'>;
-        const name = caseOf(split.how, value(split.source, elements));
+        const split = a.node(n.arms[0].case.node) as NodeOf<'split'> | NodeOf<'stop'>;
+        const name = split.kind === 'stop' ? outcome(split, elements).name : caseOf(split.how, value(split.source, elements));
         return value(n.arms.find((arm) => caseOfPort(arm.case.port) === name)!.value, elements);
       }
     }
@@ -84,8 +92,41 @@ export function interpret(
     return u.from === 'nullable' ? (isThere(source) ? [source] : []) : source;
   };
 
+  /** Whether a step is in the case a case wire stands for: each case the wire is inside, from the stopped flow inward, has come up. */
+  const inCase = (c: Ref, flow: FlowId, els: Map<FlowId, any>): boolean => {
+    const stack = a.caseWire(c);
+    return stack.slice(stack.indexOf(flow) + 1).every((entry) => {
+      const { split, name } = a.caseOf(entry);
+      return (split.kind === 'stop' ? outcome(split, els).name : caseOf(split.how, value(split.source, els))) === name;
+    });
+  };
+
+  /**
+   * How a stopped flow ended: the steps are asked in order, and none after the first that is in one of
+   * the stop's cases (the case written first, if it is in two). `at` is that step's place, `step` its
+   * elements. A flow that ran to its end is `done`.
+   */
+  const outcome = (stop: NodeOf<'stop'>, elements: Map<FlowId, any>): { name: string; at?: number; step?: Map<FlowId, any> } => {
+    const wire = a.flowWire(stop.flow), flow = wire.stack[wire.outside];
+    let at = 0;
+    for (const el of steps(flow, elements)) {
+      const step = inStep(elements, flow, el, at);
+      const hit = stop.stops.find((s) => inCase(s.case, flow, step));
+      if (hit) return { name: hit.name, at, step };
+      at++;
+    }
+    return { name: DONE };
+  };
+
   const collect = (k: NodeOf<'collect'>, elements: Map<FlowId, any>): any => {
     const wire = a.flowWire(k.flow);
+    if (wire.stop) {
+      // of the flow a stop hands on: the steps before the one that stopped it (or through it)
+      const flow = wire.stack[wire.outside], ended = outcome(a.node(wire.stop) as NodeOf<'stop'>, elements);
+      const all = steps(flow, elements);
+      const upTo = ended.at === undefined ? all.length : ended.at + (k.steps === 'through' ? 1 : 0);
+      return all.slice(0, upTo).map((el, at) => value(k.value, inStep(elements, flow, el, at)));
+    }
     const out: any[] = [];
     /** Walks the flows the wire covers, outermost first, and gathers the value at the bottom. */
     const walk = (i: number, els: Map<FlowId, any>) => {

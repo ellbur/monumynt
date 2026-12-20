@@ -71,6 +71,16 @@ export type Opener = 'list' | 'nullable';
  */
 export type Closer = 'list' | 'nullable';
 
+/**
+ * Which steps a collect beside a stop takes: those `before` the step that
+ * stopped the flow, or `through` it (that step too). If nothing stopped the
+ * flow, both are every step.
+ */
+export type Steps = 'before' | 'through';
+
+/** The case of a stop for a flow that ran to its end. */
+export const DONE = 'done';
+
 /** Whether a value is there, as a nullable uncollect takes it. */
 export const isThere = (value: unknown) => value !== null && value !== undefined;
 
@@ -96,8 +106,15 @@ export type Node =
   /**
    * Closes a flow. `how` says what comes out (see `Closer`): a list, of an
    * iter flow; the value or `null`, of an option flow. Port: `out`.
+   *
+   * `steps` is only for a list collect of the flow a `stop` hands on, and
+   * makes it one of the collects that sit beside the stop: the list of the
+   * steps `before` the one that stopped the flow, or of the steps `through`
+   * it. Either list is there whichever way the flow ended. Without `steps`
+   * a collect of that flow is an ordinary one: the whole list, which only
+   * exists in the case where nothing stopped the flow (the stop's `done`).
    */
-  | { id: NodeId; kind: 'collect'; how: Closer; flow: Ref; value: Ref; name?: string }
+  | { id: NodeId; kind: 'collect'; how: Closer; flow: Ref; value: Ref; steps?: Steps; name?: string }
   /**
    * Two nested flows become one. No values take part. Port: `out` (a flow).
    * Two option flows make an option flow. With an iter flow on either side
@@ -124,6 +141,27 @@ export type Node =
    * code keeps for "every step had one".
    */
   | { id: NodeId; kind: 'commute'; outer: Ref; inner: Ref; name?: string }
+  /**
+   * Stops an iter flow early: a crossing out of the loop. Each entry of
+   * `stops` is a case that ends the flow at the first step it comes up on,
+   * with the values that leave the loop with it: those are the values of
+   * that one step. A step that is in none of the cases goes on to the next.
+   * If two of the cases come up on the same step, the one written first
+   * wins (left to right on the crossing).
+   *
+   * Ports: `flow`, the flow as far as it got (collected `before` or
+   * `through` the stop: see `collect`); per entry a case port
+   * (`casePort(name)`, "the flow stopped on this") with one value port per
+   * value (`stopPort(name, i)`); and the case port `casePort('done')`, for
+   * a flow that ran to its end. The cases are those of one new split,
+   * outside the flow: a merge closes them all, `done` included.
+   *
+   * A stop of the `flow` of another stop is subordinate to it: it only
+   * happens at all in the first one's `done` case.
+   *
+   * `name` names the variable the compiled code keeps the outcome in.
+   */
+  | { id: NodeId; kind: 'stop'; flow: Ref; stops: Array<{ name: string; case: Ref; values: Ref[] }>; name?: string }
   /**
    * Splits a value into cases. The value itself says which case it is in
    * (`how`): no test is wired in. Ports, per case: a case port
@@ -165,6 +203,12 @@ export const casePort = (name: string) => `${name}.case`;
 /** The case a case port is for. */
 export const caseOfPort = (port: string) => port.slice(0, -'.case'.length);
 
+/** The name of a stop's value port: the `i`th value that leaves with the case `name`. */
+export const stopPort = (name: string, i: number) => `${name}.${i}`;
+
+/** The cases a split or a stop gives, in order. A stop's are its own, then `done`. */
+export const casesOfNode = (node: NodeOf<'split'> | NodeOf<'stop'>): string[] => (node.kind === 'split' ? casesOf(node.how) : [...node.stops.map((s) => s.name), DONE]);
+
 /** The output ports of a node, left to right as they are drawn. */
 export function outputPorts(node: Node): Array<{ port: string; kind: PortKind }> {
   switch (node.kind) {
@@ -179,6 +223,12 @@ export function outputPorts(node: Node): Array<{ port: string; kind: PortKind }>
         ...(node.how.kind === 'tagged' ? [{ port: name, kind: 'value' as const }] : []),
         { port: casePort(name), kind: 'case' as const },
       ]);
+    case 'stop':
+      return [
+        ...node.stops.flatMap((s) => [...s.values.map((_, i) => ({ port: stopPort(s.name, i), kind: 'value' as const })), { port: casePort(s.name), kind: 'case' as const }]),
+        { port: 'flow', kind: 'flow' as const },
+        { port: casePort(DONE), kind: 'case' as const },
+      ];
     default:
       return [{ port: 'out', kind: 'value' }];
   }
@@ -212,6 +262,11 @@ export function inputRefs(node: Node): Array<{ name: string; ref: Ref; kind: Por
     case 'join':
     case 'commute':
       return [{ name: 'outer', ref: node.outer, kind: 'flow' }, { name: 'inner', ref: node.inner, kind: 'flow' }];
+    case 'stop':
+      return [
+        { name: 'f', ref: node.flow, kind: 'flow' as const },
+        ...node.stops.flatMap((s, i) => [...s.values.map((ref, j) => ({ name: `v${i}_${j}`, ref, kind: 'value' as const })), { name: `c${i}`, ref: s.case, kind: 'case' as const }]),
+      ];
   }
 }
 
@@ -224,6 +279,7 @@ export function flowKind(ref: Ref, node: (id: NodeId) => Node | undefined): Flow
   const n = node(ref.node);
   if (n?.kind === 'uncollect') return n.from === 'nullable' ? 'option' : 'iter';
   if (n?.kind === 'commute') return flowKind(ref.port === 'outside' ? n.inner : n.outer, node);
+  if (n?.kind === 'stop') return flowKind(n.flow, node);
   if (n?.kind === 'join') return flowKind(n.outer, node) === 'option' && flowKind(n.inner, node) === 'option' ? 'option' : 'iter';
   return 'iter';
 }

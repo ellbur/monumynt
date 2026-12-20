@@ -70,7 +70,7 @@
 // nothing. A JavaScript exception is not part of the language: only cost
 // decides what has to wait, so arithmetic and field reads never do.
 
-import { flatten, isCostly, needs, nest, reads, sameVal, table, type Flat, type Fn, type Id, type Item, type ItemOf, type Path, type Table, type Val, type Work } from './il.js';
+import { flatten, isCostly, isCut, needs, nest, reads, sameVal, table, type Flat, type Fn, type Id, type Item, type ItemOf, type Path, type Table, type Val, type Work } from './il.js';
 import { printIL } from './il-print.js';
 import * as js from './js.js';
 import { Names } from './names.js';
@@ -97,6 +97,102 @@ const choices = (n: Item) => (n.kind === 'def' && n.op.kind === 'choose' ? cases
 
 /** Whether a definition is a `choose` over a tagged record: its value is tested once per case, and once more to say what it was if it is in none. */
 const isTagged = (n: Item) => n.kind === 'def' && n.op.kind === 'choose' && n.op.how.kind === 'tagged' && (!n.op.closed || n.op.how.cases.length > 2);
+
+/**
+ * The statements that leave a `for` with what a `first` fill found:
+ * `name = found; break;`, where `found` is there. A choice between a
+ * record and nothing is written as the `if` it is:
+ *
+ *   if (token.kind === 'break') {
+ *     stopped = { kind: 'break', token };
+ *     break;
+ *   }
+ *
+ * `before`: the statements written so far in this block, if `found` is a
+ * variable that nothing else reads. Where they end with that variable
+ * being settled by an `if` with a branch per case, the leaving is written
+ * into the branches, and the variable is not needed.
+ */
+/**
+ * A fill that stops its loop and the lists it cuts short are made by one
+ * `for`, so they go to the same pass: all of them wait if the stopping
+ * fill has to, or if one of the lists has to along with something else.
+ * (One such list waiting alone is fine: the first pass saves what it needs,
+ * cut short the same way. See `cut` in store.ts.)
+ */
+function together(split: Split): Split {
+  let { early, late } = split;
+  const wait = (pick: (k: Fill) => boolean) => {
+    if (!early.some(pick)) return false;
+    [late, early] = [[...late, ...early.filter(pick)], early.filter((k) => !pick(k))];
+    return true;
+  };
+  for (let again = true; again; ) {
+    again = false;
+    for (const k of late) {
+      if (k.how === 'first' && wait((c) => c.by === k.id)) again = true;
+      if (k.by !== undefined && late.length > 1 && wait((f) => f.id === k.by)) again = true;
+    }
+  }
+  return { ...split, early, late };
+}
+
+/** Whether a statement names a variable anywhere in it. */
+const mentions = (s: js.Stmt, name: string): boolean => new RegExp(`(^|[^\\w$.])${name.replace(/\$/g, '\\$')}([^\\w$]|$)`).test(js.print(s));
+
+function leaveWith(name: string, found: js.Expr, before?: js.Stmt[]): js.Stmt[] {
+  const leave = (e: js.Expr): js.Stmt[] => [{ t: 'assign', name, value: e }, { t: 'break' }];
+  /** `a !== b` for `a === b`; otherwise as `js.not`. */
+  /** `if (a) { } else { rest }` as `if (!a) { rest }`, and `if (!a) { if (b) { .. } }` as `if (!a && b) { .. }`. */
+  const unless = (test: js.Expr, rest: js.Stmt[]): js.Stmt[] => {
+    if (!rest.length) return [];
+    const [one] = rest;
+    if (rest.length === 1 && one.t === 'if' && !one.otherwise) return [{ t: 'if', test: { t: 'binary', op: '&&', left: not(test), right: one.test }, body: one.body }];
+    return [{ t: 'if', test: not(test), body: rest }];
+  };
+  const not = (e: js.Expr): js.Expr => (e.t === 'binary' && e.op === '===' ? { ...e, op: '!==' } : js.not(e));
+  const from = (e: js.Expr): js.Stmt[] => {
+    if (e.t === 'lit') return e.value === null ? [] : leave(e);
+    if (e.t === 'object' || e.t === 'array') return leave(e);
+    if (e.t !== 'cond') return [{ t: 'if', test: { t: 'there', arg: e }, body: leave(e) }];
+    const then = from(e.then), otherwise = from(e.otherwise);
+    if (!then.length) return unless(e.test, otherwise);
+    return [{ t: 'if', test: e.test, body: then, ...(otherwise.length ? { otherwise } : {}) }];
+  };
+  if (found.t === 'id' && before && before.length >= 2) {
+    // `let found; ...; if (..) { found = a; } else { found = b; }`, with nothing but other `let`s in between
+    const chain = before[before.length - 1];
+    let at = before.length - 2;
+    while (at >= 0 && before[at].t === 'let' && (before[at] as { name: string }).name !== found.name) at--;
+    const decl = at >= 0 ? before[at] : undefined;
+    /** The same `if`, with each branch leaving where it settled the variable. Nothing, if it uses the variable any other way. */
+    const rewrite = (body: js.Stmt[]): js.Stmt[] | undefined => {
+      const out: js.Stmt[] = [];
+      for (const one of body) {
+        if (one.t === 'assign' && one.name === found.name) {
+          // (settled from a variable that an `if` just above settled in turn: the same again, one level in)
+          const leaving = leaveWith(name, one.value, out);
+          out.push(...leaving);
+          // (sure to leave: whatever else the branch settles is for a step that goes on)
+          if (leaving.length === 2 && leaving[1].t === 'break') return out;
+        } else if (one.t === 'if' && one.otherwise && mentions(one, found.name)) {
+          const then = rewrite(one.body), otherwise = rewrite(one.otherwise);
+          if (!then || !otherwise) return undefined;
+          out.push(...(then.length ? [{ t: 'if' as const, test: one.test, body: then, ...(otherwise.length ? { otherwise } : {}) }] : unless(one.test, otherwise)));
+        } else if (mentions(one, found.name)) return undefined;
+        else out.push(one);
+      }
+      return out;
+    };
+    const rewritten = decl?.t === 'let' && decl.name === found.name && decl.init === undefined && chain.t === 'if' ? rewrite([chain]) : undefined;
+    if (rewritten) {
+      before.splice(before.length - 1, 1);
+      before.splice(at, 1);
+      return rewritten;
+    }
+  }
+  return from(found);
+}
 
 /** The test that a value is in a case: the value itself for yes/no, `shape.kind === 'circle'` for a tagged record. This is where the discriminator is written. */
 const caseTest = (how: SplitKind, value: js.Expr, name: string): js.Expr =>
@@ -255,11 +351,55 @@ class Compiler {
   constructor(fn: Fn) {
     this.fn = entriesAsValues(flatten(fn));
     this.t = table(this.fn);
+    this.plainBefore();
     this.names = new Names(this.fn, (id) => this.t.item(id), this.made);
   }
 
   private nameOf(n: Item): string {
     return this.names.of(n);
+  }
+
+  /**
+   * A list cut short where its loop stops is given, by the front end, each
+   * value as a choice: `choose(token, break: null, char: token.text)`, the
+   * value in the one case a step that goes on can be in. The `for` has left
+   * by then on any other case, so the test need not be put again: where the
+   * value is only cheap reads that nothing else uses, the push is written
+   * with the value as it is, after the test that leaves. Anything more (a
+   * call, a loop, something read elsewhere too) keeps the choice, which
+   * keeps it inside its case wherever it ends up being written.
+   */
+  private plainBefore() {
+    const users = new Map<Id, number>();
+    for (const n of this.fn.items) for (const v of reads(n)) if ('ref' in v) users.set(v.ref, (users.get(v.ref) ?? 0) + 1);
+    const plain = (v: Val): boolean => {
+      if ('lit' in v) return true;
+      const n = this.t.item(v.ref);
+      if (!this.cases(v.ref).size || isAs(n)) return true;
+      return n.kind === 'def' && n.op.kind !== 'choose' && n.op.kind !== 'hold' && n.op.kind !== 'ask' && !isCostly(n) && users.get(n.id) === 1 && n.args.every(plain);
+    };
+    const sub = new Map<Id, Val>();
+    for (const k of this.fn.items) {
+      if (k.kind !== 'fill' || k.how !== 'before') continue;
+      let v = k.value;
+      const gone: Id[] = [];
+      for (;;) {
+        const n = 'ref' in v ? this.t.item(v.ref) : undefined;
+        if (!n || n.kind !== 'def' || n.op.kind !== 'choose' || users.get(n.id) !== 1 || n.in.join(' ') !== k.site.join(' ')) break;
+        const arms = n.args.slice(1).filter((arm) => !('lit' in arm && arm.lit === null));
+        if (arms.length !== 1) break;
+        gone.push(n.id);
+        v = arms[0];
+      }
+      if (gone.length && plain(v)) {
+        sub.set(k.id, v);
+        for (const id of gone) sub.set(id, v);
+      }
+    }
+    this.bounds.clear();
+    if (!sub.size) return;
+    this.fn = { ...this.fn, items: this.fn.items.filter((n) => n.kind === 'fill' || !sub.has(n.id)).map((n) => (n.kind === 'fill' && sub.has(n.id) ? { ...n, value: sub.get(n.id)! } : n)) };
+    this.t = table(this.fn);
   }
 
   // -- What a loop needs from outside it --------------------------------------
@@ -288,7 +428,9 @@ class Compiler {
 
   /** What a fill consumes: its value, and the list walked by each loop that fills it, from the `from`-th loop around its yield on. */
   private insideOf(k: Fill, from: number): Val[] {
-    return [k.value, ...k.site.slice(Math.max(from, k.outside)).map((h) => this.t.loop(h).over)];
+    // (and, for a list cut short, what the fill that says where consumes)
+    const by = k.by !== undefined ? (this.t.item(k.by) as Fill) : undefined;
+    return [k.value, ...(by ? [by.value] : []), ...k.site.slice(Math.max(from, k.outside)).map((h) => this.t.loop(h).over)];
   }
 
   // -- One block ----------------------------------------------------------------
@@ -322,7 +464,10 @@ class Compiler {
       if (had) return had;
       const loop = k.site[depth];
       const source = t.loop(loop).over;
-      return add({ key: `target:${k.id}`, kind: 'target', item: k, uses: [source], usesInside: this.usedFromOutside(k, depth), loop, source });
+      const unit = add({ key: `target:${k.id}`, kind: 'target', item: k, uses: [source], usesInside: this.usedFromOutside(k, depth), loop, source });
+      // (a list cut short brings the fill that says where: the same `for` makes both)
+      if (k.by !== undefined) target(t.item(k.by) as Fill);
+      return unit;
     };
     wanted.values.forEach(producer);
     const sinks = [
@@ -346,7 +491,7 @@ class Compiler {
       // Looking for a loop that needs a second pass: report the outermost, emit nothing.
       if (late && !this.split) {
         const fills = (pick: (l: For) => boolean) => [...new Set(loops.values())].filter((l) => l.loop === late.loop && pick(l)).flatMap((l) => l.targets.map((u) => u.item as Fill));
-        this.split = { depth, loop: late.loop, early: fills((l) => l.pass === 0), late: fills((l) => l.pass > 0) };
+        this.split = together({ depth, loop: late.loop, early: fills((l) => l.pass === 0), late: fills((l) => l.pass > 0) });
       }
       if (!this.split) for (const l of new Set(loops.values())) this.body([...path, l.loop], inner(l));
       return [];
@@ -453,6 +598,12 @@ class Compiler {
           const stop = this.stops(k);
           into.push({ t: 'if', test: js.not(value(k.value)), body: [{ t: 'assign', name: this.nameOf(k), value: js.lit(false) }, ...(stop ? [{ t: 'break' } as js.Stmt] : [])] });
           if (stop) passed.push(k.value);
+        } else if (k.how === 'first') {
+          // `if (token.kind === 'break') { stopped = { kind: 'break', token }; break; }`
+          if (!this.stops(k)) throw new Error(`compile: ${k.id} stops its loop, which shares a \`for\` with something that has to finish`);
+          const tested = 'ref' in k.value ? t.item(k.value.ref) : undefined;
+          const alone = tested !== undefined && (this.users.get(tested.id) ?? []).length === 1;
+          into.push(...leaveWith(this.nameOf(k), value(k.value), alone ? into : undefined));
         } else if (k.how === 'maybe') into.push({ t: 'assign', name: this.nameOf(k), value: value(k.value) });
         else into.push({ t: 'expr', expr: { t: 'call', callee: { t: 'member', object: js.id(this.nameOf(k)), name: 'push' }, args: [value(k.value)] } });
       } else if (!inline(u) && !this.inPlace(u.item.id)) {
@@ -536,6 +687,8 @@ class Compiler {
             ? { t: 'let', name: this.nameOf(k), init: js.lit(null) }
             : k.how === 'every'
               ? { t: 'let', name: this.nameOf(k), init: js.lit(true) }
+              : k.how === 'first'
+                ? { t: 'let', name: this.nameOf(k), init: js.lit(k.otherwise ?? null) }
               : { t: 'const', name: this.nameOf(k), init: { t: 'array', items: [] } };
       if (t.loop(l.loop).maybe) {
         // A loop that takes one step at most is an `if`: `if (coupon != null) { the step }`. What only
@@ -596,7 +749,9 @@ class Compiler {
       if (p) emit(p);
     }
     // (a test the `for` stops at comes first: what follows it then knows how it came out)
-    sinks.filter((u) => u.kind === 'push' && (u.item as Fill).how === 'every').forEach(emit);
+    // (and before it, a list that takes the step the `for` stops on as well)
+    sinks.filter((u) => u.kind === 'push' && (u.item as Fill).how === 'through').forEach(emit);
+    sinks.filter((u) => u.kind === 'push' && ((u.item as Fill).how === 'every' || (u.item as Fill).how === 'first')).forEach(emit);
     sinks.forEach(emit);
     if (finish) out.push(...finish(value));
     return out;
@@ -831,7 +986,7 @@ class Compiler {
     // (or: a test the `for` stops at, where `k` is only read if it never said stop. The test is put
     // on every step the `for` takes, whoever it runs for.)
     // (not wanted, for this: a saved list that nothing is known to read all of)
-    const wants = (other: Fill) => !doubtful?.has(other.id) && ((!loose.includes(other) && this.pull(loop, other) === 'always') || (other.how === 'every' && this.gated(k, other)));
+    const wants = (other: Fill) => !doubtful?.has(other.id) && ((!loose.includes(other) && this.pull(loop, other) === 'always') || (other.how === 'every' && this.gated(k, other)) || (other.how === 'first' && k.by === other.id));
     for (const other of this.filling.get(loop) ?? []) if (other !== k && wants(other)) this.costOf(other, loop, wanted, seen);
     const starts = (had: string[], ctx: string[]) => had.length <= ctx.length && had.every((one, i) => one === ctx[i]);
     // (A loop taking its steps is one piece of work wherever its list is asked for from. Each place
@@ -1025,6 +1180,10 @@ class Compiler {
     const found = new Set<Need>();
     cache.set(id, found);
     const depth = this.t.depth({ ref: id });
+    // In a loop that stops early: read by a held value and otherwise only past the stop. It has to be
+    // there before the stop for the held value to read, and nothing before the stop works it out.
+    const self = this.t.item(id), heldToo = { any: false };
+    if (self.kind === 'def' && !isHold(self) && this.pastStop(self, heldToo) && heldToo.any) return found.add('lazy'), found;
     // One `if` may settle several values. That the `if` is written does not mean each of them is
     // wanted, so strictly a reason "in this branch of that `if`" keeps track of which value it is for.
     const via = new Map<Need, Set<Id>>();
@@ -1055,6 +1214,7 @@ class Compiler {
       if (m) passOn(m);
     };
     if (this.fn.results.some((r) => 'ref' in r.value && r.value.ref === id)) found.add('always');
+    let past = false;
     for (const m of this.users.get(id) ?? []) {
       if (m.kind === 'def' && m.op.kind === 'choose') {
         // The value that says which case: needed whenever the choice is. A case's own value: only when that case comes up.
@@ -1062,6 +1222,8 @@ class Compiler {
         m.args.forEach((arg, i) => {
           if (i === 0 || !sameVal(arg, { ref: id })) return;
           if (m.in.length > depth + 1) return void into(m.in).add('lazy');
+          // (a choice made only past the stop of its loop: no telling from outside whether a step gets that far)
+          if (m.in.length > depth && this.pastStop(m, { any: false })) return void into(m.in).add('lazy');
           // counted per `if` statement where the split is written as one, else per choice
           const g = this.groupOf.get(m.id)!;
           into(m.in).add(this.stmts.has(g) ? `arm:${g}:${i - 1}` : `pick:${m.id}:${i - 1}`);
@@ -1069,10 +1231,20 @@ class Compiler {
         });
       } else if (isHold(m)) {
         if (!this.judging) found.add('lazy'); // held: needed whenever someone asks what was held, wherever that is
-      } else if (m.kind === 'def') from(m.in, () => this.reasons(m.id, strictly), m);
+      } else if (m.kind === 'def' && m.in.length === depth && this.pastStop(m)) past = true;
+      else if (m.kind === 'def') from(m.in, () => {
+          const held = { any: false };
+          // (only for lists cut short before the step their loop stops on: from outside that loop there is no telling
+          // whether any step gets that far; and beside a held value in the loop, only the two readers can say)
+          if (this.pastStop(m, held) && (m.in.length > depth || held.any)) return ['lazy'];
+          return this.reasons(m.id, strictly);
+        }, m);
       else if (m.kind === 'fill') {
         if (strictly && this.loose(m.site[m.outside]).includes(m)) continue;
-        from(m.site, () => ['always']);
+        // (a list cut short before the step its loop stops on is not given a value on that step: read from
+        // outside the loop, there is no telling whether any step will get as far as the push)
+        if (m.how === 'before' && m.site.length === depth) past = true;
+        else from(m.site, () => [m.how === 'before' ? 'lazy' : 'always']);
       } else if (m.kind === 'loop') from(m.in, () => [this.runs(m.id)]);
     }
     // Needed in every case of a choice, one way or another: needed whenever the choice is.
@@ -1097,6 +1269,9 @@ class Compiler {
       }
     };
     whole(found);
+    // Read past the stop of its loop: on every step that gets that far. If something before the stop reads it
+    // too, but not on every step, no one place serves both.
+    if (past && !found.has('always')) found.add(found.size ? 'lazy' : 'always');
     // Under one loop: if the uses there add up to "on every step of that loop", the value is needed
     // when that loop takes a step. (A total read in both branches of a choice in the loop, say, or read
     // on every step and once more somewhere deeper.) Anything less is only known at the use.
@@ -1127,6 +1302,7 @@ class Compiler {
     this.allPlaces.set(id, found);
     const depth = this.t.depth({ ref: id });
     if (this.fn.results.some((r) => 'ref' in r.value && r.value.ref === id)) found.add('always');
+    let past = false;
     for (const m of this.users.get(id) ?? []) {
       const path = m.kind === 'fill' ? m.site : m.kind === 'param' ? [] : m.in;
       if (path.length > depth) found.add(`in:${path[depth]}`);
@@ -1480,7 +1656,7 @@ class Compiler {
   private branches() {
     for (const n of this.fn.items) {
       if (!this.live.has(n.id) || n.kind !== 'def' || n.op.kind !== 'choose') continue;
-      const key = `${n.op.split} ${n.in.join(' ')}`;
+      const key = this.groupKey(n.id);
       const lead = [...this.groups.keys()].find((g) => this.groupKey(g) === key) ?? n.id;
       this.groups.set(lead, [...(this.groups.get(lead) ?? []), n]);
       this.groupOf.set(n.id, lead);
@@ -1495,7 +1671,31 @@ class Compiler {
 
   private groupKey(g: Id): string {
     const n = this.t.item(g) as Def;
-    return n.op.kind === 'choose' ? `${n.op.split} ${n.in.join(' ')}` : '';
+    if (n.op.kind !== 'choose') return '';
+    let key = this.groupKeys.get(g);
+    if (key === undefined) {
+      key = `${n.op.split} ${n.in.join(' ')}${this.ownIf(n) ? ' past' : ''}`;
+      this.groupKeys.set(g, key);
+    }
+    return key;
+  }
+  private groupKeys = new Map<Id, string>();
+
+  /**
+   * A choice made only past the stop of its loop is not settled by an `if`
+   * before the stop: a step that stops there would work it out for nothing.
+   * Unless it costs that step nothing: each case's value takes no work that
+   * a choice before the stop does not do in that case anyway.
+   */
+  private ownIf(n: Def): boolean {
+    if (n.op.kind !== 'choose' || !this.pastStop(n, { any: false })) return false;
+    const split = n.op.split;
+    const before = this.fn.items.filter((m): m is Def => m.kind === 'def' && m.op.kind === 'choose' && m.op.split === split && m.in.join(' ') === n.in.join(' ') && this.live.has(m.id) && !this.pastStop(m, { any: false }));
+    return n.args.some((arg, i) => {
+      if (i === 0) return false;
+      const done = new Set(before.flatMap((m) => [...this.costly(m.args[i]).keys(), ...this.costly(m.args[0]).keys()]));
+      return [...this.costly(arg).keys()].some((what) => !done.has(what));
+    });
   }
 
   private wantsStatement(g: Id): boolean {
@@ -1616,6 +1816,9 @@ class Compiler {
         if (d.kind === 'target') s.add(d);
         for (const x of reach(d)) s.add(x);
       }
+      // (a list cut short is made by the `for` that says where: ready when that fill is, not before)
+      const by = u.kind === 'target' ? units.find((x) => x.kind === 'target' && x.item.id === (u.item as Fill).by) : undefined;
+      if (by) for (const x of reach(by)) s.add(x);
       return s;
     };
     const position = (u: Unit) => this.t.position(u.item.id);
@@ -1809,6 +2012,27 @@ class Compiler {
     this.t = table(this.fn);
   }
 
+  /**
+   * Whether a definition inside a loop is there only for lists cut short
+   * before the step the loop stops on: then it is not worked out on that
+   * step, and a loop that stops on its first step never works it out.
+   */
+  private pastStop(m: Item, held?: { any: boolean }, seen = new Set<Id>()): boolean {
+    if (seen.has(m.id)) return true;
+    seen.add(m.id);
+    const users = this.users.get(m.id) ?? [];
+    if (m.kind !== 'def' || !users.length || this.fn.results.some((r) => 'ref' in r.value && r.value.ref === m.id)) return false;
+    let cut = false;
+    const ok = users.every((u) => {
+      if (u.kind === 'fill') return (cut = u.how === 'before' && u.site.join(' ') === m.in.join(' '));
+      if (u.kind !== 'def' || u.in.join(' ') !== m.in.join(' ')) return false;
+      // (a held value is worked out where it is asked for; `held` says one was met)
+      if (isHold(u)) return held !== undefined && (this.judging || (held.any = cut = true));
+      return this.pastStop(u, held, seen) && (cut = true);
+    });
+    return ok && cut;
+  }
+
   private sourcesOf = new Map<Id, Set<Id>>();
   /**
    * Where a value read back from saved records came from: followed through
@@ -1828,7 +2052,8 @@ class Compiler {
       // the entry of a list: what was yielded to it. (Of a `maybe` loop: the record a first loop saved, or else the value itself.)
       for (const id of this.sources(n.over)) {
         const list = this.t.item(id);
-        if (list.kind === 'fill' && this.oneEach(list, n)) all(list.value);
+        // (a list cut short is still one entry for each value put in it)
+        if (list.kind === 'fill' && (this.oneEach(list, n) || (!n.maybe && isCut(list)))) all(list.value);
         else found.add(n.maybe ? id : n.id);
       }
     } else if (n.kind === 'def' && n.op.kind === 'field') {
@@ -1850,6 +2075,8 @@ class Compiler {
       }
     } else if (n.kind === 'def' && n.op.kind === 'as') all(n.args[0]);
     else if (n.kind === 'def' && n.op.kind === 'choose') n.args.slice(1).forEach(all);
+    // (what a loop that stops early found: one of the records yielded to it)
+    else if (n.kind === 'fill' && n.how === 'first') all(n.value);
     else found.add(n.id);
     return found;
   }
@@ -1885,8 +2112,19 @@ class Compiler {
       // worked out as the code stands, wanted or not: a total that rides along in its `for` works out what it adds
       // (as against wanted: then the list it is saved in may still have been filled for nothing, and is reported)
       // (a value nothing reads but the hold is not worked out by anything)
-      const whenever = (id: Id, wanted: boolean) => (wanted || this.reasons(id).size > 0) && this.wheneverItsCase(id, where!, new Set(), wanted);
-      const asked = (wanted: boolean) => (asks.get(h.id) ?? []).some((a) => a.in.length === h.in.length && first !== undefined && this.walksAll(a.in[a.in.length - 1], first, wanted) && whenever(a.id, wanted));
+      // (nor is a value read only past the stop of its loop: the step that stops does not get that far)
+      const whenever = (id: Id, wanted: boolean) => (wanted || this.reasons(id).size > 0) && !this.pastStop(this.t.item(id), { any: false }) && this.wheneverItsCase(id, where!, new Set(), wanted);
+      /** An `ask` of what left a loop in the record of the case the loop stopped on, read just outside that loop: needed whenever the loop stopped on that case. */
+      const left = (a: Def, wanted: boolean): boolean => {
+        const read = 'ref' in a.args[0] ? this.t.item(a.args[0].ref) : undefined;
+        const of = read?.kind === 'def' && read.op.kind === 'field' && 'ref' in read.args[0] ? this.t.item(read.args[0].ref) : undefined;
+        // (the loop that stopped being the one the value was held in: not a loop that walks records saved earlier)
+        const stop = of?.kind === 'def' && 'ref' in of.args[0] ? this.t.item(of.args[0].ref) : undefined;
+        if (stop?.kind !== 'fill' || stop.site[stop.outside] !== first) return false;
+        return of?.kind === 'def' && of.op.kind === 'as' && a.in.join(' ') === h.in.slice(0, -1).join(' ') && this.wheneverItsCase(a.id, new Map([[of.op.split, of.op.case]]), new Set(), wanted);
+      };
+      const asked = (wanted: boolean) =>
+        (asks.get(h.id) ?? []).some((a) => (a.in.length === h.in.length && first !== undefined && this.walksAll(a.in[a.in.length - 1], first, wanted) && whenever(a.id, wanted)) || left(a, wanted));
       // (not counting the cases its whole block is in: a loop inside a case has every step in that case)
       const around = first === undefined ? new Set<string>() : this.cases(first);
       const there = where !== undefined && [...this.cases(v.ref)].every((one) => around.has(one) || where.get(one.slice(0, one.indexOf(':'))) === one.slice(one.indexOf(':') + 1));
@@ -1903,7 +2141,8 @@ class Compiler {
   private savedWhere(id: Id, hows = new Map<Id, SplitKind>()): Map<Id, string> | undefined {
     const found: Array<Map<Id, string>> = [];
     for (const u of this.users.get(id) ?? []) {
-      if (u.kind === 'fill' && this.made.saved.has(u.id)) found.push(new Map());
+      // (or handed out of a loop that stops early, in the record of the case it stopped on)
+      if (u.kind === 'fill' && (this.made.saved.has(u.id) || u.how === 'first')) found.push(new Map());
       else if (u.kind === 'def' && (u.op.kind === 'object' || u.op.kind === 'hold')) {
         const up = this.savedWhere(u.id, hows);
         if (!up) return undefined;
@@ -1987,7 +2226,7 @@ class Compiler {
   /** Whether a loop declares an `every` fill: its `for` may stop before the end of its list. */
   private breaks(loop: Id): boolean {
     const depth = this.t.loop(loop).in.length;
-    return this.fn.items.some((k) => k.kind === 'fill' && k.how === 'every' && k.outside === depth && k.site[depth] === loop && (!this.planned || this.live.has(k.id)));
+    return this.fn.items.some((k) => k.kind === 'fill' && (k.how === 'every' || k.how === 'first') && k.outside === depth && k.site[depth] === loop && (!this.planned || this.live.has(k.id)));
   }
 
   /**
@@ -2045,7 +2284,18 @@ class Compiler {
   /** Whether the `for` of an `every` fill may stop at the first step where it turns false: all else that `for` fills is read only where it stayed true. */
   private stops(every: Fill): boolean {
     const loop = every.site[every.outside];
-    return (this.filling.get(loop) ?? []).every((k) => k.id === every.id || this.gated(k, every));
+    return (this.filling.get(loop) ?? []).every((k) => k.id === every.id || this.rides(k, every));
+  }
+
+  /**
+   * Whether fill `k` can share the `for` that leaves where `stop` says. With
+   * an `every` fill: what is read only where it came out true. With a
+   * `first` fill: the lists it cuts short, which are meant to end there.
+   * Nothing else, and never a second fill that stops the loop.
+   */
+  private rides(k: Fill, stop: Fill): boolean {
+    if (stop.how === 'first') return k.by === stop.id;
+    return !isCut(k) && k.how !== 'first' && this.gated(k, stop);
   }
 
   // -- A list that may not be wanted gets a loop of its own ----------------------
@@ -2102,13 +2352,15 @@ class Compiler {
       const mine = (x: Fill) => this.t.item(x.id) as Fill;
       // A test that stops its `for`, beside something that has to run to the end: the test goes to
       // a loop of its own, with what is only read where it holds.
-      const every = fills.find((k) => k.how === 'every' && k.outside === n.in.length && !judge.stops(k));
+      const every = fills.find((k) => (k.how === 'every' || k.how === 'first') && k.outside === n.in.length && !judge.stops(k));
       if (every) {
-        const late = fills.filter((k) => k === every || judge.gated(k, every));
+        const late = fills.filter((k) => k === every || judge.rides(k, every));
+        if (late.length === fills.length) continue; // (nothing to part it from)
         return { depth: n.in.length, loop: n.id, early: fills.filter((k) => !late.includes(k)).map(mine), late: late.map(mine) };
       }
       // (a list the compiler saves values in is never split off: what is costly in it is held)
-      const k = judge.riding(n.id).find((k) => !this.made.saved.has(k.id));
+      // (nor is a fill that stops the `for`: the lists it cuts short need it there)
+      const k = judge.riding(n.id).find((k) => !this.made.saved.has(k.id) && k.how !== 'first');
       if (k) return { depth: n.in.length, loop: n.id, early: fills.filter((x) => x.id !== k.id).map(mine), late: [mine(k)] };
     }
     return undefined;
@@ -2139,7 +2391,8 @@ class Compiler {
       if (sameVal(s.value, { ref: loop.id }) && 'ref' in loop.over) sub.set(s.id, loop.over.ref);
     }
     for (const s of this.fn.items) {
-      if (s.kind !== 'fill' || !this.made.saved.has(s.id) || sub.has(s.id)) continue;
+      // (not a list cut short where its loop stops: no whole list is that)
+      if (s.kind !== 'fill' || s.how !== 'list' || !this.made.saved.has(s.id) || sub.has(s.id)) continue;
       const p = this.fn.items.find((n): n is Fill => n.kind === 'fill' && n !== s && !sub.has(n.id) && n.how === 'list' && n.outside === s.outside && n.site.join(' ') === s.site.join(' ') && same(n.value, s.value));
       if (!p) continue;
       // (of two saved lists, the first one written stays)

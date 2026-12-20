@@ -19,6 +19,16 @@
 //   join        the join symbol
 //   commute     the commute symbol: the two flows cross over. It sits beside
 //               the values, which do not pass through it
+//   stop        a barrier the flow and each stopping case cross, with the
+//               values that leave with the case just left of it. Below it
+//               the values and cases are outside the loop, and the flow
+//               goes on, to the right of them, as far as it got
+//   collect beside a stop
+//               a barrier that closes the flow the stop hands on: "list
+//               before" or "list through". The first of them (or a plain
+//               "close", if there is none) also gives the `done` case, for
+//               a flow that ran to its end. A stop of the flow another
+//               stop hands on is labelled "then": it is subordinate
 //   split       a box naming the cases, left to right. Under it each case
 //               has its case wire, with the case's value (if it has one)
 //               just left of it
@@ -30,7 +40,8 @@
 
 import { analyze, isPrefix } from './analyze.js';
 import { casesOf } from './ops.js';
-import { argName, caseOfPort, inputRefs, outputPorts, refKey, type BinaryOperator, type Json, type Node, type NodeOf, type Program, type Ref } from './program.js';
+import { casesOfNode } from './program.js';
+import { argName, caseOfPort, casePort, DONE, inputRefs, outputPorts, refKey, type BinaryOperator, type Json, type Node, type NodeOf, type Program, type Ref } from './program.js';
 
 const SYMBOL: Partial<Record<BinaryOperator, string>> = { '*': '×', '/': '÷', '-': '−', '===': '=', '!==': '≠', '<=': '≤', '>=': '≥' };
 
@@ -74,11 +85,31 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
     const n = a.node(r.node);
     // (a commute's outputs go by the input they carry on: `inner'` is the flow that came in as `inner`, now outside)
     if (n.kind === 'commute') return r.port === 'outside' ? "inner'" : "outer'";
+    if (n.kind === 'stop') {
+      // (a stop's outputs go by the input they carry on: `c0'` is the case that came in as `c0`, now outside the loop)
+      if (r.port === 'flow') return "f'";
+      const at = n.stops.findIndex((s) => r.port === casePort(s.name));
+      if (at >= 0) return `c${at}'`;
+      const of = n.stops.findIndex((s) => r.port.startsWith(`${s.name}.`));
+      return `v${of}_${r.port.slice(n.stops[of].name.length + 1)}'`;
+    }
     if (n.kind !== 'split') return r.port;
     const names = casesOf(n.how);
     return r.port.endsWith('.case') && names.includes(caseOfPort(r.port)) ? `c${names.indexOf(caseOfPort(r.port))}` : `v${names.indexOf(r.port)}`;
   };
-  const splitOf = (m: NodeOf<'merge'>) => a.node(m.arms[0].case.node) as NodeOf<'split'>;
+  const splitOf = (m: NodeOf<'merge'>) => a.node(m.arms[0].case.node) as NodeOf<'split'> | NodeOf<'stop'>;
+  /** The collects that sit beside a stop, by stop: each is drawn as a barrier closing the flow the stop hands on. */
+  const beside = new Map<string, NodeOf<'collect'>[]>();
+  for (const n of program.nodes) if (n.kind === 'collect' && n.steps) beside.set(n.flow.node, [...(beside.get(n.flow.node) ?? []), n]);
+  /** Where a stop's `done` case wire starts: the first barrier that closes its flow, or a "close" drawn for the purpose. */
+  const closer = (stop: string) => (beside.has(stop) ? id(beside.get(stop)![0].id) : `${id(stop)}_close`);
+  /** The start of a wire, as the diagram names it. */
+  const start = (r: Ref): string => {
+    const n = a.node(r.node);
+    if (n.kind === 'input') return quote(n.name);
+    if (n.kind === 'stop' && r.port === casePort(DONE)) return `${closer(n.id)}.done`;
+    return `${id(n.id)}.${port(r)}`;
+  };
 
   // A plain constant that feeds one op is written into that op's label instead of being drawn.
   const folded = (r: Ref): Json | undefined => {
@@ -132,8 +163,18 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
         lines.push(`${id(n.id)} uncollect${n.from === 'nullable' ? ' "uncollect nullable"' : ''}`);
         break;
       case 'collect':
-        lines.push(`${id(n.id)} collect${n.how === 'nullable' ? ' "collect nullable"' : ''}`);
+        if (n.steps) lines.push(`barrier ${id(n.id)} "list ${n.steps}" (flow:flow el) -> (${closer(n.flow.node) === id(n.id) ? 'done:case ' : ''}out) { el -> out }`);
+        else lines.push(`${id(n.id)} collect${n.how === 'nullable' ? ' "collect nullable"' : ''}`);
         break;
+      case 'stop': {
+        const pairs = n.stops.flatMap((s, i) => [...s.values.map((_, j) => `v${i}_${j}`), `c${i}:case`]);
+        const out = pairs.map((p) => p.replace(/(:case)?$/, "'$1"));
+        const links = ["f -> f'", ...pairs.map((p) => p.replace(':case', '')).map((p) => `${p} -> ${p}'`)];
+        const label = `${a.flowWire(n.flow).stop ? 'then ' : ''}${n.stops.length > 1 ? 'first' : 'stop'}`;
+        lines.push(`barrier ${id(n.id)} ${quote(label)} (f:flow ${pairs.join(' ')}) -> (${out.join(' ')} f':flow) { ${links.join(', ')} }`);
+        if (!beside.has(n.id)) lines.push(`barrier ${closer(n.id)} "close" (flow:flow) -> (done:case) { }`);
+        break;
+      }
       case 'join':
         lines.push(`${id(n.id)} join`);
         break;
@@ -149,7 +190,7 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
       }
       case 'merge': {
         // arms in the split's order, so the wires between the two run straight
-        const names = casesOf(splitOf(n).how);
+        const names = casesOfNode(splitOf(n));
         const arms = n.arms.map((arm, i) => ({ i, at: names.indexOf(caseOfPort(arm.case.port)) })).sort((x, y) => x.at - y.at);
         lines.push(`${id(n.id)} "merge" (${arms.map(({ i }) => `v${i} c${i}:case`).join(' ')}) -> (out) { ${arms.map(({ i }) => `v${i} -> out`).join(', ')} }`);
         break;
@@ -164,19 +205,20 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
       if (isFolded(r)) continue;
       const ends = [
         ...(uses.get(refKey(r)) ?? []).map((u) => `${id(u.node.id)}.${u.input}`),
+        // (the flow a stop hands on is closed by a "close" barrier if nothing is gathered beside the stop)
+        ...(n.kind === 'stop' && p.port === 'flow' && !beside.has(n.id) ? [`${closer(n.id)}.flow`] : []),
         ...outputsOf(r).map((o) => quote(o.name)),
       ];
       if (ends.length === 0) continue;
-      const from = n.kind === 'input' ? quote(n.name) : `${id(n.id)}.${port(r)}`;
-      lines.push(`${from} -> ${ends.join(', ')}`);
+      lines.push(`${start(r)} -> ${ends.join(', ')}`);
     }
 
   // -- Opened within another flow: a dotted line from that flow, in its colour
   for (const n of program.nodes)
     if ((n.kind === 'uncollect' || n.kind === 'split') && n.within) {
-      const kind = a.node(n.within.node).kind === 'split' ? 'case' : 'flow';
+      const kind = n.within.port.endsWith('.case') ? 'case' : 'flow';
       const to = n.kind === 'uncollect' ? `${id(n.id)}.flow` : `${id(n.id)}.in`;
-      lines.push(`wire ${id(n.within.node)}.${port(n.within)} ~~ ${to} :${kind}`, `${id(n.id)} below ${id(n.within.node)}`);
+      lines.push(`wire ${start(n.within)} ~~ ${to} :${kind}`, `${id(n.id)} below ${start(n.within).split('.')[0]}`);
     }
 
   // -- Left to right: a flow wire, then what is inside it --------------------
@@ -190,6 +232,8 @@ export function toDiagram(program: Program, options: DiagramOptions = {}): strin
         case 'join':
         case 'commute':
           return a.flowWire(n.outer).stack;
+        case 'stop':
+          return a.flowWire(n.flow).stack;
         case 'split':
           return a.caseWire({ node: n.id, port: outputPorts(n).find((p) => p.kind === 'case')!.port }).slice(0, -1);
         default:

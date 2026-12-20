@@ -183,14 +183,39 @@ export interface Loop {
  *           this one: needing it needs the yields up to that one and no
  *           further, which is what lets the loop stop there. Its yield is
  *           written in the body of the loop that declares it.
+ *   first   the first value yielded that is there (neither `null` nor
+ *           `undefined`), or the fill's `otherwise` if none was. Like
+ *           `every`, the values are asked for in order and none after
+ *           that one, and its yield is written in the body of the loop
+ *           that declares it.
+ *   before  a list, cut short: the values yielded on the steps before
+ *           the one where the `first` fill named by `by` (a fill of the
+ *           same loop) found its value. Every step, if it found none.
+ *           Needing it needs that fill, and the yields of those steps
+ *           only. Its yield is written in the body of the loop that
+ *           declares it.
+ *   through the same, with the value of that step as well.
+ *
+ * `first` with `before` is how a loop that stops early hands on what it
+ * had got to, whichever way it ended: where it stopped and on what, and
+ * the list up to there.
  */
-export type How = 'list' | 'sum' | 'maybe' | 'every';
+export type How = 'list' | 'sum' | 'maybe' | 'every' | 'first' | 'before' | 'through';
 
 export interface Fill {
   id: Id;
   name?: string;
   how: How;
+  /** Only for `first`: what it is if no value yielded was there. */
+  otherwise?: Json;
+  /** Only for `before` and `through`: the `first` fill of the same loop that cuts this one short. */
+  by?: Id;
 }
+
+/** Whether a fill is a list cut short by a `first` fill. */
+export const isCut = (k: { how: How }) => k.how === 'before' || k.how === 'through';
+/** The parts of a fill that only some kinds have, to copy from one to another. */
+export const extras = (k: { otherwise?: Json; by?: Id }) => ({ ...(k.otherwise !== undefined ? { otherwise: k.otherwise } : {}), ...(k.by !== undefined ? { by: k.by } : {}) });
 
 /**
  * `yield to: value`, once per step of the block it is written in. `to` is a
@@ -222,7 +247,7 @@ export type Item =
    * belongs to the block `site.slice(0, outside)` and the loops from
    * `outside` on are the ones that fill it.
    */
-  | { kind: 'fill'; id: Id; name?: string; how: How; site: Path; outside: number; value: Val };
+  | { kind: 'fill'; id: Id; name?: string; how: How; otherwise?: Json; by?: Id; site: Path; outside: number; value: Val };
 
 export type ItemOf<K extends Item['kind']> = Extract<Item, { kind: K }>;
 
@@ -263,9 +288,13 @@ export function flatten(fn: Fn): Flat {
         if (!to) throw new Error(`a yield names ${e.to}, which no loop declares`);
         if (path[to.outside] !== to.loop) throw new Error(`the yield to ${e.to} is not inside the loop that declares it`);
         if (yielded.has(e.to)) throw new Error(`${e.to} has two yields`);
-        if (to.fill.how === 'every' && path.length !== to.outside + 1) throw new Error(`the yield to ${e.to} is not in the body of the loop that declares it`);
+        if (to.fill.how !== 'list' && to.fill.how !== 'sum' && to.fill.how !== 'maybe' && path.length !== to.outside + 1) throw new Error(`the yield to ${e.to} is not in the body of the loop that declares it`);
+        if (isCut(to.fill)) {
+          const by = to.fill.by === undefined ? undefined : fills.get(to.fill.by);
+          if (!by || by.fill.how !== 'first' || by.loop !== to.loop) throw new Error(`${e.to} is not cut short by a \`first\` fill of its own loop`);
+        }
         yielded.add(e.to);
-        items.push({ kind: 'fill', id: e.to, ...named(to.fill.name), how: to.fill.how, site: path, outside: to.outside, value: e.value });
+        items.push({ kind: 'fill', id: e.to, ...named(to.fill.name), how: to.fill.how, ...extras(to.fill), site: path, outside: to.outside, value: e.value });
       }
     }
   };
@@ -289,7 +318,7 @@ export function nest(flat: Flat): Fn {
     else if (i.kind === 'def') block(i.in).push({ kind: 'def', id: i.id, ...named(i.name), op: i.op, args: i.args });
     else if (i.kind === 'loop') block(i.in).push(loops.get(i.id)!);
     else {
-      loops.get(i.site[i.outside])!.fills.push({ id: i.id, ...named(i.name), how: i.how });
+      loops.get(i.site[i.outside])!.fills.push({ id: i.id, ...named(i.name), how: i.how, ...extras(i) });
       block(i.site).push({ kind: 'yield', to: i.id, value: i.value });
     }
   }
@@ -339,7 +368,8 @@ export const reads = (i: Item): Val[] => (i.kind === 'def' ? i.args : i.kind ===
 /** Everything an item cannot exist without: what it reads, and the loops it runs in or is filled by. */
 export function needs(i: Item): Id[] {
   const ids = reads(i).flatMap((v) => ('ref' in v ? [v.ref] : []));
-  if (i.kind === 'fill') return [...i.site.slice(-1), ...ids];
+  // (a list cut short cannot exist without the fill that says where)
+  if (i.kind === 'fill') return [...i.site.slice(-1), ...ids, ...(i.by !== undefined ? [i.by] : [])];
   if (i.kind === 'loop') return [...i.in.slice(-1), ...ids];
   return ids;
 }

@@ -117,6 +117,21 @@ export function interpretIL(
     } else if (w.fill.how === 'every') {
       // asked in order, and no further than the first that is false
       result = stepsOf(w.loops[0], frame).every((step) => value(w.value, step));
+    } else if (w.fill.how === 'first') {
+      // asked in order, and no further than the first that is there
+      result = w.fill.otherwise ?? null;
+      for (const step of stepsOf(w.loops[0], frame)) {
+        const found = value(w.value, step);
+        if (found === null || found === undefined) continue;
+        result = found;
+        frame.values.set(`${v.ref} at`, step.at);
+        break;
+      }
+    } else if (w.fill.how === 'before' || w.fill.how === 'through') {
+      // the steps up to where the `first` fill found its value: all of them, if it found none
+      value({ ref: w.fill.by! }, frame);
+      const steps = stepsOf(w.loops[0], frame), at = frame.values.get(`${w.fill.by} at`) as number | undefined;
+      result = steps.slice(0, at === undefined ? steps.length : at + (w.fill.how === 'through' ? 1 : 0)).map((step) => value(w.value, step));
     } else {
       const list: any[] = [];
       const walk = (i: number, f: Frame) => {

@@ -6,7 +6,7 @@ A program in the core language is a diagram: nodes joined by value wires, flow w
 - a transform from a program to a **diagram** (drawn by [`render/`](../render/README.md)),
 - a transform from a program to **JavaScript**, in two halves with a small **intermediate language** between them.
 
-So far it covers the **iter flow** (opened from a list, collected into a list or a total), the **option flow** (one step or none; opened so far from a value that may be `null`; joined into an iter flow, it filters), **case splits** (a value split into cases and merged again), one **commute** (an option flow taken out of an iter flow: "every step had its value", a loop that stops at the first one missing), and pure operations on values. No other way of stopping early, no threads.
+So far it covers the **iter flow** (opened from a list, collected into a list or a total), the **option flow** (one step or none; opened so far from a value that may be `null`; joined into an iter flow, it filters), **case splits** (a value split into cases and merged again), one **commute** (an option flow taken out of an iter flow: "every step had its value", a loop that stops at the first one missing), one **stop** (a flow ended on a case, with the value of that step leaving the loop and the lists of the steps before it), and pure operations on values. No threads.
 
 [`EXAMPLES.md`](EXAMPLES.md) shows thirty-three programs, each as its diagram, in the intermediate language, and as its compiled code. It is the quickest way to see what this does.
 
@@ -76,6 +76,7 @@ A program is a list of nodes and a list of named outputs (`src/program.ts`). It 
 | `collect` | a flow and a value | `out` |
 | `join` | an outer flow and an inner flow | `out` (a flow) |
 | `commute` | an outer flow and an inner flow | `outside` and `inside` (two flows: the inner one, now around the other; and the outer one, now within it) |
+| `stop` | a flow, and per case to stop on: a name, a case wire, and the values to take out | `flow`; `done.case`; per name: a case wire and the values, now outside the loop |
 | `split` | a value to split; optionally a flow or case to split it `within` | per case: a case wire, and for a tagged split the value in that case |
 | `merge` | per case of one split: its case wire and a value | `out` |
 
@@ -86,7 +87,7 @@ There are two kinds of flow: **iter** (any number of steps) and **option** (one 
 - `from: 'list'` opens a list into an iter flow; `from: 'nullable'` opens a value that may be `null` into an option flow.
 - `how: 'list'` gathers an iter flow into a list; `how: 'nullable'` gives an option flow's value, or `null`.
 
-One kind of flow can have several of each. These are the ones built. A `join` has no kind of its own: two option flows make an option flow, and with an iter flow on either side the result is an iter flow.
+One kind of flow can have several of each. These are the ones built. A list collect of the flow a stop hands on can also say `steps: 'before'` or `steps: 'through'`: the steps before the one that stopped the loop, or those and it (see "A stop"). A `join` has no kind of its own: two option flows make an option flow, and with an iter flow on either side the result is an iter flow.
 
 A `split` takes one value and nothing else: the value itself says which case it is in. There are two kinds so far. A **yes/no** split has the cases `yes` and `no` (is the value true, as JavaScript's `if` takes it). A **tagged** split is for a record that names its case in a field, like `{ kind: 'circle', radius: 2 }`. See "A case split".
 
@@ -107,6 +108,7 @@ Programs that do not make sense are reported here, in plain words, as data (`che
 - **An output still inside a flow.** It has to be collected.
 - **A join of flows that are not directly nested.**
 - **A commute that is not built**: so far a commute takes one option flow out of the one iter flow it was opened in. The flow it hands back inside can be collected, and not yet joined or commuted again. (See "A commute: a loop that stops early".)
+- **A stop that is not built, or does not fit**: a stop ends one iter flow on cases of its own steps. A collect beside it may only gather a value from a case if every step it gathers is sure to be in that case. The flow it hands on can be collected and stopped again, and not yet joined or commuted. (See "A stop".)
 - **A collect that does not fit its flow**: a list collect on an option flow, or a nullable collect on an iter flow. (Neither is built. Nothing in the language rules them out.)
 - **A value in two cases at once.** Adding a circle's radius to a square's side: no shape is both.
 - **A value still inside a case** where it has to be out of it: an output, or a value collected by a flow from outside the case. It has to be merged first.
@@ -120,6 +122,8 @@ Programs that do not make sense are reported here, in plain words, as data (`che
 An option flow is drawn with the same two brackets as an iter flow, with "uncollect nullable" and "collect nullable" written beside them. How an option flow *should* look different from an iter flow is not settled.
 
 A commute is `render/`'s commute node: the two flow wires cross, and each comes out on the other side of the other.
+
+A stop is a barrier across the flow wire and the `(value, case)` pairs that stop it, labelled "stop" for one case and "first" for several ("then stop" when it stops a flow an earlier stop handed on). Each pair comes out below it, now outside the loop. A collect of the steps before or through the stop is a second barrier to its right, labelled "list before" or "list through", and the `done` case comes out of it; when nothing is gathered there, a bare "close" bar gives `done`. This follows the figures of `plans/early-termination.md`.
 
 A split is a box that names its cases, left to right. Under it each case has its case wire, with the case's value (if it has one) just left of it. A merge is drawn as the cases' values running into one, with each case wire ending beside its value. How these *should* look is not settled; this is a first drawing that keeps the rule that a case wire sits right of its values.
 
@@ -525,7 +529,7 @@ Here only a gift reads the total. With no gift among the orders nothing is fetch
 
 Work done for nothing is now rare. In those same 20,000 hard programs the compiler names something it is not sure about in 7,200, and the count of what actually ran finds real waste in 15 of them (before lists that may not be wanted got loops of their own, it was about 1,700). What the compiler names is a saved list every time: it could not show that everything the first loop worked out, to save, is then read. That report is cautious, not sharp.
 
-Not built: a case wire stopping a flow (the one early stop that is built is an option flow commuted out of a loop; see "A commute: a loop that stops early"), and a "may be missing" kind of split. The option flow (next section) now covers a value that may be missing; whether a split kind is wanted as well waits for a look at how cases and the option flow meet.
+A case wire can stop a flow: see "A stop: a flow ended on a case". Not built: a "may be missing" kind of split. The option flow (next section) now covers a value that may be missing; whether a split kind is wanted as well waits for a look at how cases and the option flow meet.
 
 ## An option flow
 
@@ -753,6 +757,82 @@ Or it can be commuted out again, of the loop around it: "every row is complete".
 - Using a value from inside the outer option flow (the total of the prices, say) back on each step of the loop. That is the loop needing its own result, through the commute. Collecting first and opening the list again works today.
 - Every other commute: an iter flow out of an iter flow, an option flow out of an option flow, a case out of a flow.
 
+## A stop: a flow ended on a case
+
+*The problem, in plain terms.* Read tokens up to the first line break or the first invalid token, and keep the characters before it. A person writes a `for` with two `if … break`s and a `push` after them. In the diagram the token is split into its cases, and a **stop** takes the flow wire with the two cases that end it. Below the stop, each of those cases means "the loop stopped on this", and a new case, `done`, means it ran to its end. (Design: `plans/early-termination.md`. Built 2026-12-20.)
+
+```
+firstBreakOrInvalid(tokens):
+  stopped (first), characters (before stopped) <- loop token in tokens:
+      yield stopped: choose(token, break: { kind: 'break', token: (token as break) }, invalid: { kind: 'invalid', token: (token as invalid) }, character: null)
+      yield characters: choose(token, break: null, invalid: null, character: (token as character).text)
+  token2 = (stopped as break).token
+  ended = choose(stopped, break: 'break', invalid: 'invalid: ' + (stopped as invalid).token.text, done: 'complete')
+  return { ended, characters }
+```
+
+```js
+function firstBreakOrInvalid(tokens) {
+  let stopped = { kind: 'done' };
+  const characters = [];
+  for (const token of tokens) {
+    if (token.kind === 'break') {
+      stopped = { kind: 'break', token };
+      break;
+    } else if (token.kind === 'invalid') {
+      stopped = { kind: 'invalid', token };
+      break;
+    } else if (token.kind !== 'character') {
+      throw new Error(`unknown kind: ${token.kind}`);
+    }
+    characters.push(token.text);
+  }
+  let ended;
+  if (stopped.kind === 'break') {
+    ended = 'break';
+  } else if (stopped.kind === 'invalid') {
+    ended = 'invalid: ' + stopped.token.text;
+  } else {
+    ended = 'complete';
+  }
+  return { ended, characters };
+}
+```
+
+A stop has no flow kind of its own and makes no option flow. It is written with the builder as `b.stop(flow, { break: [kind.break.case, kind.break.value], … })`, and gives back `flow`, `done`, and `on.break.case` / `on.break.values`.
+
+**What leaves the loop is a small record.** In the intermediate language the stop is one new kind of fill, `first`: the first value yielded to it that is not `null`, asked in order and no further. Each step yields a record naming the case it stopped on, with the values that leave, or `null` to go on. If no step stops, the fill is `{ kind: 'done' }`. Below the loop the record is read like any tagged value: `stopped as break`, and a `choose` over its cases with no check for an unknown tag, since the compiler made it. So the back end learns nothing about flows: it sees a fill that lets a `for` leave early, and a split.
+
+**The lists beside a stop** are two more kinds of fill, `before` and `through`, each tied to its `first` fill. They share its `for`: a `through` push is written before the tests that leave, a `before` push after them. An ordinary collect of the flow the stop hands on is a `before` list that is only read in the `done` case.
+
+**Which values a list may gather.** A step that goes on is in none of the stopping cases. So "before" (and the ordinary collect) may read a value from a case when every other case of that split stops the loop: the text of a character, when both `break` and `invalid` stop. "Through" also gathers the step that stopped, so it may only read what every step has. The checker says which case is in the way otherwise.
+
+**Several cases on one stop** are asked in the order they are written: on a step that is in two of them (two separate tests, both true), the first wins. Cases of one split cannot both hold.
+
+**A value that leaves is worked out only if it is read.** The record is built on the step that stops, and something costly in it would be work for nothing if the code below only asks *whether* the loop stopped. So the front end holds such a value (`hold`, a `once` cell), and the back end takes the hold off wherever the value is sure to be read when the loop stops on that case.
+
+**The step that stops does not need what the prefix needs.** A value read only by a "list before" is worked out after the tests that leave. A choice read only there gets an `if` of its own after them, unless that would save nothing. A value read both by something that leaves and by the prefix waits in a `once` cell.
+
+**A loop that stops never shares a `for` with one that has to finish**, as with a commute. A plain collect of the same flow wire beside a stop is a second loop. Two separate stops of one flow wire are two loops, each leaving at its own place. A stop on the flow another stop hands on (a series) is two loops as well, the second one run only if the first was done: the second stop never speaks for a step the first one did not let through.
+
+**A stop inside a stop.** An inner stop's case (a bad line in this file) is a case of the outer step, so an outer stop can take it beside its own cases (an unreadable file): the first problem in file order (`firstProblem` in EXAMPLES.md).
+
+**Known rough spots** (tidiness, not correctness):
+
+- The record and the `break` are always written. A person would often `return` from inside the loop, or keep the value in a plain variable.
+- `let stopped = { kind: 'done' }` is written even when nothing reads how the loop ended (only a prefix list is used).
+- A costly list of the steps before a stop that may not be wanted gets a first loop that saves the plain values up to the stop, and a second loop over those. Walking the original list again with the same tests might read better.
+- A stop that takes an inner stop's case passes the inner list on through a temporary or two (`t2`, `t5` in `firstProblem`).
+- When both arms of a yes/no split stop, the push after them can never run and is written all the same.
+- A loop that needs its own result and has a stop in it can save its values as `once` cells where plain values would do, and may report a saved list as `eager`.
+
+**Not built**, and refused with a message that says so:
+
+- A join or a commute of the flow a stop hands on, a stop of the flow a commute moved inside, and a stop of two joined flows.
+- Using what a stop hands on (the value that left, or `done`) back in a step of the flow it stopped.
+- `last` and `sum` as ways of gathering beside a stop (a `sum` of a "list before" works, as a list and then a total).
+- The barrier commute of error flows in `plans/early-termination.md`: an option flow has nothing on its failing side to take out. The file example is written with stops instead.
+
 ## Choices worth a second look
 
 These are decisions the code had to make that the design docs do not settle.
@@ -785,7 +865,8 @@ These are decisions the code had to make that the design docs do not settle.
 - A third set of 1000 is built to have a split inside a flow that needs its own result, the shape where a case's values are saved in a record. The general sets reach that shape in fewer than one program in a thousand, which is too few to trust. The same four things are required, and the sample is checked to contain saved records, most of them without anything worked out twice.
 - Three more sets of 1000 are the same three kinds of program with option flows added: values that may be missing (some there, some not), option flows opened inside iter flows and inside each other, joins both ways round, and the feedback shape over an option flow. The same four things are required of each.
 - Three more sets of 1000 add commutes to the same three kinds of program: an option flow taken out of the iter flow it was opened in, collected through the commute, beside collects of the flow as it was, joined or commuted again into a loop around it, and under the feedback shape. The same four things are required, and the sample is checked to contain loops that leave early.
-- `test/cases.test.ts` fixes the JavaScript for the shapes of case split the examples do not show, and counts the costly calls each one makes. `test/options.test.ts` does the same for option flows, and `test/commute.test.ts` for commutes.
+- Three more sets of 1000 add stops: a flow ended on one or more cases (cases of one split, and separate tests that can tie), values leaving with each, lists before and through the stop, ordinary collects in the `done` case, merges over the ways out, stops in series, beside option flows and commutes, and under the feedback shape. The same four things are required, and the sample is checked to contain programs whose result depends on a stop.
+- `test/cases.test.ts` fixes the JavaScript for the shapes of case split the examples do not show, and counts the costly calls each one makes. `test/options.test.ts` does the same for option flows, `test/commute.test.ts` for commutes, and `test/stops.test.ts` for stops.
 
 ## Layout of the code
 
@@ -816,5 +897,5 @@ src/examples.ts    the example programs
 src/figures.ts     the programs shown in the design docs, beyond the examples
 scripts/examples.ts  writes EXAMPLES.md
 scripts/compiled.ts  writes the compiled code (and matching diagrams) into plans/*.md
-test/              examples, the intermediate language, placement cases, case splits, option flows, commutes, checker messages, random programs
+test/              examples, the intermediate language, placement cases, case splits, option flows, commutes, stops, checker messages, random programs
 ```

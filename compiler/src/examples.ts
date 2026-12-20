@@ -1191,4 +1191,166 @@ function wholeTable(rows) {
   };
 }
 
-export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), settled(), squareTable(), tagIndex(), menu(), teamTotals(), budgetShares(), costShares(), invoice(), gridShares(), shipping(), areas(), salesTax(), strokes(), cardFees(), feeShares(), giftShares(), giftPostage(), couponLine(), replyTo(), homeCity(), memberNames(), couponPrices(), tipShares(), priceList(), stockReport(), deliveryQuote(), fullRows(), wholeTable()];
+function firstBreak(): Example {
+  const b = new Builder('firstBreak');
+  const token = b.uncollect(b.input('tokens'), { name: 'token' });
+  const kind = b.tagged(token.el, 'kind', ['break', 'other']);
+  const stop = b.stop(token.flow, { break: [kind.break.case, kind.break.value] });
+  const result = b.merge([[stop.on.break.case, b.field(stop.on.break.values[0], 'spelling')], [stop.done, 'EOF']]);
+  return {
+    title: 'A stop: the loop ends on a case, and the value of that step leaves with it',
+    about:
+      'Read tokens up to the first line break and give its spelling, or "EOF" if the tokens run out first. ' +
+      'The stop takes the flow and the break case. Below it the break token is no longer a value of one step: it is the token the loop stopped on, ' +
+      'and its case wire now means "the loop stopped on a break". The other way out is a new case, `done`: the loop ran to its end. ' +
+      'No case from inside the loop is the opposite of stopping (an empty list is done without ever being an `other` token), so `done` is made where the flow closes. ' +
+      'The merge is over those two cases. In the code the stop is a `for` with a `break`, and what left the loop is a small record that says which way it ended.',
+    program: b.finish({ result }),
+    inputs: { tokens: [{ kind: 'other', spelling: 'let' }, { kind: 'break', spelling: '↵' }, { kind: 'other', spelling: 'x' }, { kind: 'break', spelling: ';' }] },
+    result: '↵',
+    js: `
+function firstBreak(tokens) {
+  let stopped = { kind: 'done' };
+  for (const token of tokens) {
+    if (token.kind === 'break') {
+      stopped = { kind: 'break', token };
+      break;
+    } else if (token.kind !== 'other') {
+      throw new Error(\`unknown kind: \${token.kind}\`);
+    }
+  }
+  return stopped.kind === 'break' ? stopped.token.spelling : 'EOF';
+}
+`,
+  };
+}
+
+function firstBreakOrInvalid(): Example {
+  const b = new Builder('firstBreakOrInvalid');
+  const token = b.uncollect(b.input('tokens'), { name: 'token' });
+  const kind = b.tagged(token.el, 'kind', ['break', 'invalid', 'character']);
+  const stop = b.stop(token.flow, { break: [kind.break.case, kind.break.value], invalid: [kind.invalid.case, kind.invalid.value] });
+  const characters = b.collectBefore(stop.flow, b.field(kind.character.value, 'text'), { name: 'characters' });
+  const ended = b.merge([[stop.on.break.case, 'break'], [stop.on.invalid.case, b.binary('+', 'invalid: ', b.field(stop.on.invalid.values[0], 'text'))], [stop.done, 'complete']], { name: 'ended' });
+  return {
+    title: 'Two cases to stop on, and the list of what came before',
+    about:
+      'The same stop with a second case on it: a break or an invalid token ends the loop, whichever comes first. With `done` that makes three ways out, and the merge names each. ' +
+      'Beside the stop sits a collect of the steps before it. That list is there whichever way the loop ended: for `a b ↵ c` it is `[a, b]`, and for `a b` it is `[a, b]` too. ' +
+      'It may gather the text of a character token although that is a value of one case only: every step before the stop is a character, because any other token stops the loop. ' +
+      '(A collect of the steps *through* the stop could not, since the step that stops is not a character.) ' +
+      'In the code the push comes after the tests that leave the loop, so it needs no test of its own.',
+    program: b.finish({ ended, characters }),
+    inputs: { tokens: [{ kind: 'character', text: 'a' }, { kind: 'character', text: 'b' }, { kind: 'invalid', text: '#' }, { kind: 'character', text: 'c' }, { kind: 'break' }] },
+    result: { ended: 'invalid: #', characters: ['a', 'b'] },
+    js: `
+function firstBreakOrInvalid(tokens) {
+  let stopped = { kind: 'done' };
+  const characters = [];
+  for (const token of tokens) {
+    if (token.kind === 'break') {
+      stopped = { kind: 'break', token };
+      break;
+    } else if (token.kind === 'invalid') {
+      stopped = { kind: 'invalid', token };
+      break;
+    } else if (token.kind !== 'character') {
+      throw new Error(\`unknown kind: \${token.kind}\`);
+    }
+    characters.push(token.text);
+  }
+  let ended;
+  if (stopped.kind === 'break') {
+    ended = 'break';
+  } else if (stopped.kind === 'invalid') {
+    ended = 'invalid: ' + stopped.token.text;
+  } else {
+    ended = 'complete';
+  }
+  return { ended, characters };
+}
+`,
+  };
+}
+
+function firstProblem(): Example {
+  const b = new Builder('firstProblem');
+  const file = b.uncollect(b.input('files'), { name: 'file' });
+  const read = b.tagged(file.el, 'kind', ['unreadable', 'ok']);
+  const line = b.uncollect(b.field(read.ok.value, 'lines'), { name: 'line' });
+  const parsed = b.tagged(line.el, 'kind', ['bad', 'good']);
+  const inFile = b.stop(line.flow, { bad: [parsed.bad.case, parsed.bad.value] }, { name: 'lineStop' });
+  const values = b.collect(inFile.flow, b.field(parsed.good.value, 'value'), { name: 'values' });
+  const files = b.stop(file.flow, { unreadable: [read.unreadable.case, read.unreadable.value], bad: [inFile.on.bad.case, inFile.on.bad.values[0]] }, { name: 'fileStop' });
+  const all = b.collect(files.flow, values, { name: 'all' });
+  const result = b.merge([
+    [files.on.unreadable.case, b.binary('+', 'cannot read ', b.field(files.on.unreadable.values[0], 'name'))],
+    [files.on.bad.case, b.binary('+', 'bad line: ', b.field(files.on.bad.values[0], 'text'))],
+    [files.done, all],
+  ]);
+  return {
+    title: 'A stop inside a stop: the first problem in file order',
+    about:
+      'Each file is either unreadable or a list of lines, and each line is good or bad. The answer is the first problem met reading in order, or every file\'s values if there is none. ' +
+      'The inner stop ends the lines of one file on a bad line. Its `bad` case is then a case of that file\'s step, like `unreadable` is, ' +
+      'so the outer stop takes both: a file that cannot be read, or one with a bad line, ends the files. Whichever comes first in file order wins, ' +
+      'with no union packed and unpacked on the way. ' +
+      'The ordinary collects (not "before") exist only when their loop was done: a file\'s values are there if no line was bad, and the list of them if no file had a problem.',
+    program: b.finish({ result }),
+    inputs: {
+      files: [
+        { kind: 'ok', lines: [{ kind: 'good', value: 1 }, { kind: 'good', value: 2 }] },
+        { kind: 'ok', lines: [{ kind: 'good', value: 3 }, { kind: 'bad', text: '4x' }, { kind: 'good', value: 5 }] },
+        { kind: 'unreadable', name: 'c.txt' },
+      ],
+    },
+    result: 'bad line: 4x',
+    js: `
+function firstProblem(files) {
+  let fileStop = { kind: 'done' };
+  const all = [];
+  for (const file of files) {
+    let t2;
+    if (file.kind === 'unreadable') {
+      fileStop = { kind: 'unreadable', file };
+      break;
+    } else if (file.kind === 'ok') {
+      let lineStop = { kind: 'done' };
+      const values = [];
+      for (const line of file.lines) {
+        if (line.kind === 'bad') {
+          lineStop = { kind: 'bad', line };
+          break;
+        } else if (line.kind !== 'good') {
+          throw new Error(\`unknown kind: \${line.kind}\`);
+        }
+        values.push(line.value);
+      }
+      let t5;
+      if (lineStop.kind === 'bad') {
+        fileStop = { kind: 'bad', value: lineStop.line };
+        break;
+      } else {
+        t5 = values;
+      }
+      t2 = t5;
+    } else {
+      throw new Error(\`unknown kind: \${file.kind}\`);
+    }
+    all.push(t2);
+  }
+  let result;
+  if (fileStop.kind === 'unreadable') {
+    result = 'cannot read ' + fileStop.file.name;
+  } else if (fileStop.kind === 'bad') {
+    result = 'bad line: ' + fileStop.value.text;
+  } else {
+    result = all;
+  }
+  return result;
+}
+`,
+  };
+}
+
+export const examples: Example[] = [fahrenheit(), shout(), rectangles(), withTax(), priced(), settled(), squareTable(), tagIndex(), menu(), teamTotals(), budgetShares(), costShares(), invoice(), gridShares(), shipping(), areas(), salesTax(), strokes(), cardFees(), feeShares(), giftShares(), giftPostage(), couponLine(), replyTo(), homeCity(), memberNames(), couponPrices(), tipShares(), priceList(), stockReport(), deliveryQuote(), fullRows(), wholeTable(), firstBreak(), firstBreakOrInvalid(), firstProblem()];

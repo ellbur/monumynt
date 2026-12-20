@@ -64,7 +64,7 @@ There are few of them.
 - **A block** is a set of entries with no order among them. The function body is a block, and so is the body of each loop.
 - **A definition** `name = expression` gives a name to the result of one op or one call. In the data, every op node of the diagram is its own definition. The listings write an unnamed, single-use one in place to stay readable; whether a value ends up with a name in the JavaScript is decided at the very end.
 - **A loop** `loop x in list:` has a block as its body, which is run once per entry of the list. A loop can also be over one value that may be missing, `loop x in maybe value:`, and then takes one step if the value is there and none if it is not (see "A value that may be missing"). `loop when test:` is the same with a test in place of a value: one step if the test is true (see "A loop that stops early").
-- **A fill** is something a loop builds up. `names <-` in front of a loop declares its fills, and puts them in the block where the loop is written. There are four kinds: a **list** keeps every value yielded to it, in order; a **sum** keeps a running total, starting from 0; a **maybe** is the one value yielded to it, or `null` if none was (only loops of one step at most fill it); an **every** is true if every value yielded to it was true, asked in order and no further than the first that was not (see "A loop that stops early").
+- **A fill** is something a loop builds up. `names <-` in front of a loop declares its fills, and puts them in the block where the loop is written. There are seven kinds: a **list** keeps every value yielded to it, in order; a **sum** keeps a running total, starting from 0; a **maybe** is the one value yielded to it, or `null` if none was (only loops of one step at most fill it); an **every** is true if every value yielded to it was true, asked in order and no further than the first that was not (see "A loop that stops early"); a **first** is the first value yielded to it that is not `null`, asked in order and no further, or a stated value if there was none; and a **before** or a **through** is a list cut short where a `first` fill of the same loop found its value, without or with that step's own value (see "A loop that stops on a case").
 - **A yield** `yield name: value` adds the value to a fill, once per step. A yield can add to a fill that belongs further out than its own loop. That is how a join shows up: the inner loop yields straight to the outer loop's list.
 - **A case split** is two special kinds of definition (see "Case splits" below). `shape as circle` is the shape, known to be a circle; it may only be asked for when it is one. `choose(shape, circle: a, square: b)` is `a` or `b`, whichever the shape's case calls for.
 
@@ -371,6 +371,38 @@ and in the JavaScript the second loop sits in `if (complete)`. Work that costs n
 - Several loops that may stop, reading what one first loop saved (two or three commutes of one flow that share a value). A plain value is saved held, so a step no loop reaches costs nothing. The result of an inner loop is saved worked out, since a fill cannot be held yet (open question 7), and loops that stop early do not read all of it: that is reported as `eager`.
 - A join or a second commute of the flow that was moved inside. The front end refuses both. The second is the design's election rule: two stops stacked on one flow have to say how they combine.
 - Other commutes (iter out of iter, option out of option, a case out of a flow), and other ways of stopping early.
+
+## A loop that stops on a case
+
+*The problem, in plain terms.* Read tokens up to the first break or invalid token, and keep the characters before it. The diagram has a **stop**: the flow wire and the two cases that end it cross a barrier, and below it each case means "the loop stopped on this", with one more case, `done`, for a loop that ran to its end. The intermediate language has no order and no "stop", and this time the answer is not yes or no: it is *which* case, and the value that came with it.
+
+*What is done* (built 2026-12-20; the design is `plans/early-termination.md`).
+
+```
+firstBreakOrInvalid(tokens):
+  stopped (first), characters (before stopped) <- loop token in tokens:
+      yield stopped: choose(token, break: { kind: 'break', token: (token as break) }, invalid: { kind: 'invalid', token: (token as invalid) }, character: null)
+      yield characters: choose(token, break: null, invalid: null, character: (token as character).text)
+  token2 = (stopped as break).token
+  ended = choose(stopped, break: 'break', invalid: 'invalid: ' + (stopped as invalid).token.text, done: 'complete')
+  return { ended, characters }
+```
+
+Three kinds of fill, and nothing else new.
+
+- **`first`** keeps the first value yielded to it that is not `null`. Values are asked for in order, and none after the one it keeps. If every step yields `null` it is the value written with it, here `{ kind: 'done' }`. It is `every` with a value in place of a yes: `every` answers "did all pass", `first` answers "which one did not, and with what".
+- **`before`** and **`through`** are lists tied to a `first` fill of the same loop. They hold what was yielded on the steps before the one `first` kept, and `through` holds that step's value as well. A step is not asked for its value if the list does not get that far.
+
+The front end says the rest with pieces that were there already. Each step yields a tagged record of the case it stopped on, or `null`. Outside the loop that record is split like any tagged value, with `as` and a `choose` marked `closed`. A value that takes work is put in the record held (`hold`), and asked for where it is read. A value from a case that a "before" list gathers is written as a `choose` that gives `null` in the other cases, which keeps it inside its case wherever the back end puts it; the back end writes the plain value after the tests that leave.
+
+The back end reads a `first` fill as a `for` that can `break`, and applies the rules it has for `every`: nothing that has to finish shares that `for`, and a list cut short rides along because it is meant to end there. One new fact goes into "needed only if needed": on the step where the loop stops, what only a `before` list reads is not needed.
+
+*Not done.*
+
+- A plain `let` for a single value that leaves (the record is always written), and `return` from inside the loop.
+- `last`, `sum` and other ways of gathering beside a `first` fill. A fill cut short is always a list.
+- A `first` fill of a loop nested in the loop it should stop (a stop across a join).
+- What `first` found, read back on the steps of its own loop. The front end refuses it.
 
 ## What each side does
 

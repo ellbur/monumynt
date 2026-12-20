@@ -18,7 +18,7 @@
 //
 // Sharing is by handle: use one handle twice and both uses are one wire.
 
-import { casePort, type BinaryOperator, type Json, type Node, type NodeId, type NodeOp, type Program, type Ref, type UnaryOperator } from './program.js';
+import { casePort, DONE, stopPort, type Steps, type BinaryOperator, type Json, type Node, type NodeId, type NodeOp, type Program, type Ref, type UnaryOperator } from './program.js';
 
 export type Value = Ref & { readonly kind: 'value' };
 export type Flow = Ref & { readonly kind: 'flow' };
@@ -108,7 +108,7 @@ export class Builder {
   /** Gives the node behind a value a name, which the compiled code uses for its variable. */
   named(name: string, value: Value): Value {
     const node = this.nodes.find((n) => n.id === value.node)!;
-    if (node.kind === 'input' || node.kind === 'join' || node.kind === 'split' || node.kind === 'commute') throw new Error(`${node.id} cannot be renamed`);
+    if (node.kind === 'input' || node.kind === 'join' || node.kind === 'split' || node.kind === 'commute' || node.kind === 'stop') throw new Error(`${node.id} cannot be renamed`);
     node.name = name;
     return value;
   }
@@ -146,6 +146,47 @@ export class Builder {
   collect(flow: Flow, value: Arg, opts: { name?: string } = {}): Value {
     const id = this.id('collect');
     this.nodes.push({ id, kind: 'collect', how: 'list', flow: plain(flow), value: this.arg(value), ...opts });
+    return this.value(id);
+  }
+
+  /**
+   * Stops an iter flow at the first step where one of the cases comes up.
+   * Each entry of `on` is a case that stops it, and the values that leave
+   * the loop with it (the values of that step):
+   *
+   *   const token = b.uncollect(b.input('tokens'));
+   *   const kind = b.tagged(token.el, 'kind', ['break', 'word']);
+   *   const stop = b.stop(token.flow, { break: [kind.break.case, kind.break.value] });
+   *   const result = b.merge([[stop.on.break.case, b.field(stop.on.break.values[0], 'spelling')], [stop.done, 'EOF']]);
+   *
+   * Two cases on one step: the one written first wins. `done` is the case
+   * of a flow that ran to its end, and `flow` is the flow as far as it got:
+   * `b.collectBefore(stop.flow, x)` is the list of `x` from the steps before
+   * the stop, whichever way the flow ended. `name` names the variable the
+   * compiled code keeps the outcome in.
+   */
+  stop<K extends string>(flow: Flow, on: Record<K, [Case, ...Arg[]]>, opts: { name?: string } = {}): { flow: Flow; done: Case; on: Record<K, { case: Case; values: Value[] }> } {
+    const id = this.id('stop');
+    const stops = (Object.entries(on) as Array<[K, [Case, ...Arg[]]]>).map(([name, [c, ...values]]) => ({ name, case: plain(c), values: values.map((v) => this.arg(v)) }));
+    this.nodes.push({ id, kind: 'stop', flow: plain(flow), stops, ...opts });
+    return {
+      flow: { node: id, port: 'flow', kind: 'flow' },
+      done: { node: id, port: casePort(DONE), kind: 'case' },
+      on: Object.fromEntries(stops.map((s) => [s.name, { case: { node: id, port: casePort(s.name), kind: 'case' }, values: s.values.map((_, i) => this.value(id, stopPort(s.name, i))) }])) as Record<K, { case: Case; values: Value[] }>,
+    };
+  }
+
+  /** Beside a stop: the list of `value` from the steps before the one that stopped the flow. There whichever way the flow ended. */
+  collectBefore(flow: Flow, value: Arg, opts: { name?: string } = {}): Value {
+    return this.collectSteps('before', flow, value, opts);
+  }
+  /** Beside a stop: the list of `value` from the steps up to and including the one that stopped the flow. */
+  collectThrough(flow: Flow, value: Arg, opts: { name?: string } = {}): Value {
+    return this.collectSteps('through', flow, value, opts);
+  }
+  private collectSteps(steps: Steps, flow: Flow, value: Arg, opts: { name?: string }): Value {
+    const id = this.id('collect');
+    this.nodes.push({ id, kind: 'collect', how: 'list', flow: plain(flow), value: this.arg(value), steps, ...opts });
     return this.value(id);
   }
 

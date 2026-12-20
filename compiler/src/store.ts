@@ -71,7 +71,7 @@
 // loop of its own over what the rest saved, which can then wait in a `once`
 // cell. Nothing here knows the difference.
 
-import { isCostly, needs, sameVal, type Flat, type Id, type Item, type ItemOf, type Path, type Table, type Val, type Work } from './il.js';
+import { extras, isCostly, isCut, needs, sameVal, type Flat, type Id, type Item, type ItemOf, type Path, type Table, type Val, type Work } from './il.js';
 import { casesOf, type SplitKind } from './ops.js';
 
 type Fill = ItemOf<'fill'>;
@@ -216,12 +216,34 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
   /** The loops that fill `k`, from this block's loop inward (`below`: leaving out the loop itself). */
   const walked = (k: Fill, below: boolean) => k.site.slice(Math.max(k.outside, below ? d + 1 : d));
 
+  /**
+   * The one late fill, if it is a list cut short where the loop stops (the
+   * fill that says where stays in the first pass). The second pass cannot
+   * walk the list again, since it would not know where to stop. So the
+   * first pass saves what the second needs in a list cut short the same
+   * way, and the second pass walks all of that: a plain loop, filling a
+   * plain list.
+   */
+  const cut = split.late.length === 1 && isCut(split.late[0]) ? split.late[0] : undefined;
+
   const added: Item[] = [];
   const addedById = new Map<Id, Item>();
   const add = <I extends Item>(item: I): I => (added.push(item), addedById.set(item.id, item), item);
   const newId = (kind: string) => `${kind}#${++made.count}`;
   const find = (id: Id) => addedById.get(id) ?? t.item(id);
   const name = (id: Id) => nameOf(find(id), find);
+  /** The key a saved value goes by in a record: its name, kept apart from another value of the same name (a held value beside what it held). */
+  const keys = new Map<Id, string>(), keyTaken = new Map<string, Id>();
+  const keyOf = (id: Id): string => {
+    let key = keys.get(id);
+    if (key === undefined) {
+      key = name(id);
+      while (keyTaken.has(key) && keyTaken.get(key) !== id) key = `${key}_`;
+      keys.set(id, key);
+      keyTaken.set(key, id);
+    }
+    return key;
+  };
 
   // 1. What the first pass works out, and when. Most of it on every step.
   //    The value for one case of a choice only when that case comes up, and
@@ -263,6 +285,10 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
         value(t.loop(h).over, ctx);
       }
       value(k.value, ctx);
+      // A list cut short and the fill that says where are worked out together, by one `for`:
+      // whoever has the one has the other.
+      if (k.by !== undefined) value({ ref: k.by }, ctx);
+      if (k.how === 'first') for (const cut of t.fn.items) if (cut.kind === 'fill' && cut.by === k.id) value({ ref: cut.id }, ctx);
     };
     return fill;
   };
@@ -513,6 +539,7 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
     };
     const needFill = (k: Fill) => {
       need(k.value);
+      if (k.by !== undefined) need({ ref: k.by });
       for (const h of walked(k, true)) lateLoops.add(h);
     };
     split.late.forEach(needFill);
@@ -521,8 +548,10 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
       const h = u.id;
       if (!lateLoops.has(h)) continue;
       let values = savedAt.get(h) ?? [];
+      // (a list cut short: the entries as far as the first pass got)
+      if (cut && h === split.loop && !values.length) values = [h];
       // Nothing saved but (at most) the entry: walk the original list again.
-      if (values.every((v) => v === h)) {
+      if (values.every((v) => v === h) && !(cut && h === split.loop)) {
         shapes.set(h, { kind: 'again' });
         need(u.over);
         continue;
@@ -559,10 +588,11 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
       if (n.kind === 'def') n.args.forEach(reach);
       else if (n.kind === 'fill') {
         reach(n.value);
+        if (n.by !== undefined) reach({ ref: n.by });
         for (const h of walked(n, false)) reach(t.loop(h).over);
       }
     };
-    for (const id of found.held) (t.item(id) as ItemOf<'def'>).args.forEach(reach);
+    for (const id of found.held) (t.item(id) as ItemOf<'def'>).args?.forEach(reach);
     if ([...found.caseSaved.keys()].every((s) => recorded.has(s)) && [...below].every((id) => under.has(id))) break;
     recorded = new Set([...recorded, ...found.caseSaved.keys()]);
     under = new Set([...under, ...below]);
@@ -576,7 +606,7 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
   //    is the value that was tested.
   const tagKey = (k: Kept) => (k.how.kind === 'tagged' ? k.how.field : 'ref' in k.test ? name(k.test.ref) : 'is');
   const keyIn = (s: Id, id: Id) => {
-    const tag = tagKey(kept.get(s) as Kept), own = name(id);
+    const tag = tagKey(kept.get(s) as Kept), own = keyOf(id);
     return own === tag ? `${own}_` : own;
   };
   for (const [s, id] of records) {
@@ -608,13 +638,14 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
   function savedList(h: Id, values: Id[]): Id {
     const site = bodyOf(h);
     const once = oneStep(h);
-    if (values.length === 1 && !once) {
+    const short = cut && h === split.loop;
+    if (values.length === 1 && !once && !short) {
       const has = listOf(h, values[0]);
       if (has) return has;
     }
     let value = values[0];
-    if (values.length > 1 || once) value = add({ kind: 'def', id: newId('op'), op: { kind: 'object', keys: values.map(name) }, args: values.map((ref) => ({ ref })), in: site }).id;
-    const list = add({ kind: 'fill', id: newId('saved'), how: once ? 'maybe' : 'list', site, outside: site.length - 1, value: { ref: value } });
+    if (values.length > 1 || once) value = add({ kind: 'def', id: newId('op'), op: { kind: 'object', keys: values.map(keyOf) }, args: values.map((ref) => ({ ref })), in: site }).id;
+    const list = add({ kind: 'fill', id: newId('saved'), how: short ? cut.how : once ? 'maybe' : 'list', ...(short ? { by: cut.by } : {}), site, outside: site.length - 1, value: { ref: value } });
     made.saved.add(list.id);
     return list.id;
   }
@@ -710,7 +741,7 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
         cell(el, id);
         return { ref: el };
       }
-      const key = name(id);
+      const key = keyOf(id);
       const read = add({ kind: 'def', id: newId('op'), op: { kind: 'field', name: key }, args: [{ ref: el }], in: latePath(bodyOf(h)) });
       made.aliasOf.set(read.id, id);
       cell(read.id, id);
@@ -744,7 +775,10 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
         return { ref: copy.id };
       }
       case 'fill': {
-        const copy = add({ kind: 'fill', id: newId(made.saved.has(n.id) ? 'saved' : 'collect'), how: n.how, site: latePath(n.site), outside: n.outside, value: late(n.value) });
+        const copy = add({ kind: 'fill', id: newId(made.saved.has(n.id) ? 'saved' : 'collect'), how: n.how, ...extras(n), site: latePath(n.site), outside: n.outside, value: late(n.value) });
+        lateValue.set(n.id, { ref: copy.id });
+        // (cut short by the second pass's own copy of the fill that says where)
+        if (n.by !== undefined) copy.by = (late({ ref: n.by }) as { ref: Id }).ref;
         made.aliasOf.set(copy.id, n.id);
         if (made.saved.has(n.id)) made.saved.add(copy.id);
         return { ref: copy.id };
@@ -761,7 +795,27 @@ export function replay(t: Table, split: Split, made: Made, nameOf: (item: Item, 
   };
 
   const moved = new Map<Id, Item>(split.late.map((k) => [k.id, { ...k, site: latePath(k.site), value: late(k.value) }]));
-  return { ...t.fn, items: [...t.fn.items.map((n) => moved.get(n.id) ?? n), ...added] };
+  // (walking all of a list that was cut short is cutting short: the second pass's list is a plain one)
+  if (cut) {
+    const { by: _, ...plain } = moved.get(cut.id) as Fill;
+    moved.set(cut.id, { ...plain, how: 'list' });
+  }
+  // A list cut short by a fill that has now gone to the second pass, and was not taken along: nothing
+  // reads it (the fills of a pass are the ones something needs). It cannot stay, cut short by a fill of
+  // another loop, so it goes, with whatever was written from it.
+  const items = [...t.fn.items.map((n) => moved.get(n.id) ?? n), ...added];
+  const gone = new Set<Id>();
+  for (let again = true; again; ) {
+    again = false;
+    for (const n of items) {
+      if (gone.has(n.id) || n.kind === 'param') continue;
+      const orphan = n.kind === 'fill' && n.by !== undefined && moved.has(n.by) !== moved.has(n.id);
+      if (!orphan && !needs(n).some((id) => gone.has(id)) && !(n.kind === 'def' && n.in.some((h) => gone.has(h)))) continue;
+      gone.add(n.id);
+      again = true;
+    }
+  }
+  return { ...t.fn, items: items.filter((n) => !gone.has(n.id)) };
 }
 
 /** A number per item, larger than those of everything the item needs. */

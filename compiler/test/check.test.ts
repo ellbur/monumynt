@@ -198,3 +198,50 @@ test('the two flows a commute gives are closed inside first, then outside', () =
   const every2 = c.commute(item2.flow, price2.flow);
   assert.match(messages(c.finish({ out: c.collect(every2.inside, c.collectNullable(every2.outside, price2.el)) }))[0], /collect1: its value is not in the flow being collected/);
 });
+
+// -- Stops (plans/early-termination.md) ---------------------------------------------
+
+test('a stop needs a case of a step of the flow it stops', () => {
+  const b = new Builder('p');
+  const n = b.uncollect(b.input('numbers'));
+  const flag = b.yesNo(b.input('flag'));
+  const stop = b.stop(n.flow, { early: [flag.yes] });
+  assert.match(messages(b.finish({ result: b.collect(stop.flow, n.el) }))[0], /the case it stops on as early is not a case of a step of the flow being stopped/);
+});
+
+test('the ordinary collect of a stopped flow may only read what every step that goes on is sure to have', () => {
+  const b = new Builder('p');
+  const token = b.uncollect(b.input('tokens'));
+  const s = b.tagged(token.el, 'kind', ['break', 'invalid', 'char']);
+  const stop = b.stop(token.flow, { break: [s.break.case] });
+  // (a step that goes on may be an invalid token as well as a char)
+  assert.match(messages(b.finish({ result: b.collect(stop.flow, b.field(s.char.value, 'text')) }))[0], /a step that does not stop the flow may be in another case\. Merge first, or stop on the other cases too\./);
+});
+
+test('what a stop hands on is outside the loop: it does not mix with a step of the flow', () => {
+  const b = new Builder('p');
+  const n = b.uncollect(b.input('numbers'));
+  const neg = b.yesNo(b.binary('<', n.el, 0));
+  const stop = b.stop(n.flow, { negative: [neg.yes, n.el] });
+  const found = messages(b.finish({ result: b.collect(n.flow, b.binary('-', n.el, stop.on.negative.values[0])) }));
+  assert.match(found[0], /not built yet/);
+});
+
+test('not built yet: a join or a commute of the flow a stop hands on, and a stop of two joined flows', () => {
+  {
+    const b = new Builder('p');
+    const row = b.uncollect(b.input('rows'));
+    const n = b.uncollect(row.el);
+    const neg = b.yesNo(b.binary('<', n.el, 0));
+    const stop = b.stop(n.flow, { negative: [neg.yes] });
+    assert.match(messages(b.finish({ result: b.collect(b.join(row.flow, stop.flow), n.el) }))[0], /joining the flow a stop hands on is not built yet/);
+  }
+  {
+    const b = new Builder('p');
+    const row = b.uncollect(b.input('rows'));
+    const n = b.uncollect(row.el);
+    const neg = b.yesNo(b.binary('<', n.el, 0));
+    const stop = b.stop(b.join(row.flow, n.flow), { negative: [neg.yes] });
+    assert.match(messages(b.finish({ result: b.collectBefore(stop.flow, n.el) }))[0], /so far a stop ends one iter flow, and not two joined into one/);
+  }
+});
